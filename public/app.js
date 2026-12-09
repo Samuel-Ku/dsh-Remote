@@ -1984,7 +1984,7 @@ function onHostFrame(full) {
   if (['host/session-added', 'host/session-removed', 'host/workspace-changed', 'host/workspace-removed', 'host/workspace-order-changed', 'host/archived-sessions-changed'].includes(f.type)) return scheduleRefresh()
   if (f.type === 'host/session-activity') {
     const session = state.byId.get(f.sessionId)
-    if (session) { session.updatedAt = Number(f.updatedAt) || Date.now(); renderSessions(); renderOverview() }
+    if (session) { session.updatedAt = Number(f.updatedAt) || Date.now(); scheduleListRender() }
     scheduleSessionSync(f.sessionId)
     return
   }
@@ -2138,7 +2138,7 @@ function onSessionEvent(sessionId, event, meta = {}) {
       if (state.current === sessionId) { updateCancelBtn(); renderSessionSub(); updateSessionStatus() }
     }
     noteSessionTurnTime(sessionId, event)
-    renderSessions()
+    scheduleListRender()
     if (event.type === 'turn/start') state.runtimeErrors?.delete(sessionId)
     if (event.type === 'turn/end' && !meta.replay) scheduleSessionSync(sessionId)
   }
@@ -2750,6 +2750,18 @@ function sortedSessions() {
   }
   return items.sort((a, b) => pinRank(a) - pinRank(b) || sessionSortTime(b) - sessionSortTime(a))
 }
+let listRenderTimer = 0
+// 事件流里每个 turn/tool/reasoning 帧都会改状态；合并成 120ms 一次的尾随渲染，
+// 避免列表与总览在隐藏时反复重建。
+function scheduleListRender() {
+  if (listRenderTimer) return
+  listRenderTimer = setTimeout(() => {
+    listRenderTimer = 0
+    renderSessions()
+    renderOverview()
+  }, 120)
+}
+
 function renderSessions() {
   const list = $('session-list')
   const allItems = sortedSessions()
@@ -2874,13 +2886,32 @@ async function archiveEmptySessionOnLeave(sessionId, leaving = false) {
   finally { emptySessionCleanup.delete(sessionId) }
 }
 
-const composerDrafts = new Map()
+const COMPOSER_DRAFTS_KEY = 'composerDraftsV1'
+function loadComposerDrafts() {
+  try {
+    const raw = JSON.parse(LS.get(COMPOSER_DRAFTS_KEY, '{}') || '{}')
+    return raw && typeof raw === 'object'
+      ? Object.entries(raw).filter(([key, value]) => typeof key === 'string' && typeof value === 'string' && value)
+      : []
+  } catch { return [] }
+}
+const composerDrafts = new Map(loadComposerDrafts())
+let composerDraftsSaveTimer = 0
+function saveComposerDrafts() {
+  if (composerDraftsSaveTimer) { clearTimeout(composerDraftsSaveTimer); composerDraftsSaveTimer = 0 }
+  LS.set(COMPOSER_DRAFTS_KEY, JSON.stringify(Object.fromEntries(composerDrafts)))
+}
+function scheduleComposerDraftsSave() {
+  if (composerDraftsSaveTimer) return
+  composerDraftsSaveTimer = setTimeout(saveComposerDrafts, 400)
+}
 function stashComposerDraft(sessionId = state.current) {
   const input = $('composer-input')
   if (!sessionId || !input) return
   const text = input.value
   if (text) composerDrafts.set(sessionId, text)
   else composerDrafts.delete(sessionId)
+  scheduleComposerDraftsSave()
 }
 function restoreComposerDraft(sessionId) {
   const input = $('composer-input')
@@ -4370,7 +4401,7 @@ async function sendMessage(requestedMode) {
   const mode = typeof requestedMode === 'string' ? requestedMode : composerSendMode()
   if (await sendSessionContent(text, images, mode, files) && composerContext() === context) {
     if (input.value === originalText) { input.value = ''; autosize(input) }
-    if (typeof composerDrafts !== 'undefined' && composerDrafts.get(state.current) === originalText) composerDrafts.delete(state.current)
+    if (typeof composerDrafts !== 'undefined' && composerDrafts.get(state.current) === originalText) { composerDrafts.delete(state.current); scheduleComposerDraftsSave() }
     if (state.composerImages.length === images.length && images.every((item, i) => item === state.composerImages[i])) clearComposerImages()
     if (files.length) state.composerFiles?.discard(files)
     if (quoted.length) composerTools?.clearQuotes(quoted.map(quote => quote.id))
@@ -8509,8 +8540,29 @@ function applyPairUrl(url, options = {}) {
   }
 }
 
+/** 按需加载 jsQR：仅扫码时解析 257KB，避免拖慢启动 */
+let jsqrLoading = null
+function ensureJsQR() {
+  if (window.jsQR) return Promise.resolve(window.jsQR)
+  if (!jsqrLoading) {
+    jsqrLoading = new Promise((resolve, reject) => {
+      const script = document.createElement('script')
+      script.src = 'jsqr.min.js'
+      script.onload = () => resolve(window.jsQR)
+      script.onerror = () => {
+        jsqrLoading = null
+        script.remove()
+        reject(new Error(t('scan.decodeUnsupported')))
+      }
+      document.head.appendChild(script)
+    })
+  }
+  return jsqrLoading
+}
+
 /** 拍照/相册得到的 dataUrl → 画到 canvas → jsQR 纯本地解码(不依赖任何谷歌服务) */
 async function decodeQrDataUrl(dataUrl) {
+  await ensureJsQR()
   const img = new Image()
   await new Promise((resolve, reject) => {
     img.onload = resolve
@@ -8659,7 +8711,9 @@ async function scanPairLive() {
   if (!navigator.mediaDevices?.getUserMedia) return undefined
   const video = $('scan-live-video')
   const modal = $('modal-scan-live')
-  if (!video || !modal || !window.jsQR) return undefined
+  if (!video || !modal) return undefined
+  await ensureJsQR().catch(() => null)
+  if (!window.jsQR) return undefined
   const camera = CAP.Plugins?.Camera
   const perm = await camera?.requestPermissions?.({ permissions: ['camera'] })
   if (perm && perm.camera !== 'granted') throw new Error(t('scan.permissionDenied'))
@@ -9427,7 +9481,7 @@ function bindUi() {
   })
   $('btn-model-refresh').addEventListener('click', loadSessionModels)
   const input = $('composer-input')
-  input.addEventListener('input', () => autosize(input))
+  input.addEventListener('input', () => { autosize(input); stashComposerDraft() })
   window.DshSlashSuggestions?.mount({
     input, t,
     panel: $('composer-command-list'), chipClass: 'menu-chip', chipAttribute: 'data-cmd',

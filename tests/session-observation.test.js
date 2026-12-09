@@ -74,6 +74,28 @@ test('demand survives reconnect without reobserving the catalog; old messages an
  assert.equal(current.sent.filter(frame=>frame.type==='cancel').length,2)
  h.collector.close()
 })
+for (const terminal of ['end', 'error']) test('a terminal global event stream cancels unanswerable approvals and questions before reconnecting: '+terminal,()=>{
+ const h=fixture(),socket=h.current()
+ socket.open()
+ socket.feed('events',{type:'ready',clientId:'first'})
+ socket.feed('events',{type:'waterfall',eventId:'approval',agentId:'s',event:'approval/request',request:{}})
+ socket.feed('events',{type:'waterfall',eventId:'question',agentId:'s',event:'user-questions/request',request:{questions:[]}})
+ assert.equal(h.modernState.pendingEvents.size,2)
+ socket.feed('events',null,terminal,terminal==='error'?{code:'server/error',message:'event source went away'}:undefined)
+ assert.equal(h.modernState.eventClientId,'')
+ assert.equal(h.modernState.pendingEvents.size,0)
+ assert.deepEqual(h.frames.filter(row=>row.payload.outcome==='cancelled').map(row=>row.payload.type),
+  ['approval/resolved','question/resolved'])
+ assert.equal(socket.readyState,3)
+ h.collector.reconnectNow()
+ const replacement=h.current()
+ assert.notEqual(replacement,socket)
+ replacement.open()
+ assert.ok(replacement.sent.some(row=>row.endpoint==='$events'))
+ replacement.feed('events',{type:'ready',clientId:'replacement'})
+ assert.equal(h.modernState.eventClientId,'replacement')
+ h.collector.close()
+})
 test('observations never activate cold/subagent/migration sessions; external activation can satisfy existing demand',()=>{
  const h=fixture();h.current().open()
  for(const [id,summary]of [['cold',{agentAvailable:false}],['child',{agentAvailable:true,origin:'subagent'}],['old',{agentAvailable:true,formatStatus:'migration-required'}]]){
@@ -127,7 +149,8 @@ for (const kind of ['fallback', 'instruction-hint']) test('issue 18: '+kind+' mi
 test('unfollowed history reads an exact fresh projection cut; observer I/O cannot turn a successful page into a failed read',async()=>{
  const h=fixture(),requests=[]
  vm.runInContext(source.slice(source.indexOf('function legacyEnvelope('),source.indexOf('function modernResponseNeedsLegacyFallback('))
-  +source.slice(source.indexOf('async function translateModernRpc('),source.indexOf('/** 递归截断')),h.c)
+  +source.slice(source.indexOf('async function readModernSessionPage('),source.indexOf('function imageReference('))
+  +source.slice(source.indexOf('async function translateModernRpc('),source.indexOf('function wsAccept(')),h.c)
  h.c.modernResponseNeedsLegacyFallback=()=>false
  h.c.legacyHistoryValue=value=>value
  h.c.callUpstreamRemote=async(endpoint,args)=>{requests.push({endpoint,args});return {status:200,body:{result:{ok:true,value:endpoint==='session/projections'?{asOfSeq:3,values:{}}:{records:[],hasMore:false}}}}}

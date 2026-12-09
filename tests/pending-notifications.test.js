@@ -14,9 +14,9 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
  'android/content/SharedPreferences.java':`package android.content;
  import java.util.*; public class SharedPreferences {
   private Map<String,Object> data=new HashMap<>(); public Map<String,?> getAll(){return new HashMap<>(data);}
-  public boolean contains(String k){return data.containsKey(k);} public Editor edit(){return new Editor();}
+  public boolean getBoolean(String k,boolean d){return data.get(k) instanceof Boolean?(Boolean)data.get(k):d;} public long getLong(String k,long d){return data.get(k) instanceof Long?(Long)data.get(k):d;} public int getInt(String k,int d){return data.get(k) instanceof Integer?(Integer)data.get(k):d;} public boolean contains(String k){return data.containsKey(k);} public Editor edit(){return new Editor();}
   public class Editor { private Map<String,Object> puts=new HashMap<>(); private Set<String> removes=new HashSet<>();
-   public Editor putLong(String k,long v){puts.put(k,v);return this;} public Editor putBoolean(String k,boolean v){puts.put(k,v);return this;}
+   public Editor putInt(String k,int v){puts.put(k,v);return this;} public Editor putLong(String k,long v){puts.put(k,v);return this;} public Editor putBoolean(String k,boolean v){puts.put(k,v);return this;}
    public Editor remove(String k){removes.add(k);return this;} public void apply(){for(String k:removes)data.remove(k);data.putAll(puts);}
   }
  }`,
@@ -36,7 +36,7 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
   public static PendingIntent getActivity(Context c,int id,Intent i,int flags){PendingIntent p=new PendingIntent();p.intent=i;return p;}
  }`,
  'android/app/NotificationChannel.java':`package android.app; public class NotificationChannel {public String id;public int importance;
-  public NotificationChannel(String id,String name,int importance){this.id=id;this.importance=importance;}public int getImportance(){return importance;}
+  public NotificationChannel(String id,String name,int importance){this.id=id;this.importance=importance;}public int getImportance(){return importance;}public void enableVibration(boolean enabled){}
  }`,
  'android/app/NotificationManager.java':`package android.app; import java.util.*;
  public class NotificationManager {public static int IMPORTANCE_HIGH=4,IMPORTANCE_NONE=0;public boolean enabled=true,deny=false;public int posts=0;
@@ -59,16 +59,17 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
  public class JSONObject {private Map<String,Object> v=new HashMap<>();public JSONObject put(String k,Object o){v.put(k,o);return this;}
   public JSONObject optJSONObject(String k){return v.get(k) instanceof JSONObject?(JSONObject)v.get(k):null;}
   public JSONArray optJSONArray(String k){return v.get(k) instanceof JSONArray?(JSONArray)v.get(k):null;}
-  public String optString(String k){return v.get(k) instanceof String?(String)v.get(k):"";}
+  public Object opt(String k){return v.get(k);} public boolean optBoolean(String k,boolean d){return v.get(k) instanceof Boolean?(Boolean)v.get(k):d;} public int optInt(String k,int d){return v.get(k) instanceof Integer?(Integer)v.get(k):d;} public String optString(String k,String d){return v.get(k) instanceof String?(String)v.get(k):d;} public String optString(String k){return v.get(k) instanceof String?(String)v.get(k):"";}
  }`,
- 'org/json/JSONArray.java':`package org.json; public class JSONArray {public JSONObject optJSONObject(int i){return null;} }`,
- 'com/dshremote/app/R.java':`package com.dshremote.app; public class R {public static class string {public static int attention_channel=1,attention_approval=2,attention_question=3,bg_events_text=4;} }`,
+ 'org/json/JSONArray.java':`package org.json; public class JSONArray {private java.util.List<JSONObject> rows=new java.util.ArrayList<>();public JSONArray put(JSONObject value){rows.add(value);return this;}public int length(){return rows.size();}public JSONObject optJSONObject(int i){return i>=0&&i<rows.size()?rows.get(i):null;} }`,
+ 'com/dshremote/app/R.java':`package com.dshremote.app; public class R {public static class string {public static int attention_channel=1,attention_approval=2,attention_question=3,bg_events_text=4,task_result_channel=5,task_result_turn=6,task_result_goal=7,task_result_error=8,task_result_test=9;} }`,
  'com/dshremote/app/MainActivity.java':`package com.dshremote.app; public class MainActivity {}`,
  'com/dshremote/app/PendingTest.java':`package com.dshremote.app;
  import android.content.*;import android.app.*;import org.json.*;
  public class PendingTest {
   static void check(boolean v,String s){if(!v)throw new AssertionError(s);}
   static JSONObject event(String type,String id){return new JSONObject().put("rpcId",id).put("payload",new JSONObject().put("type",type).put("approvalId",id).put("questionRpcId",id).put("sessionId","S"));}
+  static int countPrefix(SharedPreferences p,String prefix){int n=0;for(String k:p.getAll().keySet())if(k.startsWith(prefix))n++;return n;}
   public static void main(String[] args) throws Exception {
    Context c=new Context();JSONObject q=event("question/requested","Q");
    PendingNotifications.handle(c,"http://host/","token",q,false);check(c.manager.posts==0,"disabled");
@@ -87,13 +88,146 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
    PendingNotifications.clear(c);check(c.manager.active.isEmpty(),"disable clears notifications");
    for(int i=0;i<1100;i++)PendingNotifications.handle(c,"http://host","token",event("question/resolved","old"+i),false);
    check(c.getSharedPreferences("dsh_remote_attention",0).getAll().size()<=1025,"bounded tombstones");
+
+   Context tasks=new Context();
+   JSONObject start=new JSONObject().put("payload",new JSONObject().put("type","host/session-status").put("sessionId","S").put("running",true));
+   JSONObject end=new JSONObject().put("payload",new JSONObject().put("type","host/session-status").put("sessionId","S").put("running",false));
+   TaskNotifications.handle(tasks,"http://host","token",end,true,false);check(tasks.manager.posts==0,"initial idle is not completion");
+   TaskNotifications.handle(tasks,"http://host","token",start,true,false);
+   tasks.manager.deny=true;TaskNotifications.handle(tasks,"http://host","token",end,true,false);check(tasks.manager.posts==0,"denied task post");
+   tasks.manager.deny=false;TaskNotifications.handle(tasks,"http://host","token",end,true,false);check(tasks.manager.posts==1,"retry denied task post");
+   TaskNotifications.handle(tasks,"http://host","token",end,true,false);check(tasks.manager.posts==1,"duplicate terminal");
+   check(tasks.manager.channels.get(TaskNotifications.CHANNEL).importance==NotificationManager.IMPORTANCE_HIGH,"audible result channel");
+   Notification task=tasks.manager.active.values().iterator().next();check(task.target.intent.extras.get("pending_session").equals("S"),"task session route");check(!task.target.intent.extras.containsValue("token"),"no task token in Intent");
+   TaskNotifications.handle(tasks,"http://host","token",event("host/agent-error","error"),true,false);check(tasks.manager.active.size()==1,"failure upgrades same turn");
+   TaskNotifications.handle(tasks,"http://host","token",start,true,false);TaskNotifications.handle(tasks,"http://host","token",end,true,false);check(tasks.manager.active.size()==2,"next turn separate");
+   TaskNotifications.handle(tasks,"http://host","token",event("goal/cleared","clear"),true,false);check(tasks.manager.active.size()==2,"clearing a goal is not completion");
+   JSONObject otherStart=new JSONObject().put("payload",new JSONObject().put("type","host/session-status").put("sessionId","Other").put("running",true));
+   JSONObject otherEnd=new JSONObject().put("payload",new JSONObject().put("type","host/session-status").put("sessionId","Other").put("running",false));
+   TaskNotifications.handle(tasks,"http://host","token",otherStart,true,true);TaskNotifications.handle(tasks,"http://host","token",otherEnd,true,true);check(tasks.manager.active.size()==2,"historical replay stays silent");
+   TaskNotifications.handle(tasks,"http://host","token",otherStart,true,false);TaskNotifications.handle(tasks,"http://host","token",otherEnd,true,false);check(tasks.manager.active.size()==3,"different session does not overwrite");
+   TaskReminderPolicy policy=new TaskReminderPolicy();policy.accept("host/session-status",true,false);int outcome=policy.accept("goal/completed",null,false);check(outcome==TaskReminderPolicy.GOAL,"goal outcome");policy.delivered(outcome);
+   policy.accept("host/session-status",true,false);check(policy.run==1,"goal keeps the enclosing turn active");check(policy.accept("host/session-status",false,false)==TaskReminderPolicy.NONE,"goal and turn share a single reminder");
+   Context race=new Context();
+   JSONObject muxStart=new JSONObject().put("payload",new JSONObject().put("sessionId","S").put("event",new JSONObject().put("type","turn/start")));
+   JSONObject muxEnd=new JSONObject().put("payload",new JSONObject().put("sessionId","S").put("event",new JSONObject().put("type","turn/end")));
+   TaskNotifications.handle(race,"http://host","token",muxStart,true,false);TaskNotifications.handle(race,"http://host","token",muxEnd,true,false);
+   check(race.manager.posts==0,"session stream cannot invent a host cycle");
+   JSONObject hostStart=new JSONObject().put("remoteEventId","host-start-1").put("payload",start.optJSONObject("payload"));
+   JSONObject hostEnd=new JSONObject().put("remoteEventId","host-end-1").put("payload",end.optJSONObject("payload"));
+   TaskNotifications.handle(race,"http://host","token",hostStart,true,false);TaskNotifications.handle(race,"http://host","token",hostEnd,true,false);
+   check(race.manager.posts==1&&race.manager.active.size()==1,"delayed host after mux is one notification");
+   TaskNotifications.handle(race,"http://host","token",muxStart,true,false);TaskNotifications.handle(race,"http://host","token",muxEnd,true,false);
+   TaskNotifications.handle(race,"http://host","token",hostStart,true,false);TaskNotifications.handle(race,"http://host","token",hostEnd,true,false);
+   check(race.manager.posts==1,"late session events and WS-poll duplicates do not reopen a turn");
+   hostStart=new JSONObject().put("remoteEventId","host-start-2").put("payload",start.optJSONObject("payload"));
+   hostEnd=new JSONObject().put("remoteEventId","host-end-2").put("payload",end.optJSONObject("payload"));
+   TaskNotifications.handle(race,"http://host","token",hostStart,true,false);TaskNotifications.handle(race,"http://host","token",hostEnd,true,false);
+   check(race.manager.posts==2&&race.manager.active.size()==2,"a real next host cycle is still notified without a time debounce");
+   TaskReminderPolicy migrated=new TaskReminderPolicy();migrated.run=7;migrated.posted=TaskReminderPolicy.TURN;
+   migrated.accept("host/session-status",true,false);check(migrated.run==7,"adopt legacy session-counted cycle");check(migrated.accept("host/session-status",false,false)==0,"migration does not re-alert");
+   migrated.accept("host/session-status",true,false);check(migrated.run==8,"next cycle after migration");
+   Context batch=new Context();
+   PendingNotifications.handleBatch(batch,"http://host","token",new JSONArray().put(event("approval/requested","done")).put(event("approval/resolved","done")),true);
+   check(batch.manager.posts==0&&batch.manager.active.isEmpty(),"resolved-in-batch approvals never post");
+   PendingNotifications.handleBatch(batch,"http://host","token",new JSONArray().put(event("question/resolved","done-q")).put(event("question/requested","done-q")).put(event("question/requested","open-q")),true);
+   check(batch.manager.posts==1&&batch.manager.active.size()==1,"batch only posts still-open questions, independent of order");
+   Context denied=new Context();denied.manager.deny=true;
+   check(!TaskNotifications.test(denied,"http://host","token","approval")&&denied.manager.posts==0,"approval test reports system rejection");
+   denied.manager.deny=false;check(TaskNotifications.test(denied,"http://host","token","approval")&&denied.manager.posts==1,"approval test reports actual post");
+   Context retryTask=new Context();
+   TaskNotifications.handle(retryTask,"http://host","token",hostStart,true,false);retryTask.manager.deny=true;
+   TaskNotifications.handle(retryTask,"http://host","token",hostEnd,true,false);retryTask.manager.deny=false;
+   TaskNotifications.handle(retryTask,"http://host","token",hostEnd,true,false);check(retryTask.manager.posts==1,"event receipt is not consumed on denied task post");
+
+   // --- incremental pending replay (gateway pending=1) ---
+   Context poll=new Context();
+   JSONArray open=PollBatch.pendingRequests(new JSONArray()
+       .put(event("approval/requested","P1"))
+       .put(event("question/requested","P2"))
+       .put(event("question/resolved","P3"))
+       .put(event("approval/requested","P1")));
+   check(open.length()==2,"pending filter keeps open requests once and drops resolutions");
+   JSONArray round=PollBatch.merge(null,new JSONArray(),open,7);
+   check(round.length()==2,"incremental merge appends the pending replay");
+   PendingNotifications.handleBatch(poll,"http://host","token",round,true);
+   check(poll.manager.posts==2,"two pending requests notify once");
+   PendingNotifications.handleBatch(poll,"http://host","token",PollBatch.merge(null,new JSONArray(),open,7),true);
+   check(poll.manager.posts==2,"same pending replay in a later round is not repeated");
+   JSONArray recovered=PollBatch.pendingRequests(new JSONArray().put(event("question/requested","P4")));
+   PendingNotifications.handleBatch(poll,"http://host","token",PollBatch.merge(null,new JSONArray(),recovered,7),false);
+   check(poll.manager.posts==2,"disabled attention switch suppresses pending reminders");
+   PendingNotifications.handleBatch(poll,"http://host","token",PollBatch.merge(null,new JSONArray(),recovered,7),true);
+   check(poll.manager.posts==3,"a missed pending request is recovered on a later round");
+   Context closed=new Context();
+   PendingNotifications.handleBatch(closed,"http://host","token",PollBatch.merge(null,new JSONArray(),
+       PollBatch.pendingRequests(new JSONArray().put(event("approval/requested","P5"))),7),false);
+   PendingNotifications.handleBatch(closed,"http://host","token",new JSONArray()
+       .put(event("approval/requested","P5")).put(event("approval/resolved","P5")),true);
+   check(closed.manager.posts==0&&closed.manager.active.isEmpty(),"resolution in the batch wins over a request");
+   PendingNotifications.handleBatch(closed,"http://host","token",PollBatch.merge(null,new JSONArray(),
+       PollBatch.pendingRequests(new JSONArray().put(event("approval/requested","P5"))),7),true);
+   check(closed.manager.posts==0,"a stale pending replay cannot resurrect a resolved request");
+
+   // --- cursor and pure policy ---
+   check(PollBatch.shouldReset(true,false,9,0,"",""),"explicit reset");
+   check(PollBatch.shouldReset(false,true,9,0,"",""),"truncated buffer resets");
+   check(PollBatch.shouldReset(false,false,3,5,"",""),"cursor regression resets");
+   check(PollBatch.shouldReset(false,false,9,5,"e1","e2"),"epoch change resets");
+   check(!PollBatch.shouldReset(false,false,9,5,"e2","e2"),"same epoch stays incremental");
+   check(PollBatch.effectiveSince(true,7)==0&&PollBatch.effectiveSince(false,7)==7,"effective cursor");
+   check(!PollBatch.isSeed(true,false)&&PollBatch.isSeed(true,true)&&PollBatch.isSeed(false,false),"seed decisions");
+   check(!PollBatch.isNewEvent(5,5)&&PollBatch.isNewEvent(6,5),"new event cursor");
+   check(PollBatch.merge(new JSONArray().put(event("session/subscribed","b")),
+       new JSONArray().put(new JSONObject().put("seq",3).put("event",event("session/event","e"))),
+       new JSONArray().put(event("approval/requested","P")),2).length()==3,"merge keeps all three sources");
+   check(PollBatch.merge(null,new JSONArray().put(new JSONObject().put("seq",2).put("event",event("session/event","old"))),null,2).length()==0,"cursor filters old events");
+   check(PollBatch.isAssistantMessage(new JSONObject().put("payload",new JSONObject().put("type","assistant/message"))),"assistant detection");
+   check(!PollBatch.identityChanged("http://host/","token","http://host","token"),"trailing slash is same identity");
+   check(PollBatch.identityChanged("http://host","token","http://host","other"),"credential change detected");
+   check(PollBatch.identityChanged("http://host","token","http://other","token"),"host change detected");
+
+   // --- host/credential switch clears the old identity only, keeps tombstones ---
+   Context ids=new Context();
+   JSONObject startA=new JSONObject().put("payload",new JSONObject().put("type","host/session-status").put("sessionId","SA").put("running",true));
+   JSONObject endA=new JSONObject().put("payload",new JSONObject().put("type","host/session-status").put("sessionId","SA").put("running",false));
+   JSONObject startB=new JSONObject().put("payload",new JSONObject().put("type","host/session-status").put("sessionId","SB").put("running",true));
+   JSONObject endB=new JSONObject().put("payload",new JSONObject().put("type","host/session-status").put("sessionId","SB").put("running",false));
+   TaskNotifications.handle(ids,"http://a","ta",startA,true,false);
+   TaskNotifications.handle(ids,"http://a","ta",endA,true,false);
+   TaskNotifications.handle(ids,"http://b","tb",startB,true,false);
+   TaskNotifications.handle(ids,"http://b","tb",endB,true,false);
+   check(ids.manager.posts==2,"each host notifies its own task result");
+   PendingNotifications.handle(ids,"http://a","ta",event("approval/requested","KeepA"),true);
+   PendingNotifications.handle(ids,"http://b","tb",event("approval/requested","KeepB"),true);
+   check(ids.manager.active.size()==4,"both identities have active notifications");
+   String hostA=PendingNotifications.identity("http://a","ta"),hostB=PendingNotifications.identity("http://b","tb");
+   SharedPreferences taskPrefs=ids.getSharedPreferences("dsh_remote_task_results",0);
+   SharedPreferences attentionPrefs=ids.getSharedPreferences("dsh_remote_attention",0);
+   check(countPrefix(taskPrefs,"run:"+hostA+":")==1&&countPrefix(taskPrefs,"run:"+hostB+":")==1,"task state is host scoped");
+   check(countPrefix(taskPrefs,"posted-notification:result:"+hostA+":")==1,"posted task tag tracked per host");
+   int beforeSwitch=ids.manager.posts;
+   PendingNotifications.clearForIdentity(ids,"http://a/","ta");
+   TaskNotifications.clearForIdentity(ids,"http://a/","ta");
+   check(ids.manager.active.size()==2,"old identity notifications canceled and new identity kept");
+   check(countPrefix(taskPrefs,"run:"+hostA+":")==0&&countPrefix(taskPrefs,"running:"+hostA+":")==0
+       &&countPrefix(taskPrefs,"posted:"+hostA+":")==0&&countPrefix(taskPrefs,"host:"+hostA+":")==0
+       &&countPrefix(taskPrefs,"time:"+hostA+":")==0,"old identity task state cleared");
+   check(countPrefix(taskPrefs,"run:"+hostB+":")==1,"other identity task state kept");
+   check(countPrefix(taskPrefs,"posted-notification:result:"+hostA+":")==0,"old identity notification tracking cleared");
+   check(countPrefix(attentionPrefs,"active:"+hostA+":")==0&&countPrefix(attentionPrefs,"active:"+hostB+":")==1,"attention ownership kept per identity");
+   check(attentionPrefs.contains("seen:"+hostA+":a:KeepA")&&attentionPrefs.contains("seen:"+hostB+":a:KeepB"),"seen tombstones kept");
+   PendingNotifications.handle(ids,"http://a","ta",event("approval/requested","KeepA"),true);
+   check(ids.manager.posts==beforeSwitch,"old identity cannot re-notify an already seen request");
    System.out.println("policy checks passed");
   }
  }`
  }
  for(const [name,text] of Object.entries(sources)){const file=path.join(dir,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,text)}
  const actual=path.join(dir,'com/dshremote/app/PendingNotifications.java');fs.copyFileSync(path.join(__dirname,'../android/app/src/main/java/com/dshremote/app/PendingNotifications.java'),actual)
- const build=spawnSync('javac',['-encoding','UTF-8','-d',dir,...Object.keys(sources).map(name=>path.join(dir,name)),actual],{encoding:'utf8',windowsHide:true})
+ for(const name of ['TaskReminderPolicy.java','TaskNotifications.java','PollBatch.java'])fs.copyFileSync(path.join(__dirname,'../android/app/src/main/java/com/dshremote/app',name),path.join(dir,'com/dshremote/app',name))
+ const taskSources=['TaskReminderPolicy.java','TaskNotifications.java','PollBatch.java'].map(name=>path.join(dir,'com/dshremote/app',name))
+ const build=spawnSync('javac',['-encoding','UTF-8','-d',dir,...Object.keys(sources).map(name=>path.join(dir,name)),actual,...taskSources],{encoding:'utf8',windowsHide:true})
  assert.equal(build.status,0,build.stderr)
  const run=spawnSync('java',['-cp',dir,'com.dshremote.app.PendingTest'],{encoding:'utf8',windowsHide:true});assert.equal(run.status,0,run.stderr);assert.match(run.stdout,/policy checks passed/)
 })

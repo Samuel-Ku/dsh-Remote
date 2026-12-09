@@ -16,6 +16,8 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.FileProvider;
 
 import com.getcapacitor.BridgeActivity;
@@ -25,14 +27,75 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
+  private final CloudRelayRegistration cloudRelayRegistration = new CloudRelayRegistration(this, this::checkCloudRelayMessages);
+  private boolean cloudRelayPortalOpened;
+  private boolean cloudRelayForeground;
+  private int lastCloudRelayUnread;
+  private final AtomicReference<String> pendingRelayActivation = new AtomicReference<>();
+  private final ActivityResultLauncher<Intent> cloudRelayPortal = registerForActivityResult(
+      new ActivityResultContracts.StartActivityForResult(), result -> {
+        Intent data = result.getData();
+        if (result.getResultCode() != RESULT_OK || data == null) return;
+        String activation = data.getStringExtra(CloudRelayActivity.RESULT_ACTIVATION);
+        if (activation == null || activation.length() > 1024) return;
+        pendingRelayActivation.set(activation);
+        if (getBridge() != null) getBridge().getWebView().evaluateJavascript(
+            "window.dispatchEvent(new Event('dsh-relay-activation'))", null);
+      });
+  @Override
+  protected void load() {
+    // Clear only the resource cache, before Capacitor starts loading the page.
+    // SharedPreferences, cookies, localStorage and IndexedDB are not touched.
+    android.webkit.WebView cacheView = null;
+    try (InputStream input = getAssets().open("public/build.json")) {
+      java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+      byte[] buffer = new byte[1024]; int count;
+      while ((count = input.read(buffer)) >= 0) {
+        bytes.write(buffer, 0, count);
+        if (bytes.size() > 4096) throw new java.io.IOException("INVALID_BUILD_METADATA");
+      }
+      String build = new JSONObject(bytes.toString("UTF-8")).getString("buildId");
+      if (!build.matches("[a-f0-9]{64}")) throw new java.io.IOException("INVALID_BUILD_METADATA");
+      SharedPreferences state = getSharedPreferences("dsh-resource-build", Context.MODE_PRIVATE);
+      if (!build.equals(state.getString("loaded", ""))) {
+        cacheView = new android.webkit.WebView(this);
+        cacheView.clearCache(true);
+        state.edit().putString("loaded", build).commit();
+      }
+    } catch (Exception ignored) {
+      // Missing metadata is not permission to clear application data.
+    } finally { if (cacheView != null) cacheView.destroy(); }
+    super.load();
+  }
 
   private final Handler main = new Handler(Looper.getMainLooper());
+  private final Runnable pollCloudRelay = new Runnable() {
+    @Override public void run() {
+      cloudRelayRegistration.refresh();
+      main.postDelayed(this, 60000);
+    }
+  };
+
+  private void checkCloudRelayMessages() {
+    if (!cloudRelayForeground) return;
+    if ("none".equals(cloudRelayRegistration.status())) {
+      lastCloudRelayUnread = 0;
+      main.removeCallbacks(pollCloudRelay);
+      return;
+    }
+    int unread = cloudRelayRegistration.unreadMessages();
+    if (unread < 0) return;
+    if (unread > lastCloudRelayUnread) Toast.makeText(this, R.string.cloud_relay_unread, Toast.LENGTH_LONG).show();
+    lastCloudRelayUnread = unread;
+  }
   private volatile String overlapInsets = "{\"top\":0,\"bottom\":0,\"mode\":\"overlap\"}";
   private volatile String pendingNavigation = "";
+  private LanDiscovery lanDiscovery;
   private static final int DIAGNOSTIC_EXPORT_REQUEST = 0x4453;
   private volatile String pendingDiagnosticExport = "";
   private volatile String diagnosticExportStatus = "idle";
@@ -63,6 +126,7 @@ public class MainActivity extends BridgeActivity {
 
   private void rememberPendingNavigation(Intent intent) {
     if (intent == null || !PendingNotifications.ACTION_OPEN.equals(intent.getAction())) return;
+    if (intent.getStringExtra("pending_session") == null || intent.getStringExtra("pending_session").isEmpty()) return;
     try {
       JSONObject value = new JSONObject();
       value.put("base", intent.getStringExtra("pending_base"));
@@ -108,6 +172,7 @@ public class MainActivity extends BridgeActivity {
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
+    new Thread(() -> EncryptedDownloads.cleanup(getApplicationContext()), "DSH-download-cleanup").start();
     rememberPendingNavigation(getIntent());
     // DSH Remote 走局域网 http 网关: 显式允许混合内容(https 壳加载 http API)
     try {
@@ -125,6 +190,9 @@ public class MainActivity extends BridgeActivity {
       bridge.getWebView().addJavascriptInterface(updateBridge, "NativeFile");
       BackgroundBridge backgroundBridge = new BackgroundBridge();
       bridge.getWebView().addJavascriptInterface(backgroundBridge, "NativeBackground");
+      lanDiscovery = new LanDiscovery(this);
+      bridge.getWebView().addJavascriptInterface(lanDiscovery, "NativeLan");
+      bridge.getWebView().addJavascriptInterface(E2eeBridge.get(this), "NativeE2ee");
     } catch (Throwable ignored) {
     }
   }
@@ -139,10 +207,33 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override
+  public void onResume() {
+    super.onResume();
+    cloudRelayForeground = true;
+    if (cloudRelayPortalOpened) {
+      cloudRelayPortalOpened = false;
+      cloudRelayRegistration.invalidate();
+    }
+    main.removeCallbacks(pollCloudRelay);
+    main.post(pollCloudRelay);
+  }
+
+  @Override
   public void onPause() {
+    cloudRelayForeground = false;
+    main.removeCallbacks(pollCloudRelay);
+    cloudRelayRegistration.dispose();
+    if (lanDiscovery != null) lanDiscovery.cancel();
     RemotePollService.restoreIfEnabled(this, false);
     PeakReminderService.restoreIfEnabled(this, false);
     super.onPause();
+  }
+
+  @Override public void onDestroy() {
+    main.removeCallbacks(pollCloudRelay);
+    cloudRelayRegistration.dispose();
+    if (lanDiscovery != null) lanDiscovery.destroy();
+    super.onDestroy();
   }
 
   private class UpdateBridge {
@@ -175,20 +266,53 @@ public class MainActivity extends BridgeActivity {
     public String getDiagnosticExportStatus() { return diagnosticExportStatus; }
 
     private volatile String downloadStatus = "{\"phase\":\"idle\"}";
-    private final java.util.concurrent.atomic.AtomicBoolean downloading = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile String officialReleaseStatus = "{\"phase\":\"idle\"}";
+    private boolean downloading;
 
     @JavascriptInterface
     public String getDownloadStatus() { return downloadStatus; }
 
-    private void progress(String phase, long received, long total, String error) {
+    @JavascriptInterface
+    public synchronized void checkOfficialRelease() {
+      if (officialReleaseStatus.equals("{\"phase\":\"checking\"}")) return;
+      officialReleaseStatus = "{\"phase\":\"checking\"}";
+      new Thread(() -> {
+        try { officialReleaseStatus = OfficialAndroidRelease.latest().toString(); }
+        catch (Exception error) { officialReleaseStatus = "{\"phase\":\"error\"}"; }
+      }, "DSH-official-update-check").start();
+    }
+
+    @JavascriptInterface
+    public String getOfficialReleaseStatus() { return officialReleaseStatus; }
+
+    @JavascriptInterface
+    public String getInstalledVersion() {
+      try {
+        return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+      } catch (android.content.pm.PackageManager.NameNotFoundException error) {
+        return "";
+      }
+    }
+
+    private void progress(String phase, long received, long total) {
+      updateStatus(phase, received, total, "", "");
+    }
+
+    private void updateStatus(String phase, long received, long total, String code, String error) {
       try {
         JSONObject value = new JSONObject();
         value.put("phase", phase);
         value.put("received", received);
         value.put("total", total);
+        value.put("code", code);
         value.put("error", error);
         downloadStatus = value.toString();
       } catch (Exception ignored) {}
+    }
+
+    private synchronized void finishDownload(String phase, long received, long total, String code, String error) {
+      updateStatus(phase, received, total, code, error);
+      downloading = false;
     }
     /** 把系统栏真实 inset(dp) 交给前端, 处理刘海/状态栏/手势条 */
     @JavascriptInterface
@@ -207,6 +331,9 @@ public class MainActivity extends BridgeActivity {
         safeName = dot > 0 ? safeName.substring(0, dot) + suffix + safeName.substring(dot) : safeName + suffix;
       }
       try {
+        // DownloadManager persists requests beyond our process. Never give it
+        // an ephemeral local proxy URL which another app could later bind.
+        if (!url.equals(E2eeBridge.rewrite(MainActivity.this, url))) return EncryptedDownloads.enqueue(MainActivity.this,url,safeName,token);
         DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
         if (dm == null) throw new IllegalStateException("DownloadManager unavailable");
         DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
@@ -241,6 +368,7 @@ public class MainActivity extends BridgeActivity {
 
     @JavascriptInterface
     public String getFileDownloadStatus(String id) {
+      if (id != null && id.startsWith("e2ee-")) return EncryptedDownloads.status(MainActivity.this,id);
       JSONObject result = new JSONObject();
       try {
         String name = getSharedPreferences("dsh_remote_downloads", MODE_PRIVATE).getString(id, null);
@@ -273,80 +401,200 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface
-    public void downloadAndInstall(String url) {
-      downloadVerifiedAndInstall(url, "");
+    public boolean downloadOfficialRelease(String version, String expectedHash) {
+      try { return downloadUpdate(OfficialAndroidRelease.apkUrl(version), expectedHash, true); }
+      catch (IllegalArgumentException error) { return false; }
     }
 
     @JavascriptInterface
     public boolean downloadVerifiedAndInstall(String url, String expectedHash) {
-      if (url == null || !url.matches("(?i)^https?://.+") || !downloading.compareAndSet(false, true)) return false;
-      progress("downloading", 0, 0, "");
+      return downloadUpdate(url, expectedHash, false);
+    }
+
+    private synchronized boolean downloadUpdate(String url, String expectedHash, boolean official) {
+      if (url == null || !url.matches("(?i)^https?://.+")
+          || expectedHash == null || !expectedHash.matches("(?i)[a-f0-9]{64}")
+          || downloading) return false;
+      downloading = true;
+      progress("downloading", 0, 0);
       new Thread(() -> {
         File apk = null;
         HttpURLConnection conn = null;
         long received = 0, total = 0;
+        String failure = "storage", detail = "";
         try {
           File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
           if (dir == null) throw new IllegalStateException("download dir unavailable");
           apk = new File(dir, "dsh-remote-update.apk");
 
-          conn = (HttpURLConnection) new URL(url).openConnection();
+          failure = "unavailable";
+          String transportUrl = official ? url : E2eeBridge.rewrite(MainActivity.this, url);
+          conn = official ? (HttpURLConnection) new URL(url).openConnection() : E2eeBridge.open(MainActivity.this, url);
           conn.setConnectTimeout(15000);
           conn.setReadTimeout(60000);
-          conn.setInstanceFollowRedirects(true);
+          conn.setInstanceFollowRedirects(transportUrl.equals(url));
           conn.setRequestProperty("Accept", "application/vnd.android.package-archive");
-          if (conn.getResponseCode() != 200) throw new IllegalStateException("HTTP " + conn.getResponseCode());
+          int status = conn.getResponseCode();
+          if (status != 200) {
+            if (status >= 300 && status < 500 && status != 404 && status != 408 && status != 429) failure = "http";
+            if (status >= 100) detail = "HTTP " + status;
+            throw new java.io.IOException("APK response unavailable");
+          }
           total = Math.max(0, conn.getContentLengthLong());
           java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
           long lastUpdate = 0;
-          try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(apk)) {
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-              out.write(buf, 0, n);
-              digest.update(buf, 0, n);
-              received += n;
-              long now = SystemClock.elapsedRealtime();
-              if (now - lastUpdate >= 200) { progress("downloading", received, total, ""); lastUpdate = now; }
+          try (InputStream in = conn.getInputStream()) {
+            failure = "storage";
+            try (FileOutputStream out = new FileOutputStream(apk)) {
+              byte[] buf = new byte[65536];
+              for (;;) {
+                failure = "unavailable";
+                int n = in.read(buf);
+                failure = "storage";
+                if (n == -1) break;
+                out.write(buf, 0, n);
+                digest.update(buf, 0, n);
+                received += n;
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastUpdate >= 200) {
+                  progress("downloading", received, total);
+                  lastUpdate = now;
+                }
+              }
             }
           }
+          failure = "unavailable";
+          if (total > 0 && received != total) throw new java.io.IOException("Incomplete APK");
+          failure = "verify";
           if (!apk.exists() || apk.length() < 1024) throw new IllegalStateException("下载内容为空");
-          if (total > 0 && received != total) throw new IllegalStateException("下载不完整");
-          progress("verifying", received, total, "");
-          if (expectedHash != null && !expectedHash.isEmpty()) {
-            StringBuilder actual = new StringBuilder();
-            for (byte b : digest.digest()) actual.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
-            if (!actual.toString().equalsIgnoreCase(expectedHash)) throw new IllegalStateException("SHA-256 校验失败");
-          }
+          progress("verifying", received, total);
+          StringBuilder actual = new StringBuilder();
+          for (byte b : digest.digest()) actual.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
+          if (!actual.toString().equalsIgnoreCase(expectedHash)) throw new IllegalStateException("APK checksum mismatch");
 
+          failure = "installer";
           Intent intent = new Intent(Intent.ACTION_VIEW);
           Uri uri = FileProvider.getUriForFile(
               MainActivity.this, getPackageName() + ".fileprovider", apk);
           intent.setDataAndType(uri, "application/vnd.android.package-archive");
           intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+          long size = received;
           main.post(() -> {
             try {
               startActivity(intent);
-              progress("complete", new File(dir, "dsh-remote-update.apk").length(), new File(dir, "dsh-remote-update.apk").length(), "");
-            } catch (Exception e) { progress("error", 0, 0, e.getMessage()); }
-            finally { downloading.set(false); }
+              finishDownload("installer", size, size, "", "");
+            } catch (Exception error) {
+              finishDownload("error", size, size, "installer", "");
+            }
           });
-        } catch (Exception e) {
+        } catch (Exception error) {
           if (apk != null) apk.delete();
-          String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-          progress("error", received, total, msg);
-          downloading.set(false);
-          main.post(() -> Toast.makeText(MainActivity.this, "更新下载失败：" + msg, Toast.LENGTH_LONG).show());
-        } finally { if (conn != null) conn.disconnect(); }
-      }).start();
+          finishDownload("error", received, total, failure, detail);
+        } finally {
+          if (conn != null) {
+            if (!official) E2eeBridge.release(conn);
+            conn.disconnect();
+          }
+        }
+      }, "DSH-apk-download").start();
       return true;
     }
   }
 
   private class BackgroundBridge {
     @JavascriptInterface
+    public void openCloudRelay() {
+      openCloudRelayPortal(false, false);
+    }
+
+    @JavascriptInterface
+    public void openCloudRelayManagement() { openCloudRelayPortal(true, false); }
+
+    @JavascriptInterface
+    public void openCloudRelayInbox() { openCloudRelayPortal(true, true); }
+
+    @JavascriptInterface
+    public void openCloudRelayAutomaticCheckout(String ticket) {
+      if (ticket != null && ticket.matches("[a-f0-9]{32}")) openCloudRelayPortal(false, false, ticket);
+    }
+
+    @JavascriptInterface
+    public String cloudRelayAutomaticActivation(String ticket) { return cloudRelayRegistration.activation(ticket); }
+
+    @JavascriptInterface
+    public void refreshCloudRelayAutomaticActivation(String ticket) {
+      if (ticket != null && ticket.matches("[a-f0-9]{32}")) {
+        runOnUiThread(() -> { if (cloudRelayForeground) cloudRelayRegistration.refresh(ticket); });
+      }
+    }
+
+    @JavascriptInterface
+    public String cloudRelayRegistration() { return cloudRelayRegistration.status(); }
+
+    @JavascriptInterface
+    public long cloudRelayRegistrationExpiresAt() { return cloudRelayRegistration.expiresAt(); }
+
+    @JavascriptInterface
+    public boolean cloudRelayRegistrationCanAddPacks() { return cloudRelayRegistration.addonAvailable(); }
+
+    @JavascriptInterface
+    public int cloudRelayUnreadMessages() { return cloudRelayRegistration.unreadMessages(); }
+
+    @JavascriptInterface
+    public String takeCloudRelayActivation() { return pendingRelayActivation.getAndSet(null); }
+
+    @JavascriptInterface
+    public void refreshCloudRelayRegistration() {
+      runOnUiThread(() -> { if (cloudRelayForeground) cloudRelayRegistration.refresh(); });
+    }
+
+    private void openCloudRelayPortal(boolean manage, boolean inbox) {
+      openCloudRelayPortal(manage, inbox, null);
+    }
+
+    private void openCloudRelayPortal(boolean manage, boolean inbox, String ticket) {
+      runOnUiThread(() -> {
+        cloudRelayPortalOpened = true;
+        cloudRelayRegistration.dispose();
+        cloudRelayPortal.launch(new Intent(MainActivity.this, CloudRelayActivity.class)
+            .putExtra(CloudRelayActivity.EXTRA_MANAGE, manage).putExtra(CloudRelayActivity.EXTRA_INBOX, inbox)
+            .putExtra(CloudRelayActivity.EXTRA_AUTOMATIC_TICKET, ticket));
+      });
+    }
+
+    @JavascriptInterface
+    public void handleTaskEvent(String base, String token, String json, boolean replay) {
+      try {
+        synchronized (PendingNotifications.class) {
+          SharedPreferences prefs = getSharedPreferences("dsh_remote_bg", MODE_PRIVATE);
+          if (!base.equals(prefs.getString("base", "")) || !token.equals(prefs.getString("token", ""))) return;
+          TaskNotifications.handle(MainActivity.this, base, token, new JSONObject(json), prefs.getBoolean("notify_task_done", true), replay);
+        }
+      } catch (Exception ignored) {}
+    }
+
+    @JavascriptInterface
+    public boolean testNotification(String kind) {
+      SharedPreferences prefs = getSharedPreferences("dsh_remote_bg", MODE_PRIVATE);
+      return TaskNotifications.test(MainActivity.this, prefs.getString("base", ""), prefs.getString("token", ""), kind);
+    }
+
+    @JavascriptInterface
     public void handlePendingEvent(String base, String token, String json, boolean enabled) {
-      try { PendingNotifications.handle(MainActivity.this, base, token, new JSONObject(json), enabled); } catch (Exception ignored) {}
+      try {
+        JSONObject frame = new JSONObject(json);
+        synchronized (PendingNotifications.class) {
+          // After a host/credential switch, a delayed foreground frame from the
+          // old identity must not create a new reminder. The saved pair is written
+          // by syncBgConfig() at startup and on every server/token change; the
+          // check shares the lock used by saveBackgroundConfig().
+          SharedPreferences prefs = getSharedPreferences("dsh_remote_bg", MODE_PRIVATE);
+          String savedBase = prefs.getString("base", ""), savedToken = prefs.getString("token", "");
+          if (!savedBase.isEmpty() && !savedToken.isEmpty()
+              && (!base.equals(savedBase) || !token.equals(savedToken))) return;
+          PendingNotifications.handle(MainActivity.this, base, token, frame, enabled);
+        }
+      } catch (Exception ignored) {}
     }
 
     @JavascriptInterface
@@ -383,10 +631,16 @@ public class MainActivity extends BridgeActivity {
         boolean notifyTaskDone = o.optBoolean("notifyTaskDone", true);
         SharedPreferences prefs = getSharedPreferences("dsh_remote_bg", MODE_PRIVATE);
         synchronized (PendingNotifications.class) {
-          boolean changed = !base.equals(prefs.getString("base", "")) || !token.equals(prefs.getString("token", ""));
+          String oldBase = prefs.getString("base", ""), oldToken = prefs.getString("token", "");
+          boolean changed = PollBatch.identityChanged(oldBase, oldToken, base, token);
           if (changed) {
-            PendingNotifications.clear(MainActivity.this);
-            prefs.edit().remove("seq_mux").remove("seq_host").remove("epoch_mux").remove("epoch_host").apply();
+            // Old host/credentials: cancel delivered reminders for that identity,
+            // drop its task run state and transcript pointers, but keep the
+            // `seen:` tombstones so an old replay cannot resurrect a reminder.
+            PendingNotifications.clearForIdentity(MainActivity.this, oldBase, oldToken);
+            TaskNotifications.clearForIdentity(MainActivity.this, oldBase, oldToken);
+            prefs.edit().remove("seq_mux").remove("seq_host").remove("epoch_mux").remove("epoch_host")
+                .remove("seeded_mux").remove("seeded_host").remove("last_success_at").remove("last_http_status").apply();
           }
           SharedPreferences.Editor editor = prefs.edit()
               .putBoolean("enabled", enabled)
@@ -400,8 +654,15 @@ public class MainActivity extends BridgeActivity {
         }
         Intent intent = new Intent(MainActivity.this, RemotePollService.class);
         if (enabled) {
+          // refresh=true restarts the loop immediately, so a new interval takes
+          // effect without waiting for the old delay. onStartCommand bumps the
+          // service generation; an in-flight long poll from the previous round
+          // is discarded on return and cannot post a duplicate reminder.
           return RemotePollService.restoreIfEnabled(MainActivity.this, true);
         } else {
+          // The enabled=false flag is stored before stopService(); an in-flight
+          // poll re-checks it under the PendingNotifications lock and returns
+          // without posting anything.
           stopService(intent);
           prefs.edit().putString("service_state", "disabled").remove("service_error").apply();
         }
@@ -434,6 +695,13 @@ public class MainActivity extends BridgeActivity {
         }
         android.app.NotificationManager notifications = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (notifications != null && android.os.Build.VERSION.SDK_INT >= 24) o.put("notificationsEnabled", notifications.areNotificationsEnabled());
+        TaskNotifications.channel(MainActivity.this);
+        if (notifications != null && android.os.Build.VERSION.SDK_INT >= 26) {
+          android.app.NotificationChannel attention = notifications.getNotificationChannel("dsh_remote_attention");
+          android.app.NotificationChannel results = notifications.getNotificationChannel(TaskNotifications.CHANNEL);
+          o.put("attentionChannelEnabled", attention == null || attention.getImportance() != android.app.NotificationManager.IMPORTANCE_NONE);
+          o.put("taskChannelEnabled", results != null && results.getImportance() != android.app.NotificationManager.IMPORTANCE_NONE);
+        }
         return o.toString();
       } catch (Throwable t) {
         return "{\"enabled\":false,\"intervalMin\":1,\"loginExpired\":false,\"notifyTaskDone\":true}";

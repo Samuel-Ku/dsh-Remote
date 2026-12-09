@@ -38,6 +38,7 @@ const os = require('node:os')
 const crypto = require('node:crypto')
 const zlib = require('node:zlib')
 const { pipeline } = require('node:stream')
+const { pipeline: pipelineAsync, finished } = require('node:stream/promises')
 
 // BEGIN GENERATED RELAY HOST
 const embeddedRelayHost = (() => {
@@ -65,10 +66,51 @@ function publicKey(value) {
 }
 const digest = value => crypto.createHash('sha256').update(value).digest('hex')
 const live = (grant, now = Date.now()) => grant && !grant.revokedAt && grant.expiresAt > now
-const signingText = (nonce, id, role, session = '') => Buffer.from(JSON.stringify(['dsh-relay-v1', nonce, id, role, session]))
+const isEarlyTest = grant => grant?.displayPlan === 'early-test' && !grant.plan
+const RENEW_WINDOW = 7 * 86400000
+const SPONSOR_ORDER_WINDOW = 3 * 86400000
+const SPONSOR_PACK_BYTES = 5_000_000_000
+const renewalWindow = (state, grant) => state.sponsorship?.serviceOrders && grant.sponsorPeriods ? SPONSOR_ORDER_WINDOW : RENEW_WINDOW
+const reserved = (row, now) => row.status === 'submitted' || row.status === 'draft' && row.reservedUntil > now
+function holdsSlot(grant, now, window = RENEW_WINDOW) {
+  if (grant.revokedAt) return false
+  if (live(grant, now)) return true
+  const deadline = grant.expiresAt + window
+  return grant.plan === 'sponsor-basic' && (window === RENEW_WINDOW ? now <= deadline : now < deadline)
+}
+function currentGrant(grant, now) {
+  if (!grant?.sponsorPeriods) return grant
+  const period = grant.sponsorPeriods.findLast(period => period.startsAt <= now)
+  return { ...grant, periodStartsAt: period?.startsAt, expiresAt: period?.expiresAt ?? 0,
+    serviceExpiresAt: grant.expiresAt, packIds: period?.packIds || [] }
+}
+function occupiedSlots(state, now) {
+  const occupied = new Set(state.grants.filter(grant => holdsSlot(grant, now, renewalWindow(state, grant))).map(grant => grant.id))
+  let newDrafts = 0
+  for (const row of state.sponsorship?.applications || []) {
+    if (!reserved(row, now) || row.order?.kind === 'packs') continue
+    const grantId = row.orderGrantId || row.renewalGrantId
+    if (grantId) occupied.add(grantId)
+    else newDrafts++
+  }
+  return occupied.size + newDrafts
+}
+const signingText = (nonce, id, role, session = '', e2ee, fileLane = false) => Buffer.from(JSON.stringify(
+  e2ee ? ['dsh-relay-e2ee-v1', nonce, id, role, session, e2ee.routeTokenHash, e2ee.policy, ...(e2ee.allowPlain === undefined ? [] : [e2ee.allowPlain]), ...(e2ee.devices === undefined ? [] : [e2ee.devices.map(d => [d.id, d.routeTokenHash, d.expiresAt])]), ...(fileLane ? ['file-lane-v1'] : [])] : ['dsh-relay-v1', nonce, id, role, session]))
+function issueInState(state, { label = '', domain, expiresAt, plan, now = Date.now() } = {}) {
+  if (state.grants.filter(g => live(g, now)).length >= state.maxUsers) throw fault('PILOT_FULL', 409)
+  const id = crypto.randomBytes(8).toString('hex')
+  const assigned = hostname(domain || `r-${id}.${state.baseDomain}`)
+  if (!assigned.endsWith('.' + state.baseDomain) || assigned === new URL(state.origin).hostname || assigned === state.tunnelHost) throw fault('INVALID_TENANT_DOMAIN')
+  if (state.grants.some(g => g.domain === assigned)) throw fault('DOMAIN_ALREADY_ASSIGNED', 409)
+  const code = `dsrp_${id}.${crypto.randomBytes(32).toString('base64url')}`
+  const grant = { id, label: String(label).slice(0, 80), domain: assigned, expiresAt, createdAt: now, codeHash: digest(code), publicKey: null, revokedAt: null, ...(plan ? { plan } : {}) }
+  state.grants.push(grant)
+  return { code, grant }
+}
 
 class Registry {
-  constructor(file) { this.file = path.resolve(file) }
+  constructor(file, now = Date.now) { this.file = path.resolve(file); this.now = now }
   read() {
     const state = JSON.parse(fs.readFileSync(this.file, 'utf8'))
     if (state.version !== 1 || !Array.isArray(state.grants)) throw fault('INVALID_REGISTRY', 503)
@@ -83,8 +125,10 @@ class Registry {
       const result = fn(state)
       const temp = this.file + '.' + crypto.randomBytes(8).toString('hex') + '.tmp'
       try {
-        fs.writeFileSync(temp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+        const output = fs.openSync(temp, 'wx', 0o600)
+        try { fs.writeFileSync(output, JSON.stringify(state, null, 2) + '\n'); fs.fsyncSync(output) } finally { fs.closeSync(output) }
         fs.renameSync(temp, this.file)
+        if (process.platform !== 'win32') { const dir = fs.openSync(path.dirname(this.file), 'r'); try { fs.fsyncSync(dir) } finally { fs.closeSync(dir) } }
       } finally { try { fs.unlinkSync(temp) } catch {} }
       return result
     } finally { fs.closeSync(fd); fs.unlinkSync(lock) }
@@ -105,18 +149,15 @@ class Registry {
     const expires = Number(expiresAt)
     if (!Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + 90 * 86400000) throw fault('INVALID_EXPIRY')
     return this.change(state => {
-      if (state.grants.filter(g => live(g)).length >= state.maxUsers) throw fault('PILOT_FULL', 409)
-      const id = crypto.randomBytes(8).toString('hex')
-      const assigned = hostname(domain || `r-${id}.${state.baseDomain}`)
-      if (!assigned.endsWith('.' + state.baseDomain) || assigned === new URL(state.origin).hostname || assigned === state.tunnelHost) throw fault('INVALID_TENANT_DOMAIN')
-      if (state.grants.some(g => g.domain === assigned)) throw fault('DOMAIN_ALREADY_ASSIGNED', 409)
-      const code = `dsrp_${id}.${crypto.randomBytes(32).toString('base64url')}`
-      const grant = { id, label: String(label).slice(0, 80), domain: assigned, expiresAt: expires, createdAt: Date.now(), codeHash: digest(code), publicKey: null, revokedAt: null }
-      state.grants.push(grant)
+      if (occupiedSlots(state, Date.now()) >= state.maxUsers) throw fault('PILOT_FULL', 409)
+      const { code, grant } = issueInState(state, { label, domain, expiresAt: expires })
       return { code, grant: this.view(grant) }
     })
   }
-  view(g) { return { id: g.id, label: g.label, domain: g.domain, expiresAt: g.expiresAt, state: g.revokedAt ? 'revoked' : !live(g) ? 'expired' : g.publicKey ? 'bound' : 'invited', fingerprint: g.publicKey ? digest(g.publicKey) : null } }
+  view(grant) {
+    const now = this.now(), g = currentGrant(grant, now)
+    return { id: g.id, label: g.label, domain: g.domain, expiresAt: g.expiresAt, state: g.revokedAt ? 'revoked' : !live(g, now) ? 'expired' : g.publicKey ? 'bound' : 'invited', fingerprint: g.publicKey ? digest(g.publicKey) : null }
+  }
   list() { return this.read().grants.map(g => this.view(g)) }
   revoke(id) {
     return this.change(state => {
@@ -127,21 +168,36 @@ class Registry {
     })
   }
   enroll(code, key) {
-    const match = /^dsrp_([a-f0-9]{16})\.[A-Za-z0-9_-]{43}$/.exec(String(code || ''))
+    const match = /^(dsrp|dsra)_([a-f0-9]{16})\.[A-Za-z0-9_-]{43}$/.exec(String(code || ''))
     if (!match) throw fault('INVALID_AUTHORIZATION', 403)
     const normalized = publicKey(key)
     return this.change(state => {
-      const grant = state.grants.find(g => g.id === match[1])
-      if (!live(grant) || !crypto.timingSafeEqual(Buffer.from(grant.codeHash, 'hex'), Buffer.from(digest(code), 'hex'))) throw fault('INVALID_AUTHORIZATION', 403)
+      const grant = state.grants.find(g => g.id === match[2])
+      const now = this.now()
+      const codeHash = digest(code)
+      const matchesHash = hash => /^[a-f0-9]{64}$/.test(hash || '') &&
+        crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(codeHash, 'hex'))
+      const activation = match[1] === 'dsra' ? [grant?.activation, grant?.inboxActivation].find(item => matchesHash(item?.hash)) : null
+      const expected = match[1] === 'dsrp' ? grant?.codeHash : activation?.hash
+      const current = currentGrant(grant, now)
+      if (!live(current, now) || !matchesHash(expected)) throw fault('INVALID_AUTHORIZATION', 403)
+      if (activation && (activation.expiresAt <= now || activation.codeHash !== grant.codeHash)) throw fault('ACTIVATION_FILE_EXPIRED', 409)
       if (grant.publicKey && grant.publicKey !== normalized) throw fault('HOST_ALREADY_BOUND', 409)
       grant.publicKey = normalized
-      return { grantId: grant.id, domain: grant.domain, expiresAt: grant.expiresAt, publicUrl: `https://${grant.domain}`, dailyLimitBytes: 5_000_000_000, timezone: 'Asia/Shanghai', transport: 'https-upgrade', tunnelOrigin: state.origin, tunnelHost: state.tunnelHost, tunnelPort: state.tunnelPort }
+      // The first bind consumes the grant for all other hosts. The same public
+      // key can recover a lost enrollment reply until the file expires.
+      const display = isEarlyTest(grant) ? { displayPlan: 'early-test' } : {}
+      const packs = current.packIds?.length || 0
+      // Older gateways use this enrollment flag to choose the signed tunnel
+      // policy. File access is instead enabled by authenticated live usage.
+      return { grantId: grant.id, domain: grant.domain, expiresAt: grant.expiresAt, publicUrl: `https://${grant.domain}`, ...display, ...(grant.plan === 'sponsor-basic' ? { quotaPeriod: 'month', monthlyLimitBytes: SPONSOR_PACK_BYTES * (1 + packs), fileTransfer: false } : { dailyLimitBytes: 5_000_000_000 }), timezone: 'Asia/Shanghai', transport: 'https-upgrade', tunnelOrigin: state.origin, tunnelHost: state.tunnelHost, tunnelPort: state.tunnelPort }
     })
   }
-  get(id) { return this.read().grants.find(g => g.id === id) }
+  get(id) { return currentGrant(this.read().grants.find(g => g.id === id), this.now()) }
+  byDomain(domain) { return currentGrant(this.read().grants.find(g => g.domain === domain), this.now()) }
 }
 
-module.exports = { Registry, fault, hostname, publicKey, digest, live, signingText }
+module.exports = { Registry, fault, hostname, publicKey, digest, live, currentGrant, isEarlyTest, signingText, issueInState, occupiedSlots, reserved, holdsSlot, renewalWindow, SPONSOR_ORDER_WINDOW, SPONSOR_PACK_BYTES, RENEW_WINDOW }
 },
 "./wire.cjs": function(require, module, exports) {
 'use strict'
@@ -174,7 +230,9 @@ function line(socket, timeout = 10000) {
 function send(socket, value) { if (!socket.destroyed) socket.write(JSON.stringify(value) + '\n') }
 function link(left, right) {
   left.on('error', () => right.destroy()); right.on('error', () => left.destroy())
-  left.once('close', () => right.destroy()); right.once('close', () => left.destroy())
+  // pipe() ends the destination after EOF. Let its queued writes drain before closing.
+  left.once('close', () => { if (!left.readableEnded) right.destroy() })
+  right.once('close', () => { if (!right.readableEnded) left.destroy() })
   left.pipe(right); right.pipe(left)
   left.resume(); right.resume()
 }
@@ -225,7 +283,7 @@ function enroll(origin, code, publicKey, ca) {
           let code = 'ENROLLMENT_REJECTED'
           try {
             const candidate = JSON.parse(Buffer.concat(chunks).toString('utf8')).error
-            if (['INVALID_AUTHORIZATION', 'HOST_ALREADY_BOUND', 'REGISTRY_BUSY', 'TRY_LATER', 'INVALID_PUBLIC_KEY', 'INVALID_ENROLLMENT'].includes(candidate)) code = candidate
+            if (['INVALID_AUTHORIZATION', 'ACTIVATION_FILE_EXPIRED', 'HOST_ALREADY_BOUND', 'REGISTRY_BUSY', 'TRY_LATER', 'INVALID_PUBLIC_KEY', 'INVALID_ENROLLMENT'].includes(candidate)) code = candidate
           } catch {}
           return reject(fault(code, response.statusCode))
         }
@@ -258,15 +316,21 @@ function upgradeChannel(origin, ca) {
 }
 
 class RelayClient extends EventEmitter {
-  constructor({ grantId, privateKey, tunnelHost, tunnelPort, tunnelOrigin, expiresAt, gateway = 'http://127.0.0.1:8787', ca, poolSize = 4, reconnectMs = 1500 }) {
+  constructor({ grantId, privateKey, tunnelHost, tunnelPort, tunnelOrigin, expiresAt, gateway = 'http://127.0.0.1:8787', ca, poolSize, reconnectMs = 1500, e2ee }) {
     super()
     if (!/^[a-f0-9]{16}$/.test(grantId || '') || !Number.isInteger(Number(tunnelPort)) || tunnelPort < 1 || tunnelPort > 65535 || !Number.isFinite(expiresAt)) throw fault('INVALID_CLIENT_CONFIG')
     this.grantId = grantId; this.privateKey = crypto.createPrivateKey(privateKey)
     if (this.privateKey.asymmetricKeyType !== 'ed25519') throw fault('INVALID_PRIVATE_KEY')
     this.target = gatewayAddress(gateway)
+    this.e2ee = e2ee
+    if (e2ee && (!/^[a-f0-9]{64}$/.test(e2ee.routeTokenHash || '') || !['standard', 'sponsor-basic'].includes(e2ee.policy) || typeof e2ee.accept !== 'function')) throw fault('INVALID_E2EE_CONFIG')
     this.tunnelHost = tunnelHost; this.tunnelPort = Number(tunnelPort); this.expiresAt = expiresAt; this.ca = ca
     this.tunnelOrigin = tunnelOrigin
-    this.poolSize = Math.min(6, Math.max(1, poolSize)); this.reconnectMs = reconnectMs
+    // Park a few authenticated work channels ahead of demand so an E2EE request starts without
+    // waiting for a fresh host->relay handshake. DSH_REMOTE_RELAY_POOL overrides (1-6; the broker
+    // parks at most 8). Explicit poolSize from callers (and tests) still wins.
+    const configuredPool = Number.isInteger(poolSize) ? poolSize : Number(process.env.DSH_REMOTE_RELAY_POOL)
+    this.poolSize = Math.min(6, Math.max(1, Number.isInteger(configuredPool) ? configuredPool : 4)); this.reconnectMs = reconnectMs
     this.context = null; this.running = false; this.timer = null; this.failures = 0; this.controlSocket = null; this.epoch = 0
   }
   async authenticate(role, session = '', context) {
@@ -277,10 +341,16 @@ class RelayClient extends EventEmitter {
     try {
       const challenge = await line(socket)
       if (challenge.type !== 'challenge' || !/^[A-Za-z0-9_-]{43}$/.test(challenge.nonce || '')) throw fault('INVALID_CHALLENGE')
-      const signature = crypto.sign(null, signingText(challenge.nonce, this.grantId, role, session), this.privateKey).toString('base64url')
-      send(socket, { grantId: this.grantId, role, session, signature })
+      const capability = role === 'control' && this.e2ee ? { routeTokenHash: this.e2ee.routeTokenHash, policy: this.e2ee.policy, ...(this.e2ee.allowPlain === true ? { allowPlain: true } : {}), ...(this.e2ee.devices ? { devices: this.e2ee.devices } : {}) } : undefined
+      const fileLane = !!capability && this.e2ee.fileLane === true && challenge.fileLane === true
+      const signature = crypto.sign(null, signingText(challenge.nonce, this.grantId, role, session, capability, fileLane), this.privateKey).toString('base64url')
+      send(socket, { grantId: this.grantId, role, session, signature, ...(capability ? { e2ee: capability, ...(fileLane ? { fileLane: true } : {}) } : {}) })
       const accepted = await line(socket)
-      if (accepted.type === 'rejected' && accepted.code === 'AUTHORIZATION_INACTIVE') throw fault('AUTHORIZATION_INACTIVE', 403)
+      if (accepted.type === 'rejected') {
+        const error = fault(accepted.code || 'CONNECTION_NOT_ACCEPTED', accepted.code === 'AUTHORIZATION_INACTIVE' ? 403 : 409)
+        if (Number.isFinite(accepted.retryAfterMs)) error.retryAfterMs = Math.min(60000, Math.max(0, accepted.retryAfterMs))
+        throw error
+      }
       if (!this.running || Date.now() >= this.expiresAt || accepted.type !== (role === 'control' ? 'accepted' : 'parked')) throw fault('CONNECTION_NOT_ACCEPTED')
       return { socket, accepted }
     } catch (error) { socket.destroy(); throw error }
@@ -290,30 +360,45 @@ class RelayClient extends EventEmitter {
     if (!this.running) return
     if (Date.now() >= this.expiresAt) { this.stop(); this.emit('status', 'expired'); return }
     let context
+    let retryHint = 0
     const epoch = this.epoch
     try {
       const { socket, accepted } = await this.authenticate('control')
       if (epoch !== this.epoch) { socket.destroy(); return }
       context = { socket, session: accepted.session, sockets: new Set([socket]), pending: 0, closing: false, retryTimer: null }
       this.context = context; this.failures = 0
+      if (this.e2ee && accepted.e2ee !== true) throw fault('E2EE_BROKER_UNSUPPORTED')
+      if (accepted.authorization) this.emit('authorization', accepted.authorization)
       if (accepted.usage) this.emit('usage', accepted.usage)
       this.emit('status', 'online'); this.refill(context)
       while (this.running && !context.closing) {
         const message = await line(socket, 65000)
-        if (message.type === 'usage') { this.emit('usage', message.usage); continue }
+        if (message.type === 'usage') {
+          if (message.authorization) this.emit('authorization', message.authorization)
+          this.emit('usage', message.usage); continue
+        }
         if (message.type !== 'ping') throw fault('INVALID_CONTROL_MESSAGE')
+        if (message.authorization) this.emit('authorization', message.authorization)
         if (message.usage) this.emit('usage', message.usage)
         send(socket, { type: 'pong' })
       }
     } catch (error) {
       if (error.code === 'AUTHORIZATION_INACTIVE') { this.stop(); this.emit('status', 'authorization-inactive') }
-      else if (this.running) this.emit('status', 'reconnecting')
+      else if (this.running) {
+        this.emit('status', 'reconnecting')
+        retryHint = error.retryAfterMs || 0
+      }
     }
     finally {
       if (context) this.dispose(context)
       if (context && this.controlSocket === context.socket) this.controlSocket = null
       if (this.running && epoch === this.epoch) {
-        const wait = Math.min(60000, this.reconnectMs * 2 ** Math.min(this.failures++, 6))
+        // A restarted gateway can race a broker that still holds the previous control
+        // socket. Retry quickly for the first minute so recovery does not inherit the
+        // exponential backoff of a stale registration.
+        const failures = this.failures++
+        const fast = retryHint > 0 && failures < 24 ? retryHint : 0
+        const wait = fast || Math.min(failures < 12 ? 5000 : 60000, this.reconnectMs * 2 ** Math.min(failures, 6))
         this.timer = setTimeout(() => this.connect(), wait)
       }
     }
@@ -327,18 +412,34 @@ class RelayClient extends EventEmitter {
     try {
       const accepted = await this.authenticate('work', context.session, context)
       remote = accepted.socket
+      // Older brokers park without a deadline; keep the legacy 60s wait in that case.
       const start = await line(remote, 60000)
       if (start.type !== 'start' || context.closing || this.context !== context) throw fault('STALE_WORK')
       context.pending--; pending = false
       this.refill(context)
+      if (start.transport === 'relay-plain-v1') {
+        if (!this.e2ee?.allowPlain || typeof this.e2ee.acceptPlain !== 'function') throw fault('PLAIN_RELAY_NOT_SUPPORTED')
+        this.e2ee.acceptPlain(remote, start.fileTraffic === true)
+        await new Promise(resolve => remote.once('close', resolve))
+        return
+      }
+      if (start.transport === 'e2ee-v1') {
+        if (!this.e2ee) throw fault('E2EE_NOT_CONFIGURED')
+        this.e2ee.accept(remote, start.fileTraffic === true)
+        await new Promise(resolve => remote.once('close', resolve))
+        return
+      }
+      if (start.transport !== undefined || this.e2ee) throw fault('E2EE_TRANSPORT_REQUIRED')
       local = net.connect(this.target); context.sockets.add(local)
+      require('./gateway-sockets.cjs').track(local)
       local.setNoDelay(true)
       const connectTimer = setTimeout(() => local.destroy(), 5000)
       local.once('connect', () => clearTimeout(connectTimer))
       local.once('close', () => clearTimeout(connectTimer))
       // A work channel is single-use. Failed writes are never replayed.
+      const closed = [remote, local].map(socket => new Promise(resolve => socket.once('close', resolve)))
       link(remote, local)
-      await new Promise(resolve => remote.once('close', resolve))
+      await Promise.all(closed)
     } catch (error) {
       failed = true
       if (error.code === 'AUTHORIZATION_INACTIVE') { this.stop(); this.emit('status', 'authorization-inactive') }
@@ -408,6 +509,591 @@ async function main() {
 if (require.main === module) main().catch(error => { console.error(error.code || 'CLIENT_FAILED'); process.exitCode = 1 })
 module.exports = { RelayClient, enroll, gatewayAddress }
 },
+"./e2ee-channel.cjs": function(require, module, exports) {
+'use strict'
+
+// Native-client inner TLS. Never send application bytes before connectPinned resolves.
+// TLS implements key agreement, AEAD records and sequence numbers (RFC 8446).
+const tls = require('node:tls')
+const { Duplex } = require('node:stream')
+const { X509Certificate, createHash, timingSafeEqual } = require('node:crypto')
+
+const PROTOCOL = 'dsh-remote-native-tls13-prototype-v1'
+const DEVICE_PROTOCOL = 'dsh-remote-native-tls13-v2'
+const fingerprint = raw => createHash('sha256').update(raw).digest('hex')
+const fault = code => Object.assign(new Error(code), { code })
+
+// Call ONLY with a certificate obtained directly from the owner's host through
+// a trusted local pairing step. Fetching it from the relay defeats pinning.
+function createPairing(certificate, hostname) {
+  if (typeof certificate !== 'string' || certificate.length > 8192
+      || (certificate.match(/-----BEGIN CERTIFICATE-----/g) || []).length !== 1
+      || typeof hostname !== 'string' || !/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i.test(hostname)) {
+    throw fault('INVALID_E2EE_PAIRING')
+  }
+  let cert
+  try { cert = new X509Certificate(certificate) } catch { throw fault('INVALID_E2EE_CERTIFICATE') }
+  if (tls.checkServerIdentity(hostname, cert.toLegacyObject())) throw fault('E2EE_HOSTNAME_MISMATCH')
+  return Object.freeze({ protocol: PROTOCOL, hostname, certificate: cert.toString(), fingerprint: fingerprint(cert.raw) })
+}
+
+function validatePairing(value) {
+  if (!value || ![PROTOCOL,DEVICE_PROTOCOL].includes(value.protocol) || typeof value.fingerprint !== 'string'
+      || !/^[a-f0-9]{64}$/.test(value.fingerprint)) throw fault('INVALID_E2EE_PAIRING')
+  // Snapshot inputs before opening a connection. No trust-on-first-use or pin refresh.
+  const pair = createPairing(value.certificate, value.hostname)
+  if (!timingSafeEqual(Buffer.from(pair.fingerprint, 'hex'), Buffer.from(value.fingerprint, 'hex'))) {
+    throw fault('E2EE_PIN_MISMATCH')
+  }
+  if(value.protocol===DEVICE_PROTOCOL){
+    if(!/^[a-f0-9]{32}$/.test(value.deviceId||'')||!/^[A-Za-z0-9_-]{43}$/.test(value.deviceSecret||'')||!Number.isFinite(value.expiresAt)||value.expiresAt<=Date.now())throw fault('INVALID_E2EE_DEVICE_PAIRING')
+    return Object.freeze({...pair,protocol:DEVICE_PROTOCOL,deviceId:value.deviceId,deviceSecret:value.deviceSecret,expiresAt:value.expiresAt})
+  }
+  return pair
+}
+
+// The supplied Duplex carries ONLY inner TLS records. For example, it may be an
+// already authenticated outer HTTPS Upgrade tunnel; no token is sent outside it.
+// Resolve only after CA, name, version and exact certificate checks succeed.
+function connectPinned({ socket, pairing, timeoutMs = 10000 }) {
+  return new Promise((resolve, reject) => {
+    let pair
+    try {
+      pair = validatePairing(pairing)
+      if (!(socket instanceof Duplex)
+          || socket.destroyed || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000) {
+        throw fault('INVALID_E2EE_TRANSPORT')
+      }
+    } catch (error) { socket?.destroy?.(); reject(error); return }
+
+    let channel, settled = false
+    const fail = error => {
+      if (!settled) { settled = true; clearTimeout(timer); reject(error) }
+      channel?.destroy()
+      socket.destroy()
+    }
+    const closed = () => { if (!settled) fail(fault('E2EE_CHANNEL_CLOSED')); else channel?.destroy() }
+    const transportError = error => { if (!settled) fail(error); else channel?.destroy(error) }
+    const timer = setTimeout(() => fail(fault('E2EE_HANDSHAKE_TIMEOUT')), timeoutMs)
+    socket.on('error', transportError)
+    socket.once('close', closed)
+    try {
+      channel = tls.connect({
+        socket, servername: pair.hostname, ca: pair.certificate,
+        rejectUnauthorized: true, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3',
+        ALPNProtocols: ['http/1.1'],
+        // Never supply a cached session or early data. Each connect reauthenticates.
+        checkServerIdentity(host, cert) {
+          const error = tls.checkServerIdentity(host, cert)
+          if (error) return error
+          if (!cert.raw || fingerprint(cert.raw) !== pair.fingerprint) return fault('E2EE_PIN_MISMATCH')
+        },
+      })
+      channel.on('error', error => { if (!settled) fail(error) })
+      channel.once('close', () => {
+        if (!settled) fail(fault('E2EE_CHANNEL_CLOSED'))
+        clearTimeout(timer)
+        socket.off('error', transportError)
+        socket.off('close', closed)
+        socket.destroy()
+      })
+      channel.once('secureConnect', () => {
+        if (settled) return
+        const cert = channel.getPeerCertificate()
+        if (!channel.authorized || channel.getProtocol() !== 'TLSv1.3' || channel.isSessionReused()
+            || !cert.raw || fingerprint(cert.raw) !== pair.fingerprint) return fail(fault('E2EE_PEER_REJECTED'))
+        clearTimeout(timer); settled = true; resolve(channel)
+      })
+    } catch (error) { fail(error) }
+  })
+}
+
+module.exports = { createPairing, validatePairing, connectPinned, DEVICE_PROTOCOL }
+},
+"./e2ee-identity.cjs": function(require, module, exports) {
+'use strict'
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const { createPairing } = require('./e2ee-channel.cjs')
+const { fault } = require('./registry.cjs')
+const HOSTNAME = 'dsh-remote-e2ee.local'
+
+// DER for one self-signed X.509 v3 identity. Signing and verification use native
+// node:crypto. This implements a certificate encoding, not a cipher/protocol.
+function der(tag, ...parts) {
+  const value = Buffer.concat(parts), length = value.length
+  const size = length < 128 ? Buffer.from([length]) : length < 256 ? Buffer.from([0x81, length]) : Buffer.from([0x82, length >> 8, length & 255])
+  return Buffer.concat([Buffer.from([tag]), size, value])
+}
+const seq = (...parts) => der(0x30, ...parts)
+const oid = hex => der(6, Buffer.from(hex, 'hex'))
+const bit = bytes => der(3, Buffer.from([0]), bytes)
+const extension = (id, value, critical = false) => seq(oid(id), ...(critical ? [Buffer.from([1, 1, 255])] : []), der(4, value))
+function generateIdentity(now = Date.now()) {
+  const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const algorithm = seq(oid('2a8648ce3d040302')) // ecdsa-with-SHA256
+  const name = seq(der(0x31, seq(oid('550403'), der(12, Buffer.from(HOSTNAME)))))
+  const time = value => {
+    const date = new Date(value), stamp = date.toISOString().replace(/[-:T]/g, '').replace(/\.\d{3}Z$/, 'Z')
+    return date.getUTCFullYear() >= 1950 && date.getUTCFullYear() < 2050 ? der(23, Buffer.from(stamp.slice(2))) : der(24, Buffer.from(stamp))
+  }
+  const serial = crypto.randomBytes(16); serial[0] &= 0x7f; serial[0] ||= 1
+  const tbs = seq(der(0xa0, der(2, Buffer.from([2]))), der(2, serial), algorithm, name,
+    seq(time(now - 300000), time(now + 365 * 86400000)), name,
+    pair.publicKey.export({ format: 'der', type: 'spki' }),
+    der(0xa3, seq(extension('551d13', seq(), true),
+      extension('551d0f', der(3, Buffer.from([7, 0x80])), true),
+      extension('551d25', seq(oid('2b06010505070301'))),
+      extension('551d11', seq(der(0x82, Buffer.from(HOSTNAME)))))))
+  const bytes = seq(tbs, algorithm, bit(crypto.sign('sha256', tbs, pair.privateKey)))
+  const certificate = '-----BEGIN CERTIFICATE-----\n' + bytes.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n'
+  const parsed = new crypto.X509Certificate(certificate)
+  if (!parsed.verify(pair.publicKey)) throw fault('E2EE_IDENTITY_INVALID')
+  return { certificate, privateKey: pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(), routeToken: crypto.randomBytes(32).toString('base64url') }
+}
+function validateIdentity(value) {
+  if (!value || !/^[A-Za-z0-9_-]{43}$/.test(value.routeToken || '')) throw fault('E2EE_IDENTITY_INVALID')
+  const cert = new crypto.X509Certificate(value.certificate), key = crypto.createPrivateKey(value.privateKey)
+  const now = Date.now(), from = Date.parse(cert.validFrom), to = Date.parse(cert.validTo)
+  if (!Number.isFinite(from) || !Number.isFinite(to) || !cert.checkPrivateKey(key) || !cert.verify(cert.publicKey) || now < from || now >= to) throw fault('E2EE_IDENTITY_INVALID')
+  createPairing(value.certificate, HOSTNAME)
+  return value
+}
+function privateDirectory(root) {
+  const dir = path.join(root, 'e2ee'), file = path.join(dir, 'identity.json')
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (fs.lstatSync(dir).isSymbolicLink() || fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) throw fault('E2EE_IDENTITY_INVALID')
+  if (process.platform === 'win32') {
+    // Apply before writing secrets. An ACL failure is fatal, never a warning.
+    const script = "$ErrorActionPreference='Stop'; $acl=New-Object System.Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true,$false); $owner=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $acl.SetOwner($owner); foreach($sid in @($owner,(New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')))) { $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $acl.AddAccessRule($rule) }; [System.IO.Directory]::SetAccessControl($env:DSH_E2EE_PRIVATE_DIRECTORY,$acl)"
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+      env: { ...process.env, DSH_E2EE_PRIVATE_DIRECTORY: dir }, windowsHide: true, stdio: 'pipe', timeout: 10000,
+    })
+    if (result.status !== 0) throw fault('E2EE_PRIVATE_DIRECTORY_UNAVAILABLE', 503)
+  } else fs.chmodSync(dir, 0o700)
+  return {dir, file}
+}
+function rotateIdentity(root) {
+  const {file,dir} = privateDirectory(root), value = generateIdentity()
+  const temp = file + '.' + crypto.randomBytes(8).toString('hex') + '.tmp'
+  try { fs.writeFileSync(temp, JSON.stringify(value) + '\n', {flag:'wx',mode:0o600}); fs.renameSync(temp,file) }
+  finally { fs.rmSync(temp,{force:true}) }
+  // An interruption before this reset makes the mismatched store fail closed.
+  const pairing = createPairing(value.certificate, HOSTNAME)
+  const store = path.join(dir,'devices.json'), pending = store + '.reset.tmp'
+  try { fs.writeFileSync(pending, JSON.stringify({schema:1,fingerprint:pairing.fingerprint,devices:[]})+'\n',{flag:'wx',mode:0o600}); fs.renameSync(pending,store) }
+  finally { fs.rmSync(pending,{force:true}) }
+  fs.rmSync(path.join(dir,'pairing.json'),{force:true})
+  return value
+}
+function loadIdentity(root) {
+  const {file} = privateDirectory(root)
+  if (fs.existsSync(file)) return validateIdentity(JSON.parse(fs.readFileSync(file, 'utf8')))
+  const value = generateIdentity(), temp = file + '.' + crypto.randomBytes(8).toString('hex') + '.tmp'
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 })
+    // Exclusive link avoids replacing an identity generated by another process.
+    try { fs.linkSync(temp, file) } catch (error) { if (error.code !== 'EEXIST') throw error }
+  } finally { fs.rmSync(temp, { force: true }) }
+  return validateIdentity(JSON.parse(fs.readFileSync(file, 'utf8')))
+}
+module.exports = { HOSTNAME, generateIdentity, validateIdentity, loadIdentity, rotateIdentity }
+},
+"./e2ee-devices.cjs": function(require, module, exports) {
+'use strict'
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto')
+const {fault}=require('./registry.cjs')
+const {createPairing,DEVICE_PROTOCOL}=require('./e2ee-channel.cjs')
+const {HOSTNAME}=require('./e2ee-identity.cjs')
+const hash=value=>crypto.createHash('sha256').update(value).digest('hex')
+const ID=/^[a-f0-9]{32}$/,HASH=/^[a-f0-9]{64}$/
+class DeviceStore{
+  constructor(root,identity){
+    this.file=path.join(root,'e2ee','devices.json')
+    this.identity=identity;this.fingerprint=createPairing(identity.certificate,HOSTNAME).fingerprint
+    if(fs.existsSync(this.file)){
+      const stat=fs.lstatSync(this.file)
+      if(stat.isSymbolicLink()||!stat.isFile()||stat.size>256*1024)throw fault('E2EE_DEVICE_STATE_INVALID')
+      try{this.state=JSON.parse(fs.readFileSync(this.file,'utf8'))}catch{throw fault('E2EE_DEVICE_STATE_INVALID')}
+      if(this.state?.schema!==1||this.state.fingerprint!==this.fingerprint||!Array.isArray(this.state.devices)
+        ||this.state.devices.length>64||this.state.devices.some(d=>!ID.test(d?.id||'')||!HASH.test(d?.routeTokenHash||'')||!HASH.test(d?.secretHash||'')||!Number.isFinite(d.expiresAt)||!Number.isFinite(d.createdAt)||d.revokedAt!==null&&!Number.isFinite(d.revokedAt)||typeof d.label!=='string'||!d.label.trim()||d.label.length>80||/[\x00-\x1f]/.test(d.label))
+        ||new Set(this.state.devices.map(d=>d.id)).size!==this.state.devices.length)throw fault('E2EE_DEVICE_STATE_INVALID')
+    }else this.save({schema:1,fingerprint:this.fingerprint,devices:[]})
+  }
+  save(state){
+    const temp=this.file+'.'+crypto.randomBytes(8).toString('hex')+'.tmp'
+    try{fs.writeFileSync(temp,JSON.stringify(state)+'\n',{mode:0o600,flag:'wx'});fs.renameSync(temp,this.file);this.state=state}
+    finally{fs.rmSync(temp,{force:true})}
+  }
+  active(id){const d=this.state.devices.find(d=>d.id===id);return d&&!d.revokedAt&&d.expiresAt>Date.now()?d:null}
+  list(){return this.state.devices.map(({id,label,createdAt,expiresAt,revokedAt,firstPublicAccessAt,setupId})=>({id,label,createdAt,expiresAt,revokedAt:revokedAt||null,active:!!this.active(id),firstPublicAccessAt:Number.isFinite(firstPublicAccessAt)?firstPublicAccessAt:null,...(ID.test(setupId||'')?{setupId}:{})}))}
+  rememberPublicAccess(id) {
+    const device = this.active(id)
+    if (!device || Number.isFinite(device.firstPublicAccessAt)) return
+    const firstPublicAccessAt = Date.now()
+    this.save({...this.state, devices: this.state.devices.map(row => row.id === id ? {...row, firstPublicAccessAt} : row)})
+  }
+  routes(){return this.state.devices.filter(d=>this.active(d.id)).map(({id,routeTokenHash,expiresAt})=>({id,routeTokenHash,expiresAt})).sort((a,b)=>a.id.localeCompare(b.id))}
+  create({label,expiresAt,publicUrl,setupId}){
+    if(typeof label!=='string'||!label.trim()||label.length>80||/[\x00-\x1f]/.test(label)||!Number.isFinite(expiresAt)||expiresAt<=Date.now()||expiresAt>Date.now()+366*86400000)throw fault('INVALID_DEVICE')
+    if(setupId&&this.state.devices.some(device=>device.setupId===setupId))throw fault('E2EE_SETUP_ALREADY_USED',409)
+    if(this.routes().length>=32)throw fault('E2EE_DEVICE_LIMIT',409)
+    const origin=new URL(publicUrl);if(origin.protocol!=='https:'||origin.username||origin.password)throw fault('INVALID_DEVICE')
+    const id=crypto.randomBytes(16).toString('hex'),routeToken=crypto.randomBytes(32).toString('base64url'),deviceSecret=crypto.randomBytes(32).toString('base64url')
+    const record={id,label:label.trim(),routeTokenHash:hash(routeToken),secretHash:hash(deviceSecret),createdAt:Date.now(),expiresAt,revokedAt:null,...(ID.test(setupId||'')?{setupId}:{})}
+    const retained=this.state.devices.filter(d=>this.active(d.id)).concat(this.state.devices.filter(d=>!this.active(d.id)).slice(-31))
+    this.save({...this.state,devices:[...retained,record]})
+    const certificate=new crypto.X509Certificate(this.identity.certificate)
+    return {device:{id,label:record.label,expiresAt},pairing:{...createPairing(this.identity.certificate,HOSTNAME),protocol:DEVICE_PROTOCOL,
+      relayUrl:new URL('/relay/v1/e2ee',origin).href,routeToken,deviceId:id,deviceSecret,expiresAt,
+      publicKeyHash:hash(certificate.publicKey.export({type:'spki',format:'der'})),label:record.label}}
+  }
+  revoke(id){
+    if(!ID.test(id||'')||!this.state.devices.some(d=>d.id===id))throw fault('DEVICE_NOT_FOUND',404)
+    this.save({...this.state,devices:this.state.devices.map(d=>d.id===id?{...d,revokedAt:d.revokedAt||Date.now()}:d)})
+  }
+  authorize(value){
+    const match=/^([a-f0-9]{32})\.([A-Za-z0-9_-]{43})$/.exec(String(value||''))
+    const device=match&&this.active(match[1])
+    if(!device||!crypto.timingSafeEqual(Buffer.from(hash(match[2]),'hex'),Buffer.from(device.secretHash,'hex')))throw fault('RELAY_DEVICE_UNAUTHORIZED',403)
+    return device.id
+  }
+}
+module.exports={DeviceStore}
+},
+"./gateway-sockets.cjs": function(require, module, exports) {
+'use strict'
+// Record actual TCP provenance, rather than trusting forwarded headers or Host.
+const ports = new Set()
+function track(socket) {
+  const register = () => {
+    const port = socket.localPort
+    if (!port || socket.destroyed) return
+    ports.add(port); socket.once('close', () => ports.delete(port))
+  }
+  if (socket.connecting) socket.once('connect', register); else register()
+}
+function contains(req) { return ports.has(req.socket.remotePort) }
+module.exports = { track, contains }
+},
+"./e2ee-endpoint.cjs": function(require, module, exports) {
+'use strict'
+const http = require('node:http')
+const https = require('node:https')
+const { headersOf } = require('./http-headers.cjs')
+const { basicPolicy, basicBody, basicUploadRequest, fileUploadRequest, imageResponse, relayFileRequest, rejectOverrides } = require('./basic-policy.cjs')
+const { link } = require('./wire.cjs')
+const { fault } = require('./registry.cjs')
+const { FileRate } = require('./file-rate.cjs')
+
+// Attached only to authenticated reverse work streams, never a listening port.
+// Access authentication remains owned by the real local gateway.
+class E2eeEndpoint {
+  constructor({ identity, target, policy, expiresAt, devices, allowFiles = () => false, allowSmallUploads = () => false, requireFileLane = () => false }) {
+    if (!['standard', 'sponsor-basic'].includes(policy) || !Number.isFinite(expiresAt)) throw fault('E2EE_POLICY_REQUIRED')
+    this.policy = policy; this.expiresAt = expiresAt; this.sockets = new Set(); this.active = 0; this.buffered = 0; this.files = 0
+    this.devices = devices
+    this.allowFiles = allowFiles
+    this.allowSmallUploads = allowSmallUploads
+    this.requireFileLane = requireFileLane
+    this.expiryTimer = setInterval(() => {
+      for (const socket of this.sockets) if (Date.now() >= this.expiresAt || socket.deviceId && !this.devices?.active(socket.deviceId)) socket.destroy()
+    }, 1000); this.expiryTimer.unref()
+    this.target = target
+    this.servers = [false, true].map(fileTraffic => {
+      const request = (req, res) => this.proxy(req, res, fileTraffic)
+      const secure = https.createServer({ cert: identity.certificate, key: identity.privateKey,
+        minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', handshakeTimeout: 10000,
+        ALPNProtocols: ['http/1.1'] }, request)
+      secure.on('secureConnection', socket => this.track(socket))
+      secure.on('tlsClientError', (_, socket) => socket.destroy())
+      const plain = http.createServer(request)
+      for (const server of [secure, plain]) {
+        server.headersTimeout = 15000; server.requestTimeout = 120000; server.maxHeadersCount = 100
+        server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head, fileTraffic))
+      }
+      return { secure, plain }
+    })
+  }
+  track(socket) { this.sockets.add(socket); socket.on('error', () => {}); socket.once('close', () => this.sockets.delete(socket)) }
+  accept(socket, fileTraffic = false) {
+    if (Date.now() >= this.expiresAt || this.sockets.size >= 64) return socket.destroy()
+    this.track(socket); this.servers[Number(fileTraffic)].secure.emit('connection', socket); socket.resume()
+  }
+  acceptPlain(socket, fileTraffic = false) {
+    if (Date.now() >= this.expiresAt || this.sockets.size >= 64) return socket.destroy()
+    this.track(socket); this.servers[Number(fileTraffic)].plain.emit('connection', socket); socket.resume()
+  }
+  check(req, upgrade = false, fileTraffic = false) {
+    if (!req.url.startsWith('/') || req.url.startsWith('//')) throw fault('INVALID_REQUEST_TARGET')
+    if (Date.now() >= this.expiresAt) throw fault('AUTHORIZATION_INACTIVE', 403)
+    if (this.devices) req.socket.deviceId = this.devices.authorize(req.headers['x-dsh-relay-device'])
+    if (this.active >= 32) throw fault('HOST_BUSY', 503)
+    if (this.policy !== 'sponsor-basic') return null
+    if (!upgrade && ((this.allowFiles() && relayFileRequest(req)) || (this.allowSmallUploads() && basicUploadRequest(req)))) {
+      rejectOverrides(req)
+      const upload = fileUploadRequest(req)
+      if (fileTraffic && !upload) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
+      if (upload && !fileTraffic && !this.allowFiles() && this.requireFileLane()) throw fault('FILE_QUOTA_ROUTE_REQUIRED', 403)
+      return 'file'
+    }
+    if (fileTraffic) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
+    const mode = basicPolicy(req)
+    if (upgrade && (mode || req.method !== 'GET' || !/^\/api\/events\.(?:mux|host)(?:\?|$)/.test(req.url))) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
+    return mode
+  }
+  request(req, upgrade) {
+    // target is parsed once by gatewayAddress(), never chosen by the request.
+    const headers = headersOf(req.headers, upgrade)
+    delete headers['x-dsh-relay-device']
+    const request = http.request({ ...this.target, method: req.method, path: req.url, headers, agent: false })
+    request.on('socket', socket => require('./gateway-sockets.cjs').track(socket))
+    request.setTimeout(120000, () => request.destroy())
+    return request
+  }
+  async proxy(req, res, fileTraffic) {
+    let request, counted = false, buffered = false, file = false, upload, download
+    const release = () => {
+      if (counted) { counted = false; this.active-- }; if (buffered) { buffered = false; this.buffered-- }
+      if (file) { file = false; this.files-- }; upload?.destroy(); download?.destroy()
+    }
+    const fail = error => {
+      release()
+      if (res.headersSent) return res.destroy()
+      res.writeHead(error.status || 503, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ error: error.code || 'HOST_CONNECTION_LOST' }))
+    }
+    try {
+      const mode = this.check(req, false, fileTraffic)
+      const pathname = new URL(req.url, 'http://relay.invalid').pathname
+      if (mode === 'file' || !mode && (pathname === '/fs' || pathname.startsWith('/fs/'))) {
+        if (this.files >= 2) throw fault('FILE_TRANSFER_BUSY', 429)
+        this.files++; file = true
+      }
+      if (this.policy === 'sponsor-basic' && !file && (mode || req.method === 'POST' && req.url.startsWith('/api/'))) {
+        if (this.buffered >= 4) throw fault('HOST_BUSY', 503)
+        this.buffered++; buffered = true
+      }
+      this.active++; counted = true
+      res.once('close', release); res.once('finish', release)
+      const body = this.policy === 'sponsor-basic' && !file ? await basicBody(req) : null
+      if (res.destroyed || req.aborted) { release(); return }
+      request = this.request(req, false)
+      req.once('aborted', () => request.destroy())
+      res.once('close', () => { if (!res.writableFinished) request.destroy() })
+      request.on('error', fail)
+      request.on('response', response => {
+        if (res.destroyed) return response.destroy()
+        if (pathname === '/relay' && req.method === 'GET' && response.statusCode === 200 && req.socket.deviceId) {
+          // This is an authenticated public read. A metadata write failure must not interrupt it.
+          try { this.devices.rememberPublicAccess(req.socket.deviceId) } catch {}
+        }
+        if (mode && !file) { void imageResponse(response, res, mode); return }
+        res.writeHead(response.statusCode, headersOf(response.headers))
+        response.on('error', () => res.destroy())
+        if (file) {
+          download = new FileRate(102400); download.on('error', () => res.destroy()); response.pipe(download).pipe(res)
+        } else response.pipe(res)
+      })
+      if (body) request.end(body)
+      else if (file) {
+        upload = new FileRate(102400); upload.on('error', () => request.destroy()); req.pipe(upload).pipe(request)
+      } else req.pipe(request)
+    } catch (error) { request?.destroy(); fail(error) }
+  }
+  upgrade(req, socket, head, fileTraffic) {
+    let request, counted = false
+    const release = () => { if (counted) { counted = false; this.active-- } }
+    const fail = error => {
+      request?.destroy(); release()
+      if (!socket.destroyed) socket.end(`HTTP/1.1 ${error.status || 503} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+    }
+    try {
+      if (String(req.headers.upgrade).toLowerCase() !== 'websocket' || req.method !== 'GET') throw fault('INVALID_UPGRADE')
+      this.check(req, true, fileTraffic); this.active++; counted = true
+      socket.once('close', () => { release(); request?.destroy() })
+      request = this.request(req, true); request.on('error', fail)
+      request.on('response', response => {
+        socket.write(`HTTP/1.1 ${response.statusCode} Rejected\r\n` + Object.entries(headersOf(response.headers)).map(([k,v]) => `${k}: ${v}\r\n`).join('') + '\r\n')
+        response.on('error', () => socket.destroy()); response.pipe(socket)
+      })
+      request.on('upgrade', (response, remote, remoteHead) => {
+        if (socket.destroyed) return remote.destroy()
+        socket.write('HTTP/1.1 101 Switching Protocols\r\n' + Object.entries(headersOf(response.headers, true)).map(([k,v]) => `${k}: ${v}\r\n`).join('') + '\r\n')
+        if (head.length) remote.write(head)
+        if (remoteHead.length) socket.write(remoteHead)
+        link(socket, remote)
+      })
+      request.end()
+    } catch (error) { fail(error) }
+  }
+  close() { clearInterval(this.expiryTimer); for (const socket of this.sockets) socket.destroy(); for (const { secure, plain } of this.servers) { secure.close(); plain.close() } }
+}
+module.exports = { E2eeEndpoint }
+},
+"./http-headers.cjs": function(require, module, exports) {
+'use strict'
+const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
+function headersOf(input, upgrade = false) {
+  const denied = new Set([...HOP, ...String(input.connection || '').toLowerCase().split(',').map(s => s.trim())])
+  const out = {}
+  for (const [key, value] of Object.entries(input)) if (!denied.has(key.toLowerCase()) && value !== undefined) out[key] = value
+  if (upgrade) { out.connection = 'Upgrade'; out.upgrade = 'websocket' }
+  else out.connection = 'close'
+  return out
+}
+module.exports = { headersOf }
+},
+"./file-rate.cjs": function(require, module, exports) {
+'use strict'
+const { Transform } = require('node:stream')
+class FileRate extends Transform {
+  constructor(rate) {
+    super(); this.rate = rate; this.nextAt = 0; this.timer = null
+    this.once('close', () => clearTimeout(this.timer))
+  }
+  _transform(chunk, encoding, done) {
+    let offset = 0
+    const step = () => {
+      if (this.destroyed) return
+      const wait = this.nextAt - performance.now()
+      if (wait > 1) { this.timer = setTimeout(step, wait); return }
+      const end = Math.min(offset + 16384, chunk.length)
+      this.push(chunk.subarray(offset, end))
+      this.nextAt = Math.max(performance.now(), this.nextAt) + (end - offset) / this.rate * 1000
+      offset = end
+      if (offset === chunk.length) done()
+      else step()
+    }
+    step()
+  }
+}
+
+module.exports = { FileRate }
+},
+"./basic-policy.cjs": function(require, module, exports) {
+'use strict'
+const { fault } = require('./registry.cjs')
+const IMAGE = /^image\/(?:png|jpeg|gif|webp)$/
+const IMAGE_MAX = 12 * 1024 * 1024
+const BASIC_UPLOAD_BYTES = 5_000_000
+const ROUTING_OVERRIDES = ['x-http-method', 'x-http-method-override', 'x-method-override', 'x-original-url', 'x-rewrite-url', 'x-forwarded-uri', 'x-forwarded-prefix']
+function rejectOverrides(req) {
+  if (ROUTING_OVERRIDES.some(name => Object.hasOwn(req.headers, name))) throw fault('RELAY_ROUTING_OVERRIDE_NOT_ALLOWED', 403)
+}
+const FILE_READS = new Set(['/fs/list', '/fs/file', '/fs/preview', '/fs/upload-probe', '/fs/inbox-file',
+  '/api/session-file', '/remote/api/session-file', '/api/file-inbox'])
+const FILE_WRITES = new Set(['/fs/upload', '/fs/mkdir', '/fs/upload-control', '/api/file-inbox'])
+function relayFileRequest(req) {
+  const route = req.url.split('?', 1)[0]
+  if (req.method === 'OPTIONS') return FILE_READS.has(route) || FILE_WRITES.has(route)
+  return (req.method === 'GET' || req.method === 'HEAD') && FILE_READS.has(route) ||
+    req.method === 'POST' && FILE_WRITES.has(route)
+}
+
+function exactQuery(query, required, optional = []) {
+  return required.every(name => query.getAll(name).length === 1)
+    && [...query.keys()].every(name => required.includes(name) || optional.includes(name) && query.getAll(name).length === 1)
+}
+
+function fileUploadRequest(req) {
+  return req.method === 'POST' && req.url.split('?', 1)[0] === '/fs/upload'
+}
+function basicUploadRequest(req) {
+  const route = req.url.split('?', 1)[0]
+  const preflight = req.method === 'OPTIONS'
+  const method = preflight ? req.headers['access-control-request-method'] : req.method
+  const length = req.headers['content-length']
+  if (req.headers['transfer-encoding']) return false
+  const empty = length === undefined || length === '0'
+  if (route === '/fs/list') return method === 'GET' && empty
+  if (!['/fs/upload', '/fs/upload-probe', '/fs/upload-control'].includes(route)) return false
+  const query = new URL(req.url, 'http://relay.invalid').searchParams
+  const fileTarget = ['path', 'name', 'session']
+  if (route === '/fs/upload-probe') {
+    return method === 'GET' && empty && exactQuery(query, fileTarget, ['size'])
+  }
+  if (method !== 'POST') return false
+  if (route === '/fs/upload-control') {
+    return empty && exactQuery(query, [...fileTarget, 'action']) && query.get('action') === 'cancel'
+  }
+  const chat = query.has('chatSessionId')
+  if (chat) {
+    if (!exactQuery(query, ['chatSessionId', 'fileName', 'uploadId', 'size', 'offset'])
+        || !query.get('chatSessionId') || !query.get('fileName') || !/^[a-f0-9]{32}$/.test(query.get('uploadId'))) return false
+  } else if (!exactQuery(query, [...fileTarget, 'size', 'offset'], ['finish', 'sha256', 'overwrite'])
+      || fileTarget.some(key => !query.get(key))) return false
+  const size = Number(query.get('size')), offset = Number(query.get('offset'))
+  if (!/^\d+$/.test(query.get('size')) || !/^\d+$/.test(query.get('offset'))
+      || !Number.isSafeInteger(size) || !Number.isSafeInteger(offset) || offset > size) return false
+  if (size > BASIC_UPLOAD_BYTES) throw fault(chat ? 'BASIC_CHAT_UPLOAD_TOO_LARGE' : 'BASIC_UPLOAD_TOO_LARGE', 413)
+  if (preflight) return empty
+  const type = req.headers['content-type']
+  return (type === 'application/octet-stream' || !chat && type === undefined) && /^\d+$/.test(length || '')
+    && Number(length) <= size - offset && (!chat || Number(length) > 0 || size === 0)
+}
+
+function basicPolicy(req) {
+  const url = new URL(req.url, 'http://relay.invalid')
+  let route
+  try { route = decodeURIComponent(url.pathname).replace(/\/+$/, '') } catch { throw fault('INVALID_PATH') }
+  if (/[\\%]/.test(route)) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
+  if (route === '/fs/file' && ['GET', 'HEAD'].includes(req.method)
+      && url.searchParams.getAll('path').length === 1 && /\.(?:png|jpe?g|gif|webp)$/i.test(url.searchParams.get('path')) && !req.headers.range) return 'image'
+  if (route === '/fs' || route.startsWith('/fs/') || /^\/(?:remote\/)?(?:admin\/)?api\/(?:session-file|file-inbox)(?:\/|$)/.test(route)
+      || /^\/api\/(?:session[./](?:export|uploadFile(?:Binary)?)|fileUploads[./]upload|attachments?(?:[./]|$)|files?(?:[./]|$))/i.test(route)) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
+  if (route === '/api/session.attachment') return 'attachment'
+  return null
+}
+async function imageResponse(response, res, mode) {
+  const deny = () => {
+    response.destroy()
+    if (res.headersSent) return res.destroy()
+    res.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ error: 'FILE_TRANSFER_NOT_ALLOWED', message: '此接口仅支持预览对话图片。' }))
+  }
+  // Buffer only bounded image responses. No arbitrary file bytes reach the browser first.
+  try {
+    const parts = []; let size = 0
+    const max = mode === 'attachment' ? Math.ceil(IMAGE_MAX / 3) * 4 + 16384 : IMAGE_MAX
+    if (Number(response.headers['content-length']) > max || response.headers['content-encoding']) return deny()
+    if (response.statusCode === 304) { res.writeHead(304, { 'cache-control': 'no-cache' }); res.end(); return }
+    if (mode === 'image' && !IMAGE.test(String(response.headers['content-type'] || '').split(';')[0])) return deny()
+    for await (const chunk of response) { size += chunk.length; if (size > max) return deny(); parts.push(chunk) }
+    const data = Buffer.concat(parts)
+    if (mode === 'attachment') {
+      const envelope = JSON.parse(data.toString('utf8')), value = envelope?.result?.value
+      if (envelope?.result?.ok !== true || !IMAGE.test(value?.attachment?.mediaType || '') || typeof value?.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value.data)) return deny()
+      if (!imageMagic(Buffer.from(value.data, 'base64'), value.attachment.mediaType)) return deny()
+    } else if (!imageMagic(data, String(response.headers['content-type']).split(';')[0]) && data.length) return deny()
+    res.writeHead(response.statusCode, { 'content-type': mode === 'attachment' ? 'application/json' : response.headers['content-type'], 'cache-control': 'private, no-cache', 'x-content-type-options': 'nosniff', ...(response.headers.etag ? { etag: response.headers.etag } : {}) })
+    res.end(data)
+  } catch { deny() }
+}
+function imageMagic(bytes, type) {
+  if (type === 'image/png') return bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+  if (type === 'image/jpeg') return bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255
+  if (type === 'image/gif') return /^GIF8[79]a$/.test(bytes.subarray(0, 6).toString())
+  return type === 'image/webp' && bytes.subarray(0, 4).toString() === 'RIFF' && bytes.subarray(8, 12).toString() === 'WEBP'
+}
+async function basicBody(req) {
+  const url = new URL(req.url, 'http://relay.invalid')
+  if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) return null
+  const parts = []; let size = 0
+  for await (const chunk of req) { size += chunk.length; if (size > 16 * 1024 * 1024) throw fault('BODY_TOO_LARGE', 413); parts.push(chunk) }
+  const raw = Buffer.concat(parts)
+  if (raw.length === 0 && url.pathname === '/api/ws-ticket') return raw
+  let value
+  try { value = JSON.parse(raw.toString('utf8')) } catch { throw fault('INVALID_JSON') }
+  if (value?.type === 'client-request' && value.method !== decodeURIComponent(url.pathname.slice(5))) throw fault('RPC_ROUTE_MISMATCH', 403)
+  // The operations endpoint must not be used to tunnel a file/attachment request.
+  if (url.pathname === '/api/operations' && /^(?:session[./](?:attachment|export)|files?[./])/.test(String(value?.method))) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
+  return raw
+}
+module.exports = { BASIC_UPLOAD_BYTES, basicPolicy, imageResponse, basicBody, basicUploadRequest, fileUploadRequest, relayFileRequest, rejectOverrides }
+},
 "./host.cjs": function(require, module, exports) {
 'use strict'
 const fs = require('node:fs')
@@ -415,20 +1101,27 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { RelayClient, enroll } = require('./client.cjs')
 const { fault } = require('./registry.cjs')
+const { loadIdentity, HOSTNAME } = require('./e2ee-identity.cjs')
+const { createPairing } = require('./e2ee-channel.cjs')
+const { E2eeEndpoint } = require('./e2ee-endpoint.cjs')
+const { DeviceStore } = require('./e2ee-devices.cjs')
+const { BASIC_UPLOAD_BYTES } = require('./basic-policy.cjs')
 const DEFAULT_ORIGIN = 'https://relay-pilot.blankalwaysgoeson.site'
 
 // Runs inside the gateway process: no launcher, scheduled task or runtime install.
 class RelayHost {
-  constructor({ root, gateway, origin = DEFAULT_ORIGIN, ca }) {
+  constructor({ root, gateway, origin = DEFAULT_ORIGIN, ca, e2eeEnabled }) {
     this.root = root; this.gateway = gateway; this.origin = origin; this.ca = ca
     this.file = path.join(root, 'connection.json'); this.keyFile = path.join(root, 'host-private.pem')
     this.legacyRoot = path.join(path.dirname(root), 'owner-preview')
     this.client = null; this.phase = 'disabled'; this.daily = null; this.updatedAt = null; this.busy = false
     this.config = null; this.error = ''
+    this.e2eeOverride = e2eeEnabled; this.endpoint = null; this.e2eeFingerprint = ''; this.devices = null
     if (fs.existsSync(this.file)) {
       try { this.config = JSON.parse(fs.readFileSync(this.file, 'utf8')) }
       catch { this.phase = 'error'; this.error = 'LOCAL_STATE_INVALID' }
     }
+    this.e2eeEnabled = e2eeEnabled ?? (this.config?.e2eeEnabled === true)
   }
   save(config) {
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 })
@@ -437,17 +1130,39 @@ class RelayHost {
     finally { try { fs.unlinkSync(temp) } catch {} }
     this.config = config
   }
+  e2eeAllowed(daily = this.daily) {
+    if (!this.config) return false
+    // Basic monthly relay has no encrypted entry. Data packs opt in explicitly.
+    if (this.config.quotaPeriod !== 'month') return true
+    return daily?.fileTransfer === true || this.config.dataPack === true
+  }
+  regularQuotaAvailable() {
+    return this.daily?.remainingBytes > 0 && this.daily.resetsAt > Date.now()
+  }
+  fullFileAccess() {
+    return this.daily?.fileTransfer === true && this.daily.resetsAt > Date.now()
+  }
+  uploadLimit(req) {
+    return this.isRelayRequest(req) && this.config?.quotaPeriod === 'month' && !this.fullFileAccess()
+      ? BASIC_UPLOAD_BYTES : null
+  }
   status() {
     const config = this.config
     let phase = this.phase
+    const e2eeAllowed = this.e2eeAllowed()
     if (config && Date.now() >= config.expiresAt) phase = 'expired'
-    else if (config?.enabled && this.daily?.exhausted) phase = 'quota-exceeded'
+    else if (config?.enabled && this.daily?.exhausted && (this.e2eeEnabled || !this.daily.fallbackRemainingBytes)) phase = 'quota-exceeded'
     else if (config?.enabled && this.daily?.unavailable) phase = 'quota-unavailable'
     return { supported: true, enabled: !!config?.enabled, configured: !!config, phase,
       publicUrl: config?.publicUrl || '', expiresAt: config?.expiresAt || null,
+      ...(config?.displayPlan === 'early-test' ? { displayPlan: 'early-test' } : {}),
       fingerprint: config?.fingerprint || '', daily: this.daily, usageUpdatedAt: this.updatedAt,
       quotaPending: !!config?.enabled && !this.daily, error: this.error,
-      server: this.origin, busy: this.busy, legacyAvailable: !config && !!this.legacy() }
+      quotaPeriod: config?.quotaPeriod || 'day', fileTransfer: config?.quotaPeriod === 'month' ? this.daily?.fileTransfer === true : config?.fileTransfer !== false,
+      monthlyLimitBytes: config?.quotaPeriod === 'month' ? this.daily?.limitBytes || config.monthlyLimitBytes : null,
+      e2ee: { allowed: e2eeAllowed, enabled: e2eeAllowed && this.e2eeEnabled, configured: e2eeAllowed && !!this.endpoint, fingerprint: e2eeAllowed ? this.e2eeFingerprint : '', deviceCount: e2eeAllowed ? this.devices?.routes().length || 0 : 0 },
+      server: this.origin, busy: this.busy, legacyAvailable: !config && !!this.legacy(),
+      activationImport: true, ...(config?.activationId ? { activationId: config.activationId } : {}) }
   }
   legacy() {
     try {
@@ -463,21 +1178,108 @@ class RelayHost {
   }
   start() {
     this.stop()
+    this.daily = null
     if (!this.config || !fs.existsSync(this.keyFile)) throw fault('HOST_NOT_CONFIGURED', 409)
     if (this.config.expiresAt <= Date.now()) { this.phase = 'expired'; return }
     // Only the operator-configured service is allowed, never a target supplied by a browser.
     if (this.config.tunnelOrigin !== this.origin) throw fault('RELAY_SERVER_MISMATCH', 409)
-    const client = new RelayClient({ ...this.config, gateway: this.gateway, privateKey: fs.readFileSync(this.keyFile), ca: this.ca })
+    this.e2eeEnabled = this.e2eeAllowed() && (this.e2eeOverride ?? (this.config.e2eeEnabled === true))
+    let e2ee
+    if (this.e2eeEnabled) {
+      const identity = loadIdentity(this.root)
+      this.devices = new DeviceStore(this.root, identity)
+      const policy = this.config.quotaPeriod === 'month' ? 'sponsor-basic'
+        : this.config.quotaPeriod !== 'month' && Number(this.config.dailyLimitBytes) > 0 ? 'standard' : null
+      if (!policy) throw fault('E2EE_POLICY_REQUIRED')
+      const { gatewayAddress } = require('./client.cjs')
+      this.endpoint = new E2eeEndpoint({ identity, target: gatewayAddress(this.gateway), policy, expiresAt: this.config.expiresAt, devices: this.devices,
+        allowFiles: () => this.fullFileAccess(), allowSmallUploads: () => this.regularQuotaAvailable(),
+        requireFileLane: () => Number(this.daily?.basicReserveBytes) > 0 })
+      const endpoint = this.endpoint
+      e2ee = { routeTokenHash: crypto.createHash('sha256').update(identity.routeToken).digest('hex'), devices: this.devices.routes(), policy, allowPlain: true, fileLane: true,
+        accept: (socket, fileTraffic) => endpoint.accept(socket, fileTraffic), acceptPlain: (socket, fileTraffic) => endpoint.acceptPlain(socket, fileTraffic) }
+      const pairing = createPairing(identity.certificate, HOSTNAME)
+      this.e2eeFingerprint = pairing.fingerprint
+      // Shared prototype credentials are no longer usable or exported.
+      fs.rmSync(path.join(this.root, 'e2ee', 'pairing.json'), {force:true})
+    }
+    const client = new RelayClient({ ...this.config, gateway: this.gateway, privateKey: fs.readFileSync(this.keyFile), ca: this.ca, e2ee })
     this.client = client; this.phase = 'connecting'; this.error = ''
     client.on('status', status => { if (this.client === client) this.phase = status })
+    client.on('authorization', authorization => {
+      if (this.client !== client) return
+      const monthly = this.config?.quotaPeriod === 'month'
+      if (!monthly && authorization.displayPlan !== 'early-test') return
+      const { expiresAt } = authorization
+      if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || expiresAt > 8.64e15) return
+      if (!monthly && this.config.displayPlan !== 'early-test' || this.config.expiresAt !== expiresAt) {
+        try { this.save({ ...this.config, ...(!monthly ? { displayPlan: 'early-test' } : {}), expiresAt }) }
+        catch { this.error = 'LOCAL_STATE_WRITE_FAILED'; return }
+      }
+      client.expiresAt = expiresAt
+      if (this.endpoint) this.endpoint.expiresAt = expiresAt
+    })
     client.on('usage', daily => {
       if (this.client !== client) return
       this.daily = daily; this.updatedAt = Date.now()
+      if (this.config?.quotaPeriod === 'month' && typeof daily?.fileTransfer === 'boolean' && this.config.dataPack !== daily.fileTransfer) {
+        try { this.save({ ...this.config, dataPack: daily.fileTransfer }) } catch {}
+      }
+      if (this.e2eeEnabled && !this.e2eeAllowed()) {
+        this.e2eeEnabled = false
+        queueMicrotask(() => {
+          if (this.client === client && this.config?.enabled) {
+            try { this.start() } catch { this.phase = 'error'; this.error = 'LOCAL_STATE_INVALID' }
+          }
+        })
+      }
     })
     client.start()
   }
-  stop() { const client = this.client; this.client = null; client?.stop(); this.phase = 'disabled' }
-  async change(action, key) {
+  stop() { const client = this.client; this.client = null; client?.stop(); this.endpoint?.close(); this.endpoint = null; this.phase = 'disabled' }
+  isRelayRequest(req) { return require('./gateway-sockets.cjs').contains(req) }
+  deviceStatus() { return { ...this.status(), devices: this.devices?.list() || [] } }
+  pairingActivity() {
+    return (this.devices?.list() || []).filter(device => device.active)
+      .map(({setupId, createdAt, firstPublicAccessAt}) => ({setupId, createdAt, firstPublicAccessAt}))
+  }
+  async changeDevice(value) {
+    if (this.busy) throw fault('RELAY_OPERATION_BUSY',409)
+    if (!this.config) throw fault('HOST_NOT_CONFIGURED',409)
+    if (!this.e2eeAllowed() && ['enable-encryption','rotate-identity','create-device'].includes(value.action)) throw fault('E2EE_PLAN_REQUIRED',409)
+    if (this.e2eeOverride === false && ['enable-encryption','rotate-identity'].includes(value.action)) throw fault('E2EE_DISABLED_BY_POLICY',409)
+    this.busy = true
+    try {
+      if (value.action === 'enable-encryption') {
+        this.e2eeOverride = undefined
+        this.save({...this.config,e2eeEnabled:true})
+      } else if (value.action === 'rotate-identity') {
+        if (value.confirm !== 'REPAIR_ALL_DEVICES') throw fault('E2EE_CONFIRMATION_REQUIRED')
+        this.stop(); require('./e2ee-identity.cjs').rotateIdentity(this.root)
+        this.devices = null; this.e2eeFingerprint = ''; this.e2eeOverride = undefined
+        this.save({...this.config,e2eeEnabled:true})
+      } else {
+        if (!this.e2eeEnabled || !this.devices) throw fault('E2EE_NOT_CONFIGURED',409)
+        if (value.action === 'create-device') {
+          const days = Number(value.days)
+          if (!Number.isInteger(days) || days < 1 || days > 30) throw fault('INVALID_DEVICE')
+          const identity = loadIdentity(this.root)
+          const expiresAt = Math.min(this.config.expiresAt, Date.parse(new crypto.X509Certificate(identity.certificate).validTo), Date.now()+days*86400000)
+          const result = this.devices.create({label:value.label,expiresAt,publicUrl:this.config.publicUrl,setupId:value.setupId})
+          if (this.config.enabled) this.start()
+          return {...this.deviceStatus(),...result}
+        } else if (value.action === 'revoke-device') this.devices.revoke(value.id)
+        else throw fault('INVALID_RELAY_ACTION')
+      }
+      if (this.config.enabled) this.start()
+      else if (this.config.e2eeEnabled) {
+        const identity=loadIdentity(this.root);this.devices=new DeviceStore(this.root,identity)
+        this.e2eeEnabled=true;this.e2eeFingerprint=createPairing(identity.certificate,HOSTNAME).fingerprint
+      }
+      return this.deviceStatus()
+    } finally {this.busy=false}
+  }
+  async change(action, key, activationId) {
     if (this.busy) throw fault('RELAY_OPERATION_BUSY', 409)
     this.busy = true
     try {
@@ -499,8 +1301,14 @@ class RelayHost {
         fs.writeFileSync(path.join(this.legacyRoot,'stop.request'),'stop\n',{mode:0o600})
         await new Promise(resolve=>setTimeout(resolve,700))
         this.start()
-      } else if (action === 'enroll') {
-        if (!/^dsrp_[a-f0-9]{16}\.[A-Za-z0-9_-]{43}$/.test(String(key || '').trim())) throw fault('INVALID_AUTHORIZATION', 400)
+      } else if (action === 'enroll' || action === 'activate-file') {
+        const code = String(key || '').trim()
+        const imported = action === 'activate-file'
+        const match = (imported ? /^dsra_([a-f0-9]{16})\.[A-Za-z0-9_-]{43}$/ : /^dsrp_([a-f0-9]{16})\.[A-Za-z0-9_-]{43}$/).exec(code)
+        if (!match) throw fault('INVALID_AUTHORIZATION', 400)
+        if (imported && this.config && this.config.grantId !== match[1]) throw fault('HOST_ALREADY_CONFIGURED', 409)
+        const activationHash = imported ? crypto.createHash('sha256').update(code).digest('hex') : null
+        if (activationHash && this.config?.activationHash === activationHash && this.config.enabled) return this.status()
         fs.mkdirSync(this.root, { recursive: true, mode: 0o700 })
         if (!fs.existsSync(this.keyFile)) {
           const pair = crypto.generateKeyPairSync('ed25519')
@@ -508,11 +1316,13 @@ class RelayHost {
         }
         const privateKey = crypto.createPrivateKey(fs.readFileSync(this.keyFile))
         const publicKey = crypto.createPublicKey(privateKey).export({ format: 'pem', type: 'spki' }).toString()
-        const config = await enroll(this.origin, key.trim(), publicKey, this.ca)
+        const config = await enroll(this.origin, code, publicKey, this.ca)
         // Construct before replacing a working configuration; a malformed response cannot disable it.
         new RelayClient({ ...config, gateway: this.gateway, privateKey: privateKey.export({ format: 'pem', type: 'pkcs8' }), ca: this.ca })
         if (config.tunnelOrigin !== this.origin || new URL(config.publicUrl).protocol !== 'https:') throw fault('INVALID_SERVER_RESPONSE', 502)
-        this.save({ ...config, fingerprint: crypto.createHash('sha256').update(publicKey).digest('hex'), enabled: true })
+        this.save({ ...config, fingerprint: crypto.createHash('sha256').update(publicKey).digest('hex'), enabled: true,
+          e2eeEnabled: this.e2eeOverride ?? (this.config ? this.e2eeEnabled : false),
+          ...(imported ? { activationId, activationHash } : {}) })
         this.daily = null; this.updatedAt = null; this.start()
       } else if (action === 'enable') {
         if (!this.config) throw fault('HOST_NOT_CONFIGURED', 409)
@@ -521,7 +1331,8 @@ class RelayHost {
         if (this.config) this.save({ ...this.config, enabled: false })
         // Allow the setting response to cross the tunnel before closing it.
         const client = this.client; this.client = null; this.phase = 'disabled'
-        const timer = setTimeout(() => client?.stop(), 250); timer.unref?.()
+        const endpoint = this.endpoint; this.endpoint = null
+        const timer = setTimeout(() => { client?.stop(); endpoint?.close() }, 250); timer.unref?.()
       } else throw fault('INVALID_RELAY_ACTION', 400)
       return this.status()
     } finally { this.busy = false }
@@ -588,9 +1399,9 @@ function compressibleRpc(req) {
 // Crash records deliberately contain facts and source positions, never arbitrary error text.
 const CRASH_LOG_FILE=process.env.DSH_REMOTE_CRASH_LOG_FILE || path.join(os.homedir(),'.dsh-remote','crashes.jsonl')
 const AUTO_RESTART=process.env.DSH_REMOTE_AUTO_RESTART!=='0'
-const CRASH_KINDS=new Set(['fatal','exit','restart','restart-failed','restart-limit','manual-stop','startup','desktop-crash','lease-recovered','lease-conflict','lease-failed'])
+const CRASH_KINDS=new Set(['fatal','exit','restart','restart-failed','restart-limit','manual-stop','startup','desktop-crash','lease-recovered','lease-conflict','lease-failed','log-unavailable'])
 const CRASH_COMPONENTS=new Set(['gateway','dsh','desktop'])
-const CRASH_CODES=new Set(['EADDRINUSE','EACCES','EPERM','ENOENT','ENOMEM','ECONNRESET','ETIMEDOUT','EINVAL','ENAMETOOLONG','ERR_OUT_OF_MEMORY','WINDOWS_APPLICATION_ERROR','PROCESS_START_FAILED','PROCESS_STOP_TIMEOUT','EXTERNAL_PROCESS','PORT_IN_USE','SERVICE_FAILED','SERVICE_TIMEOUT','EVENTS_TIMEOUT','UPSTREAM_TIMEOUT','INTERNAL_ERROR','LAUNCH_CONFIG_INVALID','STATUS_PARSE_FAILED','SUPERVISOR_ALREADY_RUNNING','SUPERVISOR_IDENTITY_UNAVAILABLE','SUPERVISOR_ENDPOINT_TOO_LONG','SUPERVISOR_LEASE_STALE','SUPERVISOR_LEASE_INVALID'])
+const CRASH_CODES=new Set(['EADDRINUSE','EACCES','EPERM','ENOENT','ENOMEM','ECONNRESET','ETIMEDOUT','EINVAL','ENAMETOOLONG','EPIPE','EBADF','EIO','ERR_STREAM_DESTROYED','ERR_OUT_OF_MEMORY','WINDOWS_APPLICATION_ERROR','PROCESS_START_FAILED','PROCESS_STOP_TIMEOUT','EXTERNAL_PROCESS','PORT_IN_USE','SERVICE_FAILED','SERVICE_TIMEOUT','EVENTS_TIMEOUT','UPSTREAM_TIMEOUT','INTERNAL_ERROR','LAUNCH_CONFIG_INVALID','STATUS_PARSE_FAILED','SUPERVISOR_ALREADY_RUNNING','SUPERVISOR_IDENTITY_UNAVAILABLE','SUPERVISOR_ENDPOINT_TOO_LONG','SUPERVISOR_LEASE_STALE','SUPERVISOR_LEASE_INVALID'])
 function safeCrashRecord(value) {
   const row={at:Number.isFinite(value?.at)?value.at:Date.now(),component:CRASH_COMPONENTS.has(value?.component)?value.component:'gateway',kind:CRASH_KINDS.has(value?.kind)?value.kind:'fatal'}
   if(Number.isInteger(value?.exitCode))row.exitCode=value.exitCode
@@ -631,10 +1442,27 @@ function crashUploadSummary() {
   while(JSON.stringify(report).length>490){if(report.records.some(r=>r.frames?.length)){for(const r of report.records)delete r.frames}else report.records.shift()}
   return report
 }
+// A detached gateway can outlive the launcher that was reading its output.
+// Only output-stream I/O failures are recoverable here; never ignore a socket
+// error or an arbitrary uncaught exception merely because it has the same code.
+const OUTPUT_CLOSED_CODES=new Set(['EPIPE','EBADF','EIO','ERR_STREAM_DESTROYED'])
+for(const stream of [process.stdout,process.stderr]) {
+  let reported=false
+  stream.on('error',error=>{
+    if(!OUTPUT_CLOSED_CODES.has(error?.code))throw error
+    if(reported)return
+    reported=true
+    // Do not log to either console stream from its error handler.
+    recordCrash('gateway','log-unavailable',{code:error.code})
+  })
+}
 // BEGIN LOGIN AUTOSTART
 // A per-user Windows login entry. No registration happens until the admin opts in.
 function createLoginAutostart(options) {
   const { home, platform, executable, script, packaged, electron, sourceDir, env, port, host, upstream, run } = options
+  // The upstream can change while the gateway stays alive (DSH restarts on a new port),
+  // so allow the caller to pass a getter and always persist the current origin.
+  const upstreamOrigin = () => String(typeof upstream === 'function' ? upstream() : upstream)
   const dir = path.join(home, '.dsh-remote', 'autostart')
   const launcher = path.join(dir, 'launch.ps1'), configFile = path.join(dir, 'launch.json')
   const name = 'DSHRemoteGateway'
@@ -697,7 +1525,7 @@ function createLoginAutostart(options) {
     for (const [key, value] of Object.entries(env)) {
       if ((key.startsWith('DSH_REMOTE_') || /^(HOME|USERPROFILE|DSH_HOME|TOKEN|TOKEN_FILE|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|UPDATE_CHECK_URL|UPDATE_PROXY)$/.test(key)) && !/^DSH_REMOTE_SUPERVIS/.test(key)) savedEnv[key] = value
     }
-    Object.assign(savedEnv, { HOME: home, USERPROFILE: home, PORT: String(port), HOST: host, DSH_UPSTREAM: upstream })
+    Object.assign(savedEnv, { HOME: home, USERPROFILE: home, PORT: String(port), HOST: host, DSH_UPSTREAM: upstreamOrigin() })
     if (electron && !packaged) savedEnv.ELECTRON_RUN_AS_NODE = '1'
     const config = { version: 1, fingerprint, bundle, executable: packaged ? path.join(bundle, 'gateway.exe') : executable,
       args: packaged ? ['--supervise'] : [path.join(bundle, 'gateway.cjs'), '--supervise'], env: savedEnv }
@@ -880,6 +1708,11 @@ async function runGatewaySupervisor() {
     const env={...process.env,DSH_REMOTE_SUPERVISED:'1',DSH_REMOTE_SUPERVISOR_PID:String(process.pid)}
     delete env.NODE_CHANNEL_FD;delete env.NODE_CHANNEL_SERIALIZATION_MODE
     const args=process.pkg?process.argv.slice(2).filter(a=>a!=='--supervise'):[__filename,...process.argv.slice(2).filter(a=>a!=='--supervise')]
+    // 复用 supervisor 自己的 process.execPath 拉起 worker，前提是它已经是"正确的解释器"：
+    // 插件托管网关时，packages/plugin/index.mjs 的 resolveGatewayRuntime() 会保证它是
+    // 位于 DSH 安装目录之外的 node（~/.dsh-remote/runtime/node-<ver>.exe 或 PATH 中的 node），
+    // 不能再把它当作 DSH 桌面版可执行文件；独立运行（node / pkg 单文件）时它就是普通 node
+    // 或网关自身。Windows 上若这里回落到安装目录内的 exe，DSH 原地更新会被占用而失败。
     try{worker=spawn(process.execPath,args,{cwd:process.cwd(),env,windowsHide:true,stdio:['ignore','inherit','inherit']})}catch(error){recordCrash('gateway','restart-failed',crashErrorFacts(error));process.exit(1)}
     let handled=false
     const exited=(code,signal)=>{
@@ -927,6 +1760,7 @@ const relayHost = new embeddedRelayHost.RelayHost({
   gateway: `http://127.0.0.1:${PORT}`,
   origin: process.env.DSH_REMOTE_RELAY_ORIGIN || embeddedRelayHost.DEFAULT_ORIGIN,
   ca: process.env.DSH_REMOTE_RELAY_CA_FILE ? fs.readFileSync(process.env.DSH_REMOTE_RELAY_CA_FILE) : undefined,
+  e2eeEnabled: process.env.DSH_REMOTE_RELAY_E2EE === undefined ? undefined : process.env.DSH_REMOTE_RELAY_E2EE === '1',
 })
 
 function durationEnv(name, fallback, min, max) {
@@ -944,17 +1778,43 @@ const WS_PONG_TIMEOUT_MS = durationEnv('GATEWAY_WS_PONG_TIMEOUT_MS', 90000, 1000
 const WS_IDLE_MS = durationEnv('GATEWAY_WS_IDLE_MS', 180000, 0, 24 * 60 * 60 * 1000)
 const WS_UPGRADE_TIMEOUT_MS = durationEnv('GATEWAY_WS_UPGRADE_TIMEOUT_MS', 15000, 1000, 5 * 60 * 1000)
 const UPSTREAM_REQUEST_TIMEOUT_MS = durationEnv('GATEWAY_UPSTREAM_TIMEOUT_MS', 30000, 1000, 10 * 60 * 1000)
-const UPSTREAM = new URL(process.env.DSH_UPSTREAM || 'http://127.0.0.1:3080')
+// DSH restarts on a new loopback port. Keeping the gateway process alive avoids
+// tearing down the relay control channel (and the public path) for every restart.
+let UPSTREAM = new URL(process.env.DSH_UPSTREAM || 'http://127.0.0.1:3080')
 // URL 中 IPv6 带方括号，http.request 的 hostname 则要求裸地址。
-const UPSTREAM_HOSTNAME = UPSTREAM.hostname.replace(/^\[|\]$/g, '')
-const UPSTREAM_TRANSPORT = UPSTREAM.protocol === 'https:' ? https : http
-const UPSTREAM_PORT = Number(UPSTREAM.port) || (UPSTREAM.protocol === 'https:' ? 443 : 80)
-const UPSTREAM_AUTHORITY = `${UPSTREAM.hostname}${UPSTREAM.port ? ':' + UPSTREAM.port : ''}`
+let UPSTREAM_HOSTNAME = UPSTREAM.hostname.replace(/^\[|\]$/g, '')
+let UPSTREAM_TRANSPORT = UPSTREAM.protocol === 'https:' ? https : http
+let UPSTREAM_PORT = Number(UPSTREAM.port) || (UPSTREAM.protocol === 'https:' ? 443 : 80)
+let UPSTREAM_AUTHORITY = `${UPSTREAM.hostname}${UPSTREAM.port ? ':' + UPSTREAM.port : ''}`
+/** Point the gateway at another loopback DSH origin without restarting the process. */
+function applyUpstream(value) {
+  let next
+  try { next = new URL(String(value || '').trim()) } catch { return null }
+  if (next.protocol !== 'http:' && next.protocol !== 'https:') return null
+  if (next.username || next.password || next.search || next.hash) return null
+  const host = next.hostname.replace(/^\[|\]$/g, '')
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) return null
+  UPSTREAM = new URL(next.origin)
+  UPSTREAM_HOSTNAME = UPSTREAM.hostname.replace(/^\[|\]$/g, '')
+  UPSTREAM_TRANSPORT = UPSTREAM.protocol === 'https:' ? https : http
+  UPSTREAM_PORT = Number(UPSTREAM.port) || (UPSTREAM.protocol === 'https:' ? 443 : 80)
+  UPSTREAM_AUTHORITY = `${UPSTREAM.hostname}${UPSTREAM.port ? ':' + UPSTREAM.port : ''}`
+  upstreamApiFlavor = 'unknown'
+  upstreamApiFlavorProbe = null
+  upstreamApiFlavorCheckedAt = 0
+  healthProbeState = { ok: false, reachable: false, status: 0, checkedAt: 0, error: '' }
+  try { void startCompatibleEventCollectors().catch(() => {}) } catch {}
+  try { void loginAutostart.refresh().catch(() => {}) } catch {}
+  void refreshHealthProbe(true).catch(() => {})
+  return UPSTREAM.origin
+}
 const DSH_HEALTH_PATH = String(process.env.DSH_HEALTH_PATH || '/').startsWith('/')
   ? String(process.env.DSH_HEALTH_PATH || '/')
   : '/' + String(process.env.DSH_HEALTH_PATH)
 const DSH_UPSTREAM_COOKIE_FILE = process.env.DSH_REMOTE_DSH_COOKIE_FILE || path.join(os.homedir(), '.dsh-remote', 'dsh-upstream.cookie')
 const TOKEN_FILE = process.env.TOKEN_FILE || path.join(os.homedir(), '.dsh-remote', 'token')
+const PAIRING_LOG_FILE = process.env.DSH_REMOTE_PAIR_LOG || path.join(os.homedir(), '.dsh-remote', 'pairing.log')
+const PAIRING_LOG_LIMIT_BYTES = 512 * 1024
 const DSH_CONTROL_DIR = path.join(path.dirname(TOKEN_FILE), 'lifecycle-' + PORT)
 const NOTES_FILE = process.env.DSH_REMOTE_NOTES || path.join(os.homedir(), '.dsh-remote', 'device-notes.json')
 const DEVICE_KEYS_FILE = process.env.DSH_REMOTE_DEVICE_KEYS || path.join(os.homedir(), '.dsh-remote', 'device-keys.json')
@@ -1056,11 +1916,15 @@ const VERSION = gatewayVersion()
 const PROTOCOL_VERSION = 1
 const CAPABILITIES = Object.freeze({
   wsTicket: 1,
+  streamContinuity: 2,
   eventPolling: 1,
   eventEpoch: 1,
   operations: 1,
+  sessionContinuation: 1,
   cloudRelay: 1,
   workspaceFiles: 2,
+  chatFileUpload: 1,
+  fileInbox: 1,
   imagePromptTransport: 1,
   dshLifecycle: DSH_CONTROL_SUPPORT.supported ? 2 : 0,
   centralAnnouncements: 2,
@@ -1115,7 +1979,11 @@ const FS_ROOTS = process.env.DSH_REMOTE_FS_ROOT
   : fsDefaultRoots(process.platform, FS_DEFAULT_ROOT, root => fs.statSync(root).isDirectory())
 const FS_WINDOWS_DEFAULT = process.platform === 'win32' && !process.env.DSH_REMOTE_FS_ROOT
 const FS_WORKSPACE_CACHE_MS = durationEnv('DSH_REMOTE_FS_WORKSPACE_CACHE_MS', 15_000, 1000, 10 * 60_000)
-const FS_MAX_UPLOAD = Number(process.env.DSH_REMOTE_FS_MAX_UPLOAD) || 2 * 1024 * 1024 * 1024
+const configuredFsUpload = Number(process.env.DSH_REMOTE_FS_MAX_UPLOAD)
+const FS_MAX_UPLOAD = Number.isSafeInteger(configuredFsUpload) && configuredFsUpload > 0 ? configuredFsUpload : 2 * 1024 * 1024 * 1024
+function filePageUploadLimit(req) {
+  return Math.min(FS_MAX_UPLOAD, relayHost.uploadLimit(req) ?? FS_MAX_UPLOAD)
+}
 const FS_UPLOAD_TTL_MS = durationEnv('DSH_REMOTE_FS_UPLOAD_TTL_MS', 24 * 60 * 60 * 1000, 60_000, 7 * 24 * 60 * 60 * 1000)
 let FS_ROOT_REALS = null
 let fsWorkspaceRootsCache = { roots: [], reals: [], fetchedAt: 0 }
@@ -1219,7 +2087,7 @@ const FS_PREVIEW_EXTENSIONS = new Set([
 const loginAutostart = createLoginAutostart({
   home: os.homedir(), platform: process.platform, executable: process.execPath,
   script: __filename, packaged: !!process.pkg, electron: !!process.versions.electron,
-  sourceDir: ROOT, env: process.env, port: PORT, host: HOST, upstream: UPSTREAM.origin,
+  sourceDir: ROOT, env: process.env, port: PORT, host: HOST, upstream: () => UPSTREAM.origin,
   run: code => new Promise((resolve, reject) => {
     execFile('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(code, 'utf16le').toString('base64')],
       { windowsHide: true, timeout: 15000, maxBuffer: 64 * 1024, encoding: 'utf8' }, (error, stdout) => {
@@ -1271,6 +2139,126 @@ function restoreMissingTokenFile() {
 const WS_TICKET_TTL_MS = durationEnv('GATEWAY_WS_TICKET_TTL_MS', 90000, 10000, 10 * 60 * 1000)
 const wsTickets = new Map()
 
+// BEGIN EMBEDDED LAN PAIRING
+function createLanPairing(options) {
+  const crypto = require('node:crypto'), dgram = require('node:dgram')
+  const clock = options.clock || Date.now
+  const instanceId = crypto.randomBytes(16).toString('hex')
+  let secret = null, expiresAt = 0, socket = null, timer = null, failures = 0, error = '', revision = 0
+  const challenges = new Map(), peers = new Map()
+  const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }) }
+  const localPeer = address => {
+    const ip = String(address || '').replace(/^::ffff:/, '')
+    if (ip === '::1' || /^(fc|fd)[0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)) return true
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return false
+    const bytes = ip.split('.').map(Number)
+    if (bytes.length !== 4 || bytes.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false
+    return bytes[0] === 10 || bytes[0] === 127 || bytes[0] === 192 && bytes[1] === 168
+      || bytes[0] === 172 && bytes[1] >= 16 && bytes[1] <= 31 || bytes[0] === 169 && bytes[1] === 254
+  }
+  const active = () => !!secret && clock() < expiresAt && options.deviceMode()
+  const status = () => ({ supported: true, enabled: active() && !!socket, expiresAt: active() ? expiresAt : 0,
+    port: Number(options.discoveryPort || 8788), error })
+  function close() {
+    revision++
+    secret = null; expiresAt = 0; challenges.clear(); peers.clear()
+    clearTimeout(timer); timer = null
+    if (socket) { try { socket.close() } catch {} socket = null }
+  }
+  async function open() {
+    close(); error = ''
+    const openingRevision = revision
+    if (!options.deviceMode()) fail(409, 'DEVICE_KEYS_REQUIRED')
+    if (options.host === '127.0.0.1' || options.host === '::1') fail(409, 'LAN_LISTENER_REQUIRED')
+    const code = crypto.randomBytes(10).toString('hex').toUpperCase()
+    secret = crypto.createHash('sha256').update(code).digest(); failures = 0
+    expiresAt = clock() + 10 * 60 * 1000
+    const candidate = dgram.createSocket('udp4')
+    try {
+      await new Promise((resolve, reject) => {
+        candidate.once('error', reject)
+        candidate.bind(Number(options.discoveryPort || 8788), options.discoveryHost || '0.0.0.0', () => {
+          candidate.removeListener('error', reject); resolve()
+        })
+      })
+    } catch {
+      try { candidate.close() } catch {}
+      if (revision === openingRevision) { close(); error = 'DISCOVERY_PORT_UNAVAILABLE' }
+      fail(503, 'DISCOVERY_PORT_UNAVAILABLE')
+    }
+    if (revision !== openingRevision) { try { candidate.close() } catch {} fail(409, 'PAIRING_CLOSED') }
+    socket = candidate
+    socket.on('error', () => { close(); error = 'DISCOVERY_SOCKET_FAILED' })
+    socket.on('message', (message, peer) => {
+      if (!active() || !localPeer(peer.address) || message.length < 256 || message.length > 512) return
+      let query
+      try { query = JSON.parse(message.toString('utf8')) } catch { return }
+      if (query?.type !== 'dsh-remote-discover' || query.version !== 1 || !/^[a-f0-9]{32}$/.test(query.nonce)) return
+      const now = clock(), previous = peers.get(peer.address)
+      if (previous && now - previous.at < 500) return
+      if (peers.size >= 128 && !peers.has(peer.address)) return
+      peers.set(peer.address, { at: now, count: previous?.count || 0 })
+      const reply = Buffer.from(JSON.stringify({ type: 'dsh-remote-host', version: 1, nonce: query.nonce,
+        instanceId, name: String(options.name || 'DSH Remote').slice(0, 40), port: options.port }))
+      if (reply.length <= message.length) candidate.send(reply, peer.port, peer.address, () => {})
+    })
+    timer = setTimeout(close, 10 * 60 * 1000); timer.unref?.()
+    socket.unref?.()
+    return { ...status(), code: code.match(/.{4}/g).join('-') }
+  }
+  const proof = (role, transcript) => crypto.createHmac('sha256', secret).update(role + '\n' + transcript).digest('hex')
+  function pair(address, input) {
+    address = String(address || '').replace(/^::ffff:/, '')
+    if (!localPeer(address)) fail(403, 'LAN_ONLY')
+    if (!active()) { close(); fail(410, 'PAIRING_CLOSED') }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) fail(400, 'BAD_REQUEST')
+    const now = clock()
+    for (const [id, challenge] of challenges) if (challenge.expires <= now) challenges.delete(id)
+    if (input.step === 'hello') {
+      const limit = peers.get(address) || { at: 0, count: 0 }
+      if (limit.count >= 12 || challenges.size >= 32 || peers.size >= 128 && !peers.has(address)) fail(429, 'PAIRING_RATE_LIMIT')
+      peers.set(address, { ...limit, count: limit.count + 1 })
+      if (input.instanceId !== instanceId || !/^[a-f0-9]{32}$/.test(input.nonce || '')
+          || typeof input.clientPublic !== 'string' || input.clientPublic.length > 200
+          || !/^[A-Za-z0-9+/]+={0,2}$/.test(input.clientPublic)
+          || Buffer.from(input.clientPublic, 'base64').toString('base64') !== input.clientPublic) fail(400, 'BAD_REQUEST')
+      let clientKey, shared
+      const keys = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+      try {
+        clientKey = crypto.createPublicKey({ key: Buffer.from(input.clientPublic, 'base64'), format: 'der', type: 'spki' })
+        if (clientKey.asymmetricKeyType !== 'ec' || clientKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1') fail(400, 'BAD_KEY')
+        shared = crypto.diffieHellman({ privateKey: keys.privateKey, publicKey: clientKey })
+      } catch { fail(400, 'BAD_KEY') }
+      const serverPublic = keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
+      const challengeId = crypto.randomBytes(16).toString('hex')
+      const transcript = ['dsh-lan-v1', instanceId, challengeId, input.nonce, input.clientPublic, serverPublic].join('\n')
+      challenges.set(challengeId, { address, shared, transcript, expires: now + 30000 })
+      return { challengeId, serverPublic, serverProof: proof('server', transcript) }
+    }
+    if (input.step !== 'finish') fail(400, 'BAD_REQUEST')
+    const challenge = challenges.get(input.challengeId)
+    challenges.delete(input.challengeId) // A challenge can be used only once, including failed attempts.
+    if (!challenge || challenge.address !== address || challenge.expires <= now) fail(410, 'CHALLENGE_EXPIRED')
+    const expected = proof('client', challenge.transcript), supplied = String(input.proof || '')
+    if (!/^[a-f0-9]{64}$/.test(supplied) || !crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) {
+      failures++; if (failures >= 10) close()
+      fail(401, 'PAIRING_CODE_INVALID')
+    }
+    const entry = options.issueDevice()
+    if (!entry) fail(503, 'DEVICE_KEY_WRITE_FAILED')
+    const key = crypto.createHmac('sha256', secret).update('key\n' + challenge.transcript + '\n').update(challenge.shared).digest()
+    const iv = crypto.randomBytes(12), cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
+    cipher.setAAD(Buffer.from(challenge.transcript))
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify({ token: entry.token, deviceId: entry.id })), cipher.final()])
+    const result = { iv: iv.toString('base64'), ciphertext: ciphertext.toString('base64'), tag: cipher.getAuthTag().toString('base64') }
+    close() // Successful pairing closes discovery and the one-time code.
+    return result
+  }
+  return { open, close, status, pair, localPeer }
+}
+
+// END EMBEDDED LAN PAIRING
+
 function newAccessToken() {
   return crypto.randomBytes(24).toString('base64url')
 }
@@ -1289,6 +2277,7 @@ function normalizeDeviceKey(value) {
   return {
     id,
     note: String(value.note || '').trim().slice(0, 40),
+    hostStateReadOnly: value.hostStateReadOnly === true,
     token: accessToken,
     createdAt: Number(value.createdAt) || Date.now(),
     updatedAt: Number(value.updatedAt) || Number(value.createdAt) || Date.now(),
@@ -1334,11 +2323,12 @@ function scheduleDeviceKeysSave() {
   deviceKeysSaveTimer.unref?.()
 }
 
-function createDeviceKey(note = '') {
+function createDeviceKey(note = '', hostStateReadOnly = false) {
   const now = Date.now()
   const record = {
     id: crypto.randomUUID?.() || crypto.randomBytes(16).toString('hex'),
     note: String(note || '').trim().slice(0, 40) || '新设备',
+    hostStateReadOnly,
     token: newAccessToken(),
     createdAt: now,
     updatedAt: now,
@@ -1356,6 +2346,29 @@ function createDeviceKey(note = '') {
 
 function deviceKeyViews() {
   return deviceKeyState.keys.map(record => ({ ...record }))
+}
+
+const lanPairing = createLanPairing({
+  host: HOST, port: PORT, name: os.hostname(),
+  discoveryPort: Number(process.env.DSH_REMOTE_DISCOVERY_PORT) || 8788,
+  deviceMode: () => deviceKeyState.enabled,
+  issueDevice: () => deviceKeyState.enabled && deviceKeyState.keys.length < 100 ? createDeviceKey('局域网配对设备') : null,
+})
+
+async function serveLanPair(req, res) {
+  cors(res)
+  const reply = (status, body) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)) }
+  if (req.headers.origin && !res.getHeader('access-control-allow-origin')) return reply(403, { error: 'ORIGIN_DENIED' })
+  if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return }
+  if (req.method !== 'POST') return reply(405, { error: 'POST_REQUIRED' })
+  if (!lanPairing.localPeer(req.socket.remoteAddress)) return reply(403, { error: 'LAN_ONLY' })
+  if (!String(req.headers['content-type'] || '').startsWith('application/json')) return reply(415, { error: 'JSON_REQUIRED' })
+  try {
+    const body = await readBody(req, 2048)
+    let input
+    try { input = JSON.parse(body) } catch { return reply(400, { error: 'BAD_REQUEST' }) }
+    return reply(200, lanPairing.pair(req.socket.remoteAddress, input))
+  } catch (err) { return reply(err.status || 400, { error: err.code || 'PAIRING_FAILED' }) }
 }
 
 function findDeviceKeyByToken(value) {
@@ -1390,6 +2403,7 @@ function rotateToken() {
     return { error: 'write-failed', detail: err.message }
   }
   TOKEN = next
+  lanPairing.close()
   wsTickets.clear()
   return { ok: true, token: next }
 }
@@ -1410,7 +2424,7 @@ function authorized(req, url, options = {}) {
   if (deviceKeyState.enabled) {
     const record = findDeviceKeyByToken(presented)
     if (record) {
-      req.dshRemoteAuth = { type: 'device', id: record.id }
+      req.dshRemoteAuth = { type: 'device', id: record.id, hostStateReadOnly: record.hostStateReadOnly }
       rememberDeviceKeyUse(record, req)
       return true
     }
@@ -1821,7 +2835,8 @@ function cors(res, req = res.req) {
   }
   if (allowed) res.setHeader('access-control-allow-origin', origin || '*')
   res.setHeader('vary', 'Origin')
-  res.setHeader('access-control-allow-headers', 'authorization, content-type, x-dsh-remote-client, x-dsh-remote-client-id')
+  res.setHeader('access-control-allow-headers', 'authorization, content-type, x-dsh-remote-client, x-dsh-remote-client-id, x-dsh-remote-inbox-key, if-none-match, if-modified-since, upload-offset, upload-length')
+  res.setHeader('access-control-expose-headers', 'etag, last-modified')
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS')
   res.setHeader('access-control-max-age', '600')
 }
@@ -1866,6 +2881,16 @@ function withRequestBody(req, res, limit, callback) {
     if (res.headersSent) return res.destroy()
     fsJson(res, error.status || 500, { error: error.status === 413 ? 'body-too-large' : 'bad-request' }, { connection: 'close' })
   })
+}
+
+async function readResponseText(response, maxBytes) {
+  const chunks = []; let bytes = 0
+  for await (const chunk of response.body) {
+    bytes += chunk.length
+    if (bytes > maxBytes) throw Object.assign(new Error('response too large'), { status: 413 })
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 function execFileResult(file, args, timeout = 5000) {
@@ -2251,9 +3276,12 @@ async function probeDshUpstream(timeoutMs = 2500) {
       status: probe.status,
       elapsedMs: Date.now() - startedAt,
       error: probe.ok ? '' : `DSH HTTP ${probe.status}`,
+      code: probe.ok ? '' : `DSH_HTTP_${probe.status}`,
     }
   } catch (err) {
-    return { ok: false, reachable: false, status: 0, elapsedMs: Date.now() - startedAt, error: String(err?.message || err || '连接失败').slice(0, 500) }
+    return { ok: false, reachable: false, status: 0, elapsedMs: Date.now() - startedAt,
+      code: err?.name === 'TimeoutError' ? 'DSH_PROBE_TIMEOUT' : 'DSH_UNREACHABLE',
+      error: String(err?.message || err || '连接失败').slice(0, 500) }
   }
 }
 
@@ -2698,13 +3726,15 @@ async function serveDshControl(req, res, url) {
 // 阻断时改走 GET /api/events.poll 增量拉取。
 const EVENT_BUFFER_MAX = durationEnv('GATEWAY_EVENT_BUFFER_MAX', 1000, 100, 10000)
 const EVENT_POLL_WAIT_MAX = durationEnv('GATEWAY_EVENT_POLL_WAIT_MS', 25000, 0, 60000)
-const EVENT_MAX_STRING = 16 * 1024
+const EVENT_BUFFER_MAX_BYTES = durationEnv('GATEWAY_EVENT_BUFFER_MAX_BYTES', 8 * 1024 * 1024, 65536, 64 * 1024 * 1024)
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const eventBuffers = { mux: [], host: [] }
 const eventNextSeq = { mux: 1, host: 1 }
 const EVENT_STREAM_EPOCH = crypto.randomUUID()
 const WS_CLIENT_BUFFER_MAX = durationEnv('GATEWAY_WS_CLIENT_BUFFER_MAX', 2 * 1024 * 1024, 65536, 16 * 1024 * 1024)
 const collectorClients = { mux: new Set(), host: new Set() }
+const continuitySockets = new Map()
+const continuityKey = (auth, kind, id) => JSON.stringify([auth.type, auth.id, kind, id])
 const collectorReplay = { mux: new Map(), host: new Map() }
 const eventPollWaiters = { mux: new Set(), host: new Set() }
 const eventCollectorState = {
@@ -2777,20 +3807,21 @@ const modernState = {
   eventClientId: '',
   sessions: new Map(),
   sessionCursors: new Map(),
-  workspaces: { items: [], archivedSessionIds: [] },
+  workspaces: { items: [], archivedSessionIds: [], pinnedSessionIds: [] },
   pendingEvents: new Map(),
   assistantStreams: new Map(),
   sessionInterests: new Map(),
   followedSessions: new Set(),
 }
 
-async function callUpstreamRemote(endpoint, args, rpcId = crypto.randomUUID()) {
+async function callUpstreamRemote(endpoint, args, rpcId = crypto.randomUUID(), signal = AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS)) {
   const target = new URL('/api/' + endpoint, UPSTREAM)
   const response = await fetch(target, {
     method: 'POST',
     headers: dshUpstreamHeaders({ 'content-type': 'application/json' }),
     body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload: { args } }),
-    signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+    signal,
+    redirect: 'manual',
   })
   const body = await response.json().catch(() => null)
   return { status: response.status, body }
@@ -2800,40 +3831,51 @@ async function detectUpstreamApiFlavor(force = false) {
   const fresh = Date.now() - upstreamApiFlavorCheckedAt < UPSTREAM_API_FLAVOR_RECHECK_MS
   if (!force && upstreamApiFlavor !== 'unknown' && fresh) return upstreamApiFlavor
   if (!force && upstreamApiFlavorProbe) return upstreamApiFlavorProbe
-  upstreamApiFlavorProbe = (async () => {
-    const previous = upstreamApiFlavor
+  const upstream = UPSTREAM
+  const task = (async () => {
     try {
-      const probe = await callUpstreamRemote('session/list', { _request: {} })
-      const detected = probe.status === 200
-        && probe.body?.result?.ok === true
-        && Array.isArray(probe.body?.result?.value?.items)
-        ? 'modern'
-        : ((probe.status === 404 || probe.status === 405 || (probe.status >= 200 && probe.status < 300)) ? 'legacy' : previous)
-      // A transient DSH restart or an authentication problem must not turn a known
-      // modern server into "legacy" and strand its live event stream.
-      if (detected !== 'unknown') upstreamApiFlavor = detected
-      upstreamApiFlavorCheckedAt = Date.now()
-      if (upstreamApiFlavor === 'modern' && probe.body?.result?.ok) {
+      const signal = AbortSignal.timeout(Math.min(2500, UPSTREAM_REQUEST_TIMEOUT_MS))
+      const probe = await callUpstreamRemote('session/list', { _request: {} }, undefined, signal)
+      let detected
+      if (isSessionListReply(probe.status, probe.body)) {
+        detected = 'modern'
+      } else if ([404, 405, 501].includes(probe.status) || (probe.status >= 200 && probe.status < 300)) {
+        // A missing slash route or an HTML response alone does not establish legacy support.
+        const raw = JSON.stringify({ type: 'client-request', rpcId: crypto.randomUUID(), method: 'session.list', payload: {} })
+        const legacy = await forwardLegacyRpc(new URL('/api/session.list', upstream), raw, false, signal)
+        if (isSessionListReply(legacy.status, parseRpcJson(legacy.raw))) detected = 'legacy'
+      }
+      if (UPSTREAM !== upstream) return upstreamApiFlavor
+      const previous = upstreamApiFlavor
+      if (detected) upstreamApiFlavor = detected
+      if (detected === 'modern') {
         updateModernSessions(probe.body.result.value?.items)
       }
       if (previous !== upstreamApiFlavor) {
-        upstreamApiFlavorChangedAt = upstreamApiFlavorCheckedAt
+        upstreamApiFlavorChangedAt = Date.now()
         recordCompatibility('protocol-switch', { from: previous, to: upstreamApiFlavor, status: probe.status })
         scheduleCompatibleCollectorRestart()
       }
     } catch (error) {
-      upstreamApiFlavorCheckedAt = Date.now()
       // 网络级失败（上游未启动/cookie 未就绪）不改变 flavor：
       // 把 unknown 定格成 legacy 会让新版 DSH 被永久当旧服务器探测，
       // events 双流从此连不上（websocket error 循环）。保持 unknown，
       // 下一轮 recheck 再探；已有明确 flavor 的也不因瞬断回退。
       recordCompatibility('protocol-probe-failed', { detail: error?.message || error })
     } finally {
-      upstreamApiFlavorProbe = null
+      if (upstreamApiFlavorProbe === task) {
+        upstreamApiFlavorCheckedAt = Date.now()
+        upstreamApiFlavorProbe = null
+      }
     }
     return upstreamApiFlavor
   })()
-  return upstreamApiFlavorProbe
+  upstreamApiFlavorProbe = task
+  return task
+}
+
+function isSessionListReply(status, body) {
+  return status === 200 && body?.result?.ok === true && Array.isArray(body.result.value?.items)
 }
 
 function updateModernSessions(items) {
@@ -2858,9 +3900,13 @@ function modernError(message, code = 'upstream-incompatible', details = {}) {
 
 function modernResponseNeedsLegacyFallback(response) {
   if (!response) return false
-  if ([404, 405, 501].includes(Number(response.status))) return true
+  const status = Number(response.status)
+  if (status >= 500 && status !== 501) return false
   const code = String(response.body?.result?.error?.code || response.body?.error?.code || response.body?.error || '').toLowerCase()
-  return ['method-unavailable', 'not-found', 'unsupported-method', 'unsupported_endpoint'].includes(code)
+  if (['method-unavailable', 'unsupported-method', 'unsupported_endpoint'].includes(code)) return true
+  // An RPC result (e.g. session/not-found) is a business response even if HTTP is 404.
+  if (typeof response.body?.result?.ok === 'boolean') return false
+  return [404, 405, 501].includes(status) || code === 'not-found'
 }
 
 function remoteFailureKind(response) {
@@ -2880,6 +3926,72 @@ function legacyHistoryValue(value, summary) {
     hasMore: !!value?.hasMore,
     ...(summary?.projections ? { projections: summary.projections } : {}),
   }
+}
+
+async function readModernSessionPage(request, rpcId, signal) {
+  const response = await callUpstreamRemote('session/events', { request }, rpcId, signal)
+  if (response.status === 401 || response.status === 403) return response
+  const missing = response.status === 404 && response.body?.result?.error?.code === 'gateway/method-unavailable'
+  return missing || modernResponseNeedsLegacyFallback(response)
+    ? callUpstreamRemote('session/page', { request }, rpcId, signal)
+    : response
+}
+
+function sessionHistoryAddress({ sessionId, parentSessionId, subagentMode }) {
+  return parentSessionId && typeof subagentMode === 'string'
+    ? { kind: 'subagent', parentSessionId, childSessionId: sessionId, mode: ['one-shot', 'continuable'].includes(subagentMode) ? subagentMode : 'unknown' }
+    : { kind: 'session', sessionId }
+}
+
+function imageReference(event, id) {
+  const data = event?.data
+  if (!data || !['user/message', 'assistant/message', 'tool/result'].includes(event.type)) return null
+  const content = data.message?.content ?? data.content
+  const image = block => block?.type === 'image' && block.attachment?.attachmentId === id
+  const found = Array.isArray(content) && content.find(image)
+  if (found) return found.attachment
+  if (event.type === 'assistant/message' && Array.isArray(data.stream)) {
+    return data.stream.find(record => record?.type === 'chunk' && record.chunk?.type === 'block-end' && image(record.chunk.block))?.chunk.block.attachment
+  }
+  return null
+}
+
+async function readModernSessionImage(payload, rpcId) {
+  const { sessionId } = payload
+  const attachmentId = payload.attachment?.attachmentId ?? payload.attachmentId
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256 || typeof attachmentId !== 'string' || !/^(?:sha256:)?[a-f0-9]{64}$/.test(attachmentId)) {
+    return legacyEnvelope(rpcId, modernError('Invalid image reference.', 'session/attachment-invalid'))
+  }
+  // The new Host reads by store ID. Prove that this exact image occurs in the
+  // addressed history before using the Host cookie, for every Remote credential.
+  const signal = AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS)
+  const upstream = UPSTREAM
+  const projection = await callUpstreamRemote('session/projections', { request: { sessionId } }, rpcId, signal)
+  const baseline = projection.body?.result?.ok && projection.body.result.value
+  if (UPSTREAM !== upstream || !Number.isSafeInteger(baseline?.asOfSeq) || baseline.asOfSeq < 0 || baseline.kind === 'cached') {
+    return legacyEnvelope(rpcId, modernError('The image could not be verified in this session.', 'session/attachment-not-in-history'))
+  }
+  const request = { address: sessionHistoryAddress(payload), throughSeq: baseline.asOfSeq, maxMessages: 100 }
+  for (let page = 0; page < 100; page++) {
+    const response = await readModernSessionPage(request, rpcId, signal)
+    const value = response.body?.result?.ok && response.body.result.value
+    if (UPSTREAM !== upstream || response.status !== 200 || !Array.isArray(value?.records)) break
+    for (const record of value.records) {
+      const attachment = imageReference(record?.event, attachmentId)
+      if (!attachment) continue
+      const endpoint = 'session/attachment'
+      let image = await callUpstreamRemote(endpoint, { request: { sessionId, attachment } }, rpcId, signal)
+      if (UPSTREAM === upstream && image.body?.result?.error?.code === 'gateway/input-invalid') {
+        image = await callUpstreamRemote(endpoint, { request: { sessionId, attachmentId } }, rpcId, signal)
+      }
+      return UPSTREAM === upstream && image.body?.result ? legacyEnvelope(rpcId, image.body.result)
+        : legacyEnvelope(rpcId, modernError('The Host could not read this image.', 'session/attachment-unavailable'))
+    }
+    const beforeSeq = value.records[0]?.event?.seq
+    if (!value.hasMore || !Number.isSafeInteger(beforeSeq) || beforeSeq <= 0 || beforeSeq >= (request.beforeSeq ?? Infinity)) break
+    request.beforeSeq = beforeSeq
+  }
+  return legacyEnvelope(rpcId, modernError('The image could not be verified in this session.', 'session/attachment-not-in-history'))
 }
 
 async function refreshModernSessions() {
@@ -2908,6 +4020,71 @@ function modernPermissionCatalog(value) {
     defaultOptions: rows(value?.defaultOptions, 20),
     defaultPreset: typeof value?.defaultPreset === 'string' ? value.defaultPreset.slice(0, 64) : '',
   }
+}
+
+function modernInboxItems(inbox) {
+  return ['next-turn', 'next-step'].flatMap(target =>
+    (Array.isArray(inbox?.[target]) ? inbox[target] : []).filter(message => message?.id).map(message => ({
+      id: message.id,
+      placement: target === 'next-turn' ? 'queued' : message.source?.kind === 'user' ? 'steering' : 'context',
+      message,
+    })))
+}
+
+async function readModernQueue(sessionId, rpcId) {
+  const request = { sessionId }
+  const state = await callUpstreamRemote('session/state', { request }, rpcId)
+  if (!modernResponseNeedsLegacyFallback(state)) {
+    if (state.body?.result?.ok === true) {
+      const { queue, cursor, running } = state.body.result.value || {}
+      if (Array.isArray(queue)) return { items: queue, seq: cursor, running: running === true }
+      if (queue === null) {
+        const projections = await callUpstreamRemote('session/projections', { request }, rpcId)
+        const value = projections.body?.result?.value
+        if (projections.body?.result?.ok && value?.kind === 'sequenced') {
+          return { items: modernInboxItems(value.values?.inbox), seq: value.asOfSeq, running: false }
+        }
+        return { failure: projections }
+      }
+    }
+    return { failure: state }
+  }
+  const list = await callUpstreamRemote('session/list', { _request: {} }, rpcId)
+  if (!list.body?.result?.ok) return { failure: list }
+  const row = list.body.result.value?.items?.find(item => item.sessionId === sessionId)
+  const projected = row?.projections
+  if (projected?.kind === 'sequenced' && projected.values && Object.hasOwn(projected.values, 'inbox')) {
+    return { items: modernInboxItems(projected.values.inbox), seq: projected.asOfSeq, running: row.running === true }
+  }
+  return { failure: { status: 404 } }
+}
+
+function hostStateError(response, unavailableCode) {
+  const error = response?.body?.result?.error
+  if (response?.status === 403 || /(?:forbidden|permission.denied|access.denied)/i.test(error?.code || '')) {
+    return modernError('This device cannot perform that Host operation.', 'host-state/access-denied')
+  }
+  if (modernResponseNeedsLegacyFallback(response)) return modernError('This Host does not expose the required API.', unavailableCode)
+  return error ? { ok: false, error } : modernError('Host state could not be read.', 'host-state/unavailable')
+}
+
+function scheduledExecution(records, messageId, running) {
+  const events = records.map(record => record?.event).filter(Boolean)
+  const entered = events.findIndex(event => event.type === 'user/message' && event.data?.id === messageId)
+  if (entered < 0) return 'unverified'
+  let stepped = false
+  for (const event of events.slice(entered + 1)) {
+    if (event.type === 'turn/start') return 'unverified'
+    if (event.type === 'step/start') stepped = true
+    if (event.type === 'turn/end') {
+      const reason = event.data?.reason?.kind
+      if (reason === 'completed') return 'completed'
+      if (reason === 'aborted' || reason === 'interrupted') return 'aborted'
+      if (['error', 'failed', 'blocked', 'max-tokens', 'rejected'].includes(reason)) return 'failed'
+      return 'unverified'
+    }
+  }
+  return running && stepped ? 'running' : 'unverified'
 }
 
 async function translateModernRpc(method, payload, rpcId, strictReceipt = false) {
@@ -2946,6 +4123,7 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     if (modernResponseNeedsLegacyFallback(response)) return legacyFallback('generated RPC session/list unavailable')
     return response.body || legacyEnvelope(rpcId, modernError('DSH session/list returned no JSON response'))
   }
+  if (method === 'session.attachment') return readModernSessionImage(payload, rpcId)
   if (method === 'session.history') {
     let summary = modernState.sessions.get(payload.sessionId)
     if (!summary) {
@@ -2953,7 +4131,8 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
       summary = modernState.sessions.get(payload.sessionId)
     }
     if (summary?.formatStatus === 'migration-required') return legacyEnvelope(rpcId, modernError('Open the source session in DSH to complete migration, then refresh.', 'session/migration-required', { sessionId: payload.sessionId }))
-    const isChild = !!payload.parentSessionId && typeof payload.subagentMode === 'string'
+    const address = sessionHistoryAddress(payload)
+    const isChild = address.kind === 'subagent'
     let throughSeq = modernState.sessionCursors.get(payload.sessionId) ?? Number(summary?.projections?.asOfSeq)
     if (isChild || summary?.projections?.kind === 'cached' || !modernState.followedSessions?.has(payload.sessionId)) {
       // Cached storage watermarks are not connected stream sequence numbers.
@@ -2967,11 +4146,8 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     if (!Number.isSafeInteger(throughSeq) || throughSeq < -1) {
       return legacyEnvelope(rpcId, modernError('DSH did not expose a history cursor for this session', 'session-not-found'))
     }
-    endpoint = 'session/page'
     args = { request: {
-      address: isChild
-        ? { kind: 'subagent', parentSessionId: payload.parentSessionId, childSessionId: payload.sessionId, mode: ['one-shot', 'continuable'].includes(payload.subagentMode) ? payload.subagentMode : 'unknown' }
-        : { kind: 'session', sessionId: payload.sessionId },
+      address,
       throughSeq,
       ...(payload.beforeSeq === undefined ? {} : { beforeSeq: payload.beforeSeq }),
       ...(payload.maxMessages === undefined ? {} : { maxMessages: payload.maxMessages }),
@@ -2980,6 +4156,20 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
       if (!isChild) requestModernSessionStream(payload.sessionId)
       return { ...legacyHistoryValue(value, summary), ...modernReasoningValue(payload.sessionId) }
     }
+  } else if (method === 'session.continue') {
+    if (!strictReceipt) return legacyEnvelope(rpcId, modernError('Continuation requires an operation receipt.', 'session/continuation-unavailable'))
+    const { sessionId, ending } = payload
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256 || !Number.isSafeInteger(ending) || ending < 0) {
+      return legacyEnvelope(rpcId, modernError('Invalid continuation request.', 'session/continuation-unavailable'))
+    }
+    const upstream = UPSTREAM
+    const projection = await callUpstreamRemote('session/projections', { request: { sessionId } }, rpcId)
+    const value = projection.body?.result?.ok && projection.body.result.value
+    if (UPSTREAM !== upstream || value?.kind !== 'sequenced' || value.values?.conversationContinuation !== ending) {
+      return legacyEnvelope(rpcId, modernError('This failed turn is no longer available to continue.', 'session/continuation-unavailable'))
+    }
+    endpoint = 'session/prompt'
+    args = { request: { sessionId, requestId: rpcId, mode: 'queue', content: [] } }
   } else if (method === 'session.models') {
     endpoint = 'session/modelCatalog'
     args = {}
@@ -3001,25 +4191,93 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     endpoint = 'permissionPresets/catalog'
     args = {}
     transform = modernPermissionCatalog
+  } else if (method === 'skills.list') {
+    endpoint = 'skills/list'
+    args = { request: { sessionId: payload.sessionId } }
+    transform = value => ({ skills: (Array.isArray(value?.skills) ? value.skills : []).flatMap(skill => {
+      if (typeof skill?.name !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,199}$/.test(skill.name)) return []
+      return [{ name: skill.name, description: typeof skill.description === 'string' ? skill.description.slice(0, 500) : '' }]
+    }) })
+  } else if (method === 'session.queueState') {
+    const snapshot = await readModernQueue(payload.sessionId, rpcId)
+    return legacyEnvelope(rpcId, snapshot.failure ? hostStateError(snapshot.failure, 'session/queue-state-unsupported') : { ok: true, value: snapshot })
+  } else if (method === 'session.deliveryStatus') {
+    const snapshot = await readModernQueue(payload.sessionId, rpcId)
+    if (snapshot.failure) return legacyEnvelope(rpcId, hostStateError(snapshot.failure, 'session/queue-state-unsupported'))
+    const request = { address: { kind: 'session', sessionId: payload.sessionId }, throughSeq: snapshot.seq, maxMessages: 32 }
+    if (snapshot.items.some(item => item.id === payload.messageId)) return legacyEnvelope(rpcId, { ok: true, value: { status: 'pending' } })
+    let records = []
+    for (let page = 0; page < 4; page++) {
+      const response = await readModernSessionPage(request, rpcId)
+      if (!response.body?.result?.ok) return legacyEnvelope(rpcId, hostStateError(response, 'session/queue-state-unsupported'))
+      const value = response.body.result.value
+      const pageRecords = value?.records
+      if (!Array.isArray(pageRecords) || !pageRecords.length) break
+      records = [...pageRecords, ...records]
+      const firstSeq = pageRecords[0]?.event?.seq
+      if (pageRecords.some(record => record?.event?.type === 'user/message' && record.event.data?.id === payload.messageId)
+        || !value.hasMore || !Number.isSafeInteger(firstSeq) || (request.beforeSeq !== undefined && firstSeq >= request.beforeSeq)) break
+      request.beforeSeq = firstSeq
+    }
+    return legacyEnvelope(rpcId, { ok: true, value: { status: scheduledExecution(records, payload.messageId, snapshot.running) } })
+  } else if (['schedule.list', 'schedule.view', 'schedule.history', 'schedule.create', 'schedule.edit', 'schedule.run'].includes(method)) {
+    endpoint = 'schedule/' + method.slice('schedule.'.length)
+    args = { request: payload }
   } else if (method.startsWith('session.')) {
     const verb = method.slice('session.'.length)
-    if (!['search', 'create', 'selectModel', 'rename', 'fork', 'prompt', 'attachment', 'updateQueue', 'cancel'].includes(verb)) return legacyFallback('no generated RPC adapter')
+    if (!['search', 'create', 'selectModel', 'rename', 'fork', 'prompt', 'updateQueue', 'cancel'].includes(verb)) return legacyFallback('no generated RPC adapter')
     endpoint = 'session/' + verb
-    const request = verb === 'prompt' && !payload.requestId
-      ? { ...payload, requestId: crypto.randomUUID() }
+    let request = verb === 'prompt' && !payload.requestId
+      ? { ...payload, requestId: rpcId }
       : payload
-    args = verb === 'search' ? { request } : { request }
+    if (verb === 'updateQueue' && payload.action?.kind === 'edit') {
+      const snapshot = await readModernQueue(payload.sessionId, rpcId)
+      if (snapshot.failure) return legacyEnvelope(rpcId, hostStateError(snapshot.failure, 'session/queue-state-unsupported'))
+      const row = snapshot.items.find(item => item.id === payload.itemId && item.placement !== 'context')
+      if (!row) return legacyEnvelope(rpcId, modernError('This item is no longer pending.', 'session/queue-item-not-found'))
+      const content = row.message?.content ?? row.content
+      if (!Array.isArray(content) || !content.length || content.some(block => block?.type !== 'text' || typeof block.text !== 'string')) {
+        return legacyEnvelope(rpcId, modernError('The Host cannot preserve attachments during an edit.', 'session/queue-edit-attachments'))
+      }
+      if (!Object.hasOwn(payload, 'expectedContent') || operationJson(content) !== operationJson(payload.expectedContent)) {
+        return legacyEnvelope(rpcId, modernError('The queue item changed; reopen the editor.', 'session/queue-conflict'))
+      }
+      request = { sessionId: payload.sessionId, itemId: payload.itemId, action: payload.action }
+    }
+    args = { request }
   } else if (method.startsWith('workspace.')) {
     const verb = method.slice('workspace.'.length)
-    if (!['create', 'rename', 'delete', 'insertBefore', 'insertSessionBefore', 'archiveSession'].includes(verb)) return legacyFallback('no generated RPC adapter')
+    if (!['create', 'rename', 'delete', 'insertBefore', 'insertSessionBefore', 'archiveSession',
+      'unarchiveSession', 'pinSession', 'unpinSession'].includes(verb)) return legacyFallback('no generated RPC adapter')
     endpoint = 'workspace/' + verb
     args = { request: payload }
-    if (verb === 'archiveSession') transform = value => {
+    transform = value => {
       // The HTTP receipt precedes workspace/follow on another connection.
-      // Publish the committed archive set before a client's immediate refresh.
-      if (Array.isArray(value?.archivedSessionIds)) applyModernWorkspaceFrame({ type: 'archived', ...value })
+      // Publish the committed navigation change before a client's immediate refresh.
+      if (verb === 'rename' && value?.workspace) applyModernWorkspaceFrame({ type: 'upsert', workspace: value.workspace })
+      else if (verb === 'delete' && value?.deleted === true) applyModernWorkspaceFrame({ type: 'remove', workspaceId: payload.workspaceId })
+      else if (verb === 'archiveSession' || verb === 'unarchiveSession') {
+        if (Array.isArray(value?.archivedSessionIds)) applyModernWorkspaceFrame({ type: 'archived', ...value })
+      } else if (verb === 'pinSession' || verb === 'unpinSession') {
+        if (Array.isArray(value?.pinnedSessionIds)) applyModernWorkspaceFrame({ type: 'pinned', ...value })
+      }
       return value
     }
+  } else if (method === 'commands.list') {
+    if (!payload?.sessionId) return legacyFallback('session id required for command catalog')
+    endpoint = 'commands/list'
+    args = { agentId: payload.sessionId }
+  } else if (method === 'session.search') {
+    endpoint = 'session/search'
+    args = { request: { query: payload.query } }
+  } else if (method === 'fileReferences.list') {
+    if (!payload?.sessionId) return legacyFallback('session id required for file references')
+    endpoint = 'fileReferences/list'
+    args = { agentId: payload.sessionId, query: String(payload.query || '') }
+  } else if (method === 'sessionReferenceResolver.candidates') {
+    if (!payload?.sessionId) return legacyFallback('session id required for session references')
+    endpoint = 'sessionReferenceResolver/candidates'
+    args = { agentId: payload.sessionId, query: String(payload.query || '') }
   } else if (method.startsWith('goal.')) {
     const verb = method.slice('goal.'.length)
     if (!['create', 'edit', 'pause', 'resume', 'complete', 'clear'].includes(verb)) return legacyFallback('no generated RPC adapter')
@@ -3036,8 +4294,11 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     endpoint = 'subagents/list'
     args = { parentSessionId: payload.parentSessionId }
   } else if (method === 'subagent.interrupt') {
-    endpoint = 'subagents/interruptByParent'
-    args = { childSessionId: payload.childSessionId, parentSessionId: payload.parentSessionId, mode: payload.mode }
+    if (typeof payload.childSessionId !== 'string' || !payload.childSessionId.trim() || payload.childSessionId.length > 256) {
+      return legacyEnvelope(rpcId, modernError('A valid child session is required', 'subagent/invalid-target'))
+    }
+    endpoint = 'subagents/interruptByUser'
+    args = { childSessionId: payload.childSessionId }
   } else if (method === 'settings.describe') {
     endpoint = 'settings/describe'
     args = {}
@@ -3075,8 +4336,19 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     return legacyFallback('no generated RPC adapter')
   }
 
-  let response = await callUpstreamRemote(endpoint, args, rpcId)
+  let response = method === 'session.history' ? await readModernSessionPage(args.request, rpcId) : await callUpstreamRemote(endpoint, args, rpcId)
   let receiptStage = 'modern-request'
+  if (method.startsWith('schedule.')) {
+    if (response.status === 403 || modernResponseNeedsLegacyFallback(response)) return legacyEnvelope(rpcId, hostStateError(response, 'schedule/unsupported'))
+    if (method === 'schedule.list' && response.body?.result?.error?.code === 'gateway/input-invalid') {
+      return legacyEnvelope(rpcId, modernError('This Host does not support the paginated Schedule contract.', 'schedule/unsupported'))
+    }
+    if (response.body?.result?.ok && (response.body.result.value?.code || (method === 'schedule.list' && !Array.isArray(response.body.result.value?.items)))) {
+      const code = response.body.result.value?.code || 'schedule/unsupported'
+      return legacyEnvelope(rpcId, modernError(code, code))
+    }
+  }
+  if (method === 'session.updateQueue' && response.status === 403) return legacyEnvelope(rpcId, hostStateError(response))
   if (strictReceipt && ((response.status >= 500 && response.status !== 501) || (typeof response.body?.result?.ok !== 'boolean' && ![404,405,501].includes(response.status)))) throw Object.assign(new Error('upstream-uncertain'), { httpStatus: response.status, receiptCategory: response.status >= 500 ? 'upstream-http' : 'invalid-response', receiptStage })
   if (method === 'session.prompt' && imageAdmissionRejected(response.body)) {
     let bridged
@@ -3092,6 +4364,13 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
       try { response = await callUpstreamRemote(endpoint, { ...args, request: bridged }, rpcId) }
       catch (error) { if (error && typeof error === 'object') error.receiptStage = receiptStage; throw error }
     }
+  }
+  if (method === 'subagent.interrupt' && modernResponseNeedsLegacyFallback(response)) {
+    // A valid RPC rejection or an uncertain write must never be replayed.
+    endpoint = 'subagents/interruptByParent'
+    response = await callUpstreamRemote(endpoint, {
+      childSessionId: payload.childSessionId, parentSessionId: payload.parentSessionId, mode: payload.mode,
+    }, rpcId)
   }
   if (method === 'subagent.list' && modernResponseNeedsLegacyFallback(response)) {
     // DSH 0.2 removed subagents/list; discovery is now a non-activating
@@ -3112,37 +4391,33 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
         const values = read.body.result.value.values
         const identity = values?.subagent
         if (!identity || identity.mode !== child.mode) return { kind: 'diagnostic', id: child.id, reason: 'corrupt' }
+        const timing = values.subagentTiming
+        const running = !!modernState.sessions.get(child.id)?.running || !!timing?.active
+        const duration = timing?.settledMs + (timing?.active ? Math.max(0, timing.active.through - timing.active.since) : 0)
         return { kind: 'child', id: child.id, mode: identity.mode,
-          ...(identity.label === undefined ? {} : { label: identity.label }),
-          activity: modernState.sessions.get(child.id)?.running ? 'running' : 'inactive',
+          ...(typeof child.name === 'string' && child.name ? { name: child.name } : {}),
+          ...(identity.label || child.label ? { label: identity.label || child.label } : {}),
+          activity: running ? 'running' : 'inactive',
+          ...(Number.isFinite(duration) && duration >= 0 ? { durationMs: duration } : {}),
+          ...(!running && timing?.lastTurnCompleted === true ? { completed: true } : {}),
           hasChildren: Array.isArray(values.subagentCatalog) && values.subagentCatalog.length > 0 }
       } catch { return { kind: 'diagnostic', id: child.id, reason: 'unavailable' } }
     }))
-    return legacyEnvelope(rpcId, { ok: true, value: { entries, parentAvailable: !!modernState.sessions.get(payload.parentSessionId)?.agentAvailable } })
+    const { values, asOfSeq } = parent.body.result.value
+    return legacyEnvelope(rpcId, { ok: true, value: { entries, parentAvailable: !!modernState.sessions.get(payload.parentSessionId)?.agentAvailable,
+      ...(values?.agentTeam ? { agentTeam: values.agentTeam, teamSeq: asOfSeq } : {}) } })
   }
   if (strictReceipt && ((response.status >= 500 && response.status !== 501) || (typeof response.body?.result?.ok !== 'boolean' && ![404,405,501].includes(response.status)))) throw Object.assign(new Error('upstream-uncertain'), { httpStatus: response.status, receiptCategory: response.status >= 500 ? 'upstream-http' : 'invalid-response', receiptStage })
-  if (modernResponseNeedsLegacyFallback(response)) return legacyFallback(`generated RPC ${endpoint} unavailable`)
+  if (modernResponseNeedsLegacyFallback(response)) {
+    if (method === 'session.continue') return legacyEnvelope(rpcId, modernError('This Host cannot continue generation.', 'session/continuation-unavailable'))
+    return legacyFallback(`generated RPC ${endpoint || 'session/events'} unavailable`)
+  }
   if (!response.body?.result?.ok) {
     if (migrationFailure(response)) return migrationReply()
     recordCompatibility('generated-rpc-error', { method, status: response.status, detail: remoteFailureKind(response) })
-    return response.body || legacyEnvelope(rpcId, modernError(`DSH ${endpoint} returned no JSON response`))
+    return response.body || legacyEnvelope(rpcId, modernError(`DSH ${endpoint || 'session/events'} returned no JSON response`))
   }
   return legacyEnvelope(rpcId, { ok: true, value: transform(response.body.result.value) })
-}
-
-/** 递归截断超大字段，避免单条超大事件撑爆环形缓冲。 */
-function truncateEventValue(v, depth = 0) {
-  if (typeof v === 'string') return v.length > EVENT_MAX_STRING ? v.slice(0, EVENT_MAX_STRING) + '…[truncated]' : v
-  if (Array.isArray(v)) {
-    if (depth > 3 || v.length > 200) return v.slice(0, 200)
-    return v.map(x => truncateEventValue(x, depth + 1))
-  }
-  if (v && typeof v === 'object' && depth <= 3) {
-    const out = {}
-    for (const k of Object.keys(v)) out[k] = truncateEventValue(v[k], depth + 1)
-    return out
-  }
-  return v
 }
 
 function wsAccept(key) {
@@ -3210,26 +4485,59 @@ function broadcastCollectorFrame(kind, raw) {
 
 function pushEvent(kind, full, raw = JSON.stringify(full)) {
   if (!eventBuffers[kind] || !full || typeof full !== 'object') return
+  if (kind === 'host' && ['host/session-status', 'host/agent-error'].includes(full.payload?.type)) {
+    // One delivery identity for the same host lifecycle event over WS and poll.
+    // Upstream rpcId may identify a stream and must not be used as an event ID.
+    full = { ...full, remoteEventId: `${EVENT_STREAM_EPOCH}:${kind}:${eventNextSeq[kind]}` }
+    raw = JSON.stringify(full)
+  }
   if (eventCollectorState[kind]) eventCollectorState[kind].lastEventAt = Date.now()
   const buf = eventBuffers[kind]
-  buf.push({ seq: eventNextSeq[kind]++, ts: Date.now(), event: truncateEventValue(full) })
-  if (buf.length > EVENT_BUFFER_MAX) buf.shift()
+  const size = Buffer.byteLength(raw), record = { seq: eventNextSeq[kind]++, ts: Date.now(), event: JSON.parse(raw) }
+  Object.defineProperty(record, 'bytes', { value: size })
+  buf.push(record); buf.retainedBytes = (buf.retainedBytes || 0) + size
+  // Evict whole records, never alter message content. Keep the newest complete
+  // event even if it alone exceeds the target budget; cursor gaps trigger reset.
+  while (buf.length > 1 && (buf.length > EVENT_BUFFER_MAX || buf.retainedBytes > EVENT_BUFFER_MAX_BYTES)) buf.retainedBytes -= buf.shift().bytes
   rememberCollectorReplay(kind, full, raw)
   broadcastCollectorFrame(kind, raw)
   flushEventPollWaiters(kind)
 }
 
-function eventPollPayload(kind, since, waitSupported = false, epoch = '') {
+function replayFrames(kind) {
+  return [...collectorReplay[kind].values()].map(raw => {
+    try { return JSON.parse(raw) } catch { return null }
+  }).filter(Boolean)
+}
+
+// Narrow replay for clients that persist a `since` cursor. `baseline` is only
+// sent on the first request or after a reset, so an incrementally polling
+// client would otherwise never see a request whose reminder was not delivered
+// (permission denied, notification cleared, service restart). Only the two
+// still-pending request kinds are exposed; resolved entries are already removed
+// by rememberCollectorReplay().
+function collectorPendingFrames(kind) {
+  return replayFrames(kind).filter(frame => {
+    const type = frame?.payload?.type
+    return type === 'approval/requested' || type === 'question/requested'
+  })
+}
+
+function eventPollPayload(kind, since, waitSupported = false, epoch = '', withPending = false) {
   const buf = eventBuffers[kind]
   const events = buf.filter(r => r.seq > since)
   const latestSeq = buf.length ? buf[buf.length - 1].seq : 0
   const truncated = buf.length > 0 && since < buf[0].seq - 1
   const reset = !!epoch && epoch !== EVENT_STREAM_EPOCH || latestSeq < since || truncated
-  const baseline = since === 0 || reset ? [...collectorReplay[kind].values()].map(raw => {
-    try { return JSON.parse(raw) } catch { return null }
-  }).filter(Boolean) : []
-  return { ok: true, kind, epoch: EVENT_STREAM_EPOCH, since, latestSeq, truncated, reset, waitSupported,
+  const baseline = since === 0 || reset ? replayFrames(kind) : []
+  const payload = { ok: true, kind, epoch: EVENT_STREAM_EPOCH, since, latestSeq, truncated, reset, waitSupported,
     baseline, events: reset ? buf.slice() : events }
+  // pending=1 is an additive snapshot: it is not part of the incremental
+  // events/latestSeq/reset contract and must not wake or short-circuit a long
+  // poll (otherwise a client that keeps receiving the same pending request
+  // would spin). Default responses keep exactly the old shape.
+  if (withPending) payload.pending = collectorPendingFrames(kind)
+  return payload
 }
 
 function sendEventPollResponse(waiter, payload) {
@@ -3244,7 +4552,7 @@ function sendEventPollResponse(waiter, payload) {
 function finishEventPollWaiter(waiter, send = true) {
   if (!eventPollWaiters[waiter.kind]?.delete(waiter)) return
   clearTimeout(waiter.timer)
-  if (send) sendEventPollResponse(waiter, eventPollPayload(waiter.kind, waiter.since, true, waiter.epoch))
+  if (send) sendEventPollResponse(waiter, eventPollPayload(waiter.kind, waiter.since, true, waiter.epoch, waiter.withPending))
 }
 
 function flushEventPollWaiters(kind) {
@@ -3280,8 +4588,14 @@ function serveWsTicket(req, res, url) {
 }
 
 function serveEventPoll(req, res, url) {
+  if (req.method === 'OPTIONS') {
+    cors(res)
+    res.writeHead(204)
+    res.end()
+    return
+  }
   if (req.method !== 'GET') {
-    res.writeHead(405, { allow: 'GET' })
+    res.writeHead(405, { allow: 'GET, OPTIONS' })
     res.end()
     return
   }
@@ -3295,10 +4609,28 @@ function serveEventPoll(req, res, url) {
   }
   touchDevice(req)
   const kind = url.searchParams.get('kind')
+  if ((kind === 'mux' || kind === 'host') && url.searchParams.has('wsProbe')) {
+    const id = url.searchParams.get('stream'), nonce = url.searchParams.get('wsProbe')
+    const socket = /^[a-f0-9]{32}$/.test(id || '') && /^[a-f0-9]{32}$/.test(nonce || '')
+      ? continuitySockets.get(continuityKey(req.dshRemoteAuth, kind, id)) : null
+    const frame = socket && encodeWsText(JSON.stringify({ type: 'relay/ws-probe', nonce }))
+    const available = socket?.writable && !socket.destroyed && socket.writableLength + frame.length <= WS_CLIENT_BUFFER_MAX
+    if (available) socket.write(frame)
+    cors(res)
+    res.writeHead(available ? 204 : 404, { 'cache-control': 'no-store' })
+    res.end()
+    return
+  }
   if (kind !== 'mux' && kind !== 'host') {
     cors(res)
     res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify({ error: 'bad-kind', detail: 'kind 必须是 mux 或 host' }))
+    return
+  }
+  if (url.searchParams.get('check') === '1') {
+    cors(res)
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ ok: true, kind, check: true }))
     return
   }
   const sinceRaw = url.searchParams.get('since')
@@ -3317,10 +4649,21 @@ function serveEventPoll(req, res, url) {
     res.end(JSON.stringify({ error: 'bad-wait', detail: 'wait 必须是非负数字' }))
     return
   }
+  const pendingRaw = url.searchParams.get('pending')
+  if (pendingRaw !== null && pendingRaw !== '0' && pendingRaw !== '1') {
+    cors(res)
+    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'bad-pending', detail: 'pending 只能是 0 或 1' }))
+    return
+  }
+  const withPending = pendingRaw === '1'
   const wait = Math.min(Math.floor(requestedWait), EVENT_POLL_WAIT_MAX)
   const waitSupported = wait > 0 && EVENT_POLL_WAIT_MAX > 0
   const epoch = String(url.searchParams.get('epoch') || '').slice(0, 80)
-  const payload = eventPollPayload(kind, since, waitSupported, epoch)
+  const payload = eventPollPayload(kind, since, waitSupported, epoch, withPending)
+  // Pending replay is not a wake-up condition: answering an empty long poll
+  // immediately with the same still-pending snapshot would make the client
+  // re-request in a tight loop. It is attached when the poll would return anyway.
   if (payload.events.length || payload.reset || payload.baseline.length || wait <= 0 || EVENT_POLL_WAIT_MAX <= 0) {
     cors(res)
     sendHttpBody(res, 200, {
@@ -3329,7 +4672,7 @@ function serveEventPoll(req, res, url) {
     }, JSON.stringify(payload), true)
     return
   }
-  const waiter = { req, res, kind, since, epoch, timer: null }
+  const waiter = { req, res, kind, since, epoch, withPending, timer: null }
   eventPollWaiters[kind].add(waiter)
   waiter.timer = setTimeout(() => finishEventPollWaiter(waiter, true), wait)
   waiter.timer.unref?.()
@@ -3542,11 +4885,7 @@ function applyModernProjection(sessionId, key, value, seq) {
   legacyPush('mux', { type: 'session/projection', sessionId, key, value, seq })
   if (key === 'inbox') {
     // DSH 0.2 stores queue/steer state in the durable Inbox projection.
-    const items = ['next-turn', 'next-step'].flatMap(target =>
-      (Array.isArray(value?.[target]) ? value[target] : []).filter(message => message?.id).map(message => ({
-        id: message.id, placement: target === 'next-turn' ? 'queued' : 'context', message,
-      })))
-    legacyPush('mux', { type: 'session/queue', sessionId, items })
+    legacyPush('mux', { type: 'session/queue', sessionId, items: modernInboxItems(value), seq })
   }
 }
 
@@ -3581,6 +4920,7 @@ function applyModernWorkspaceFrame(value) {
     modernState.workspaces = {
       items: Array.isArray(value.value?.items) ? value.value.items : [],
       archivedSessionIds: Array.isArray(value.value?.archivedSessionIds) ? value.value.archivedSessionIds : [],
+      pinnedSessionIds: Array.isArray(value.value?.pinnedSessionIds) ? value.value.pinnedSessionIds : [],
     }
     return
   }
@@ -3604,6 +4944,9 @@ function applyModernWorkspaceFrame(value) {
   } else if (value?.type === 'archived') {
     modernState.workspaces = { ...modernState.workspaces, archivedSessionIds: value.archivedSessionIds || [] }
     legacyPush('host', { type: 'host/archived-sessions-changed', archivedSessionIds: value.archivedSessionIds || [] })
+  } else if (value?.type === 'pinned') {
+    modernState.workspaces = { ...modernState.workspaces, pinnedSessionIds: value.pinnedSessionIds || [] }
+    legacyPush('host', { type: 'host/pinned-sessions-changed', pinnedSessionIds: value.pinnedSessionIds || [] })
   }
 }
 
@@ -3763,6 +5106,8 @@ function applyModernRemoteEvent(ws, value) {
     legacyPush('host', { type: 'host/session-activity', sessionId, updatedAt })
   } else if (value.event === 'api-session/error') {
     legacyPush('host', { type: 'host/agent-error', sessionId: args[0], message: String(args[1] || '') })
+  } else if (value.event === 'schedule/changed') {
+    legacyPush('host', { type: 'schedule/changed' })
   } else {
     legacyPush('host', { type: 'host/remote-event', event: value.event, args })
   }
@@ -3820,6 +5165,10 @@ function startModernEventCollector() {
       for (const sessionId of sessionStreams.keys()) forgetModernSessionStream(sessionId)
       sessionStreams.clear()
       modernState.eventClientId = ''
+      // A closed upstream stream leaves every pending approval/question unanswerable:
+      // its old event clientId will never return. Resolve them as cancelled now, or
+      // reconnecting clients replay dead cards from the baseline forever.
+      for (const eventId of [...modernState.pendingEvents.keys()]) resolveModernPendingEvent(eventId, true)
       setConnected(false, error)
       for (const state of Object.values(eventCollectorState)) {
         state.lastCloseCode = Number(code) || 0
@@ -3849,6 +5198,15 @@ function startModernEventCollector() {
       try {
         const data = typeof ev.data === 'string' ? ev.data : Buffer.isBuffer(ev.data) ? ev.data.toString() : String(ev.data)
         const frame = JSON.parse(data)
+        if (frame.streamId === 'events' && (frame.type === 'end' || frame.type === 'error')) {
+          // The event client and its pending requests belong to the logical
+          // stream. Its lifetime can end before the WebSocket closes.
+          const message = frame.type === 'end' ? 'modern event stream ended' : frame.error?.message || 'modern stream error'
+          finish(0, '', message)
+          try { current.close() } catch {}
+          if (frame.type === 'error') legacyPush('mux', { type: 'stream/error', error: frame.error || { message } })
+          return
+        }
         const observed = [...sessionStreams].find(([, streams]) => streams.session === frame.streamId || streams.jobs === frame.streamId)
         if ((frame.streamId?.startsWith('session:') || frame.streamId?.startsWith('jobs:')) && !observed) return
         if (frame.type === 'error') {
@@ -4018,6 +5376,9 @@ function serveStats(req, res, url) {
 // ---------- 反馈提交 ----------
 const feedbackThrottle = new Map()   // ip -> 上次受理时间戳
 const FEEDBACK_WINDOW_MS = 60 * 1000
+// A full diagnostic upload can outlast the former eight-second budget on Funnel.
+// Share one deadline with the explicit legacy-size fallback; never retry timeouts.
+const FEEDBACK_FORWARD_TIMEOUT_MS = 30 * 1000
 // 反馈收集器: 环境变量可覆盖, 默认使用 Tailscale Funnel 提供的公网 HTTPS
 // 入口。这里是公开的 ts.net 域名，不要求提交反馈的用户加入 tailnet。
 const FEEDBACK_URL = process.env.DSH_REMOTE_FEEDBACK_URL || 'https://vm-0-2-ubuntu.tail1f6fc4.ts.net/submit'
@@ -4089,8 +5450,8 @@ async function loadCentralAnnouncements(force = false) {
       }
       if (!res.ok) throw new Error(`central announcements HTTP ${res.status}`)
       const declared = Number(res.headers.get('content-length') || 0)
-      if (declared > ANNOUNCEMENTS_MAX_BYTES) throw new Error('announcements too large')
-      const raw = await res.text()
+      if (declared > ANNOUNCEMENTS_MAX_BYTES) { await res.body?.cancel(); throw new Error('announcements too large') }
+      const raw = await readResponseText(res, ANNOUNCEMENTS_MAX_BYTES)
       const parsed = parseAnnouncements(raw)
       announcementsCache = {
         ...parsed,
@@ -4245,6 +5606,77 @@ async function validatePollVote(payload) {
   return result
 }
 
+// BEGIN EMBEDDED CLIENT DIAGNOSTICS
+function createDiagnosticSchema() {
+  const MAX_EVENTS=160,MAX_CRITICAL=40,MAX_BYTES=48000
+  const kinds=new Set(['rpc','history.load','history.cache','history.render','history.row','session.open','session.back','stream.state','stream.retry','poll.state','client.lifecycle','client.error','feedback.submit','announcement.storage','announcement.fetch','announcement.show','announcement.close','announcement.vote','storage.write','diagnostics.persist','relay.http','relay.fetch'])
+  kinds.add('relay.native')
+  const enums={phase:['start','response','prepared','rendered','complete','failed','navigate','cleanup','hit','miss','retry'],channel:['mux','host'],status:['open','closed','connecting','poll','ws','visible','hidden','online','offline','running','stopped','starting','disabled','start-failed','timeout','error','unknown','granted','denied','default'],category:['authentication','timeout','network','render','syntax','upstream','unknown'],errorName:['Error','TypeError','RangeError','SyntaxError','ReferenceError','AbortError','TimeoutError','NetworkError']}
+  enums.serviceState=['starting','running','stopped','disabled','start-failed','system-timeout','auth-expired']
+  enums.storageKey=['seen','history','votes']
+  enums.storageBackend=['session','memory']
+  enums.storageBackend.push('local','indexeddb')
+  enums.storageKey.push('settings','session-list','diagnostics','approvals','receipts')
+  enums.phase.push('received','shown','dismissed','acknowledged','skipped')
+  enums.category.push('storage','validation')
+  enums.errorName.push('QuotaExceededError','SecurityError','InvalidStateError','DataError','UnknownError')
+  enums.reason=['already-open','already-read','version-warning','empty','http','network','invalid-json','too-large','unavailable']
+  enums.httpMethod=['GET','OPTIONS','POST']
+  enums.relayRoute=['session.list','session.history','ws-ticket','operations']
+  enums.relayStage=['received','opening-channel','forwarding-headers','waiting-response','response','local-busy','connect-failed','forward-failed','request-closed','closed-before-response','response-timeout','response-invalid','response-header-limit','resolve-failed','fetch-failed','accepted','reading-headers','worker-rejected','accept-interrupted','header-eof','header-timeout','header-too-large','header-read-failed','request-line-rejected','request-headers-rejected','listener-closed']
+  enums.relayStage.push('native-response','native-timeout','native-network','native-unavailable','native-too-large','native-invalid','native-aborted')
+  enums.relayCors=['allowed','missing','mismatch']
+  enums.relayMode=['mapped','direct']
+  enums.relayListenerBefore=['open','closed','missing']
+  enums.relayListenerAfter=['open','closed','missing']
+  const numbers=['durationMs','httpStatus','closeCode','attempt','delayMs','count','rawCount','renderedCount','renderErrors','lastSuccessAt','intervalMin','apiLevel','storageChars','storageKeys','legacyCacheChars','legacyCacheKeys','historyCacheChars','sessionCacheChars','announcementChars','diagnosticChars','droppedEvents']
+  numbers.push('relayProxyId','relayAcceptNumber','relayAcceptBefore','relayAcceptAfter')
+  numbers.push('relaySlotLimit','relaySlotsUsedBefore','relaySlotsUsedAfter','relayBusyBefore','relayBusyAfter')
+  const booleans=['reset','cached','loading','loaded','hasMore','online','enabled','serviceRunning','loginExpired','powerSave','ignoreBatteryOptimizations','notificationsEnabled','persisted','indexedDbAvailable','storageAvailable','relayForwarded','relayBodyForwarded']
+  const methods=new Set(['session.list','session.history','session.create','session.prompt','session.fork','session.cancel','session.rename','session.selectModel','session.updateQueue','session.getModels','session.getQueue','session.getCompactionStatus','workspace.list','workspace.create','workspace.archiveSession','host.describe','subagent.list','subagent.interrupt','goal.edit','goal.pause','goal.resume','goal.complete','goal.clear'])
+  for(const method of ['session.models','llm.discoverModels','llm.providers','credentials.describe','credentials.set','credentials.unset','settings.describe','settings.mutate','settings.openDocument'])methods.add(method)
+  const hex=(v,n)=>typeof v==='string'&&new RegExp('^[a-f0-9]{'+n+'}$').test(v)?v:undefined
+  const version=v=>typeof v==='string'&&/^\d+\.\d+\.\d+(?:[.-][a-zA-Z0-9.-]{1,30})?$/.test(v)?v:'unknown'
+  function facts(input={}) {
+    const out={}
+    for(const [key,values]of Object.entries(enums))if(values.includes(input[key]))out[key]=input[key]
+    for(const key of numbers)if(typeof input[key]==='number'&&Number.isFinite(input[key])&&input[key]>=0)out[key]=Math.min(input[key],Number.MAX_SAFE_INTEGER)
+    for(const key of booleans)if(typeof input[key]==='boolean')out[key]=input[key]
+    if(methods.has(input.method))out.method=input.method
+    for(const key of ['sessionRef','serverRef','announcementRef'])if(hex(input[key],16))out[key]=input[key]
+    if(hex(input.traceId,24))out.traceId=input.traceId
+    if(Array.isArray(input.frames))out.frames=input.frames.slice(0,3).filter(f=>['app.js','desktop.js','history.js','activity.js','turn-results.js','network.js','operations.js','diagnostics.js'].includes(f?.file)&&Number.isSafeInteger(f.line)&&f.line>0&&Number.isSafeInteger(f.column)&&f.column>0).map(f=>({file:f.file,line:f.line,column:f.column}))
+    return out
+  }
+  const critical=row=>row.kind==='client.error'||row.phase==='failed'
+  function retain(events) {
+    const errors=events.filter(critical).slice(-MAX_CRITICAL),keep=new Set([...events.slice(-(MAX_EVENTS-errors.length)),...errors])
+    return events.filter(row=>keep.has(row))
+  }
+  function shrink(events,budget) {
+    while(events.length&&JSON.stringify(events).length>budget){const index=events.findIndex(row=>!critical(row));events.splice(index<0?0:index,1)}
+    return events
+  }
+  function sanitizeReport(input) {
+    if(!input||input.schema!==1||!Array.isArray(input.events))return null
+    const report={schema:1,reportId:hex(input.reportId,24)||'000000000000000000000000',capturedAt:typeof input.capturedAt==='number'&&Number.isFinite(input.capturedAt)?input.capturedAt:0,
+      client:{version:version(input.client?.version),buildId:hex(input.client?.buildId,64)||'unknown',surface:['mobile','desktop'].includes(input.client?.surface)?input.client.surface:'mobile'},
+      snapshot:facts(input.snapshot),events:[]}
+    for(const item of input.events)if(item&&kinds.has(item.kind)&&typeof item.at==='number'&&Number.isFinite(item.at))report.events.push({at:item.at,kind:item.kind,...facts(item)})
+    report.events=retain(report.events)
+    if(input.persistence&&typeof input.persistence==='object'){
+      report.persistence={}
+      for(const key of ['local','session','indexeddb'])if(['unknown','saved','failed','unavailable','pending'].includes(input.persistence[key]))report.persistence[key]=input.persistence[key]
+    }
+    while(JSON.stringify(report).length>MAX_BYTES&&report.events.length){const index=report.events.findIndex(row=>!critical(row));report.events.splice(index<0?0:index,1)}
+    return report
+  }
+  return {MAX_EVENTS,MAX_CRITICAL,MAX_BYTES,kinds,facts,sanitizeReport,retain,shrink,
+    definition:{MAX_EVENTS,MAX_CRITICAL,MAX_BYTES,kinds:[...kinds],enums,numbers,booleans,methods:[...methods]}}
+}
+const clientDiagnosticSchema = createDiagnosticSchema()
+// END EMBEDDED CLIENT DIAGNOSTICS
+
 function compatibilityDiagnostics() {
   const events = Object.fromEntries(Object.entries(eventCollectorState).map(([kind, state]) => [kind, {
     connected: state.connected === true,
@@ -4291,6 +5723,18 @@ function serveDiagnostics(req, res, url) {
   res.end(JSON.stringify(compatibilityDiagnostics()))
 }
 
+function feedbackDiagnosticSummary(client, gateway, crashes) {
+  const summary={schema:2,gateway:gateway.gateway.version}
+  if(client){
+    summary.reportId=client.reportId;summary.client=client.client.version
+    summary.storage={chars:client.snapshot.storageChars,legacy:client.snapshot.legacyCacheChars,keys:client.snapshot.legacyCacheKeys}
+    summary.errors=client.events.filter(row=>row.phase==='failed'||row.kind==='client.error').slice(-2).map(row=>({kind:row.kind,error:row.errorName,status:row.httpStatus,...(row.frames?.[0]?{frame:row.frames[0]}:{})}))
+  }
+  if(crashes)summary.crashes=crashes.records
+  while(JSON.stringify(summary).length>500){if(summary.crashes?.length)summary.crashes.shift();else if(summary.errors?.length)summary.errors.shift();else{delete summary.storage;break}}
+  return JSON.stringify(summary)
+}
+
 function serveFeedback(req, res, url) {
   cors(res)
   if (req.method === 'OPTIONS') {
@@ -4312,7 +5756,7 @@ function serveFeedback(req, res, url) {
   }
   touchDevice(req)
 
-  withRequestBody(req, res, 16 * 1024, async body => {
+  withRequestBody(req, res, 256 * 1024, async body => {
     let payload
     try {
       payload = JSON.parse(body || '{}')
@@ -4328,6 +5772,12 @@ function serveFeedback(req, res, url) {
     const appVersion = String(payload.appVersion || '').trim()
     const includeDiagnostics = payload.includeDiagnostics === true
     const includeCrashLogs = payload.includeCrashLogs === true
+    const clientDiagnostics=includeDiagnostics&&payload.clientDiagnostics?clientDiagnosticSchema.sanitizeReport(payload.clientDiagnostics):null
+    if(includeDiagnostics&&payload.clientDiagnostics&&!clientDiagnostics){
+      res.writeHead(400,{'content-type':'application/json; charset=utf-8'})
+      res.end(JSON.stringify({error:'invalid client diagnostics'}))
+      return
+    }
     if (!['bug', 'suggestion', 'other', 'poll'].includes(type)) {
       res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ error: 'invalid type', expect: 'bug|suggestion|other|poll' }))
@@ -4354,9 +5804,10 @@ function serveFeedback(req, res, url) {
       res.end(JSON.stringify({ error: 'message required' }))
       return
     }
-    if (message.length > 2000) {
+    const messageLimit = type === 'poll' ? 2000 : 20000
+    if (message.length > messageLimit) {
       res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ error: 'message too long', max: 2000 }))
+      res.end(JSON.stringify({ error: 'message too long', max: messageLimit }))
       return
     }
     if (contact.length > 200) {
@@ -4376,42 +5827,85 @@ function serveFeedback(req, res, url) {
 
     // 转发收集器(收集器服务端已做校验/节流/落盘)。节流只在收集器确认成功后占位,
     // 失败(429/502/网络错误)不占位, 用户可立即重试。
-    fetch(FEEDBACK_URL, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const gatewayDiagnostics=includeDiagnostics?compatibilityDiagnostics():null
+    const crashes=includeCrashLogs?crashUploadSummary():null
+    const outbound={
         type,
         message,
         contact: contact || undefined,
         appVersion: appVersion || 'unknown',
         gatewayVersion: VERSION,
         clientIp: maskIp(ip),
-        ...(includeDiagnostics ? { diagnostics: compatibilityDiagnostics() } : {}),
-        ...(includeCrashLogs ? { serverInfo: JSON.stringify(crashUploadSummary()) } : {}),
+        ...(includeDiagnostics ? { includeDiagnostics:true,diagnostics: gatewayDiagnostics, ...(clientDiagnostics?{clientDiagnostics}:{}) } : {}),
+        ...(includeDiagnostics ? {serverInfo:feedbackDiagnosticSummary(clientDiagnostics,gatewayDiagnostics,crashes)} : crashes?{serverInfo:JSON.stringify(crashes)}:{}),
         ...(pollVote || {})
-      }),
-      signal: AbortSignal.timeout(8000)
-    }).then(async (r) => {
-      const data = await r.json().catch(() => ({}))
+      }
+    const deadline = Date.now() + FEEDBACK_FORWARD_TIMEOUT_MS
+    const send=body=>fetch(FEEDBACK_URL,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(Math.max(1, deadline - Date.now()))})
+    send(outbound).then(async (r) => {
+      let data = await r.json().catch(() => ({}))
+      // A size rejection happens before acceptance. Retry only this explicit
+      // rejection with the legacy summary; never retry an uncertain network send.
+      if(clientDiagnostics&&(r.status===413||r.status===400&&data.error==='bad body size')){
+        const {clientDiagnostics:ignoredClient,diagnostics:ignoredGateway,includeDiagnostics:ignoredConsent,...brief}=outbound
+        r=await send(brief);data=await r.json().catch(()=>({}))
+      }
       if (r.status === 429) {
         res.writeHead(429, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ error: 'rate_limited' }))
+      } else if (r.status === 413 || r.status === 400 && data.error === 'bad body size') {
+        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ error: 'collector-body-limit' }))
+      } else if (r.status === 400 && (/message.*(?:<=|≤)\s*2000/i.test(String(data.error || '')) || Number.isSafeInteger(data.max) && data.max > 0 && data.max < message.length)) {
+        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ error: 'collector-message-limit', max: Number.isSafeInteger(data.max) ? data.max : 2000 }))
+      } else if (r.ok && data.ok && data.messageSha256 && data.messageSha256 !== crypto.createHash('sha256').update(message).digest('hex')) {
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ error: 'feedback-content-unconfirmed' }))
       } else if (r.ok && data.ok) {
         feedbackThrottle.set(ip, now)
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ ok: true }))
+        res.end(JSON.stringify({ ok: true,...(clientDiagnostics?{diagnostics:{reportId:clientDiagnostics.reportId,saved:data.clientDiagnosticsReceived===clientDiagnostics.reportId}}:{}) }))
       } else {
         res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ error: 'upstream_error' }))
       }
     }).catch(() => {
       res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ error: 'feedback_service_unavailable' }))
+      res.end(JSON.stringify({ error: 'feedback_service_unavailable', uncertain: true }))
     })
   })
 }
 
 // ---------- 静态文件 ----------
+const staticAssetCache = new Map()
+const staticAssetCacheBudget = 8 * 1024 * 1024
+let staticAssetCacheBytes = 0
+async function readStaticAsset(file, stat, cacheable) {
+  // Include ctime and file identity so same-size replacements with a restored mtime are reread.
+  const key = stat.dev + ':' + stat.ino + ':' + stat.size + ':' + stat.mtimeMs + ':' + stat.ctimeMs
+  const cached = staticAssetCache.get(file)
+  if (cacheable && cached?.key === key) {
+    staticAssetCache.delete(file)
+    staticAssetCache.set(file, cached)
+    return cached
+  }
+  const bytes = await fs.promises.readFile(file)
+  const asset = { key, bytes, digest: crypto.createHash('sha256').update(bytes).digest('hex') }
+  if (cacheable && bytes.length > 0 && bytes.length <= staticAssetCacheBudget / 4) {
+    const previous = staticAssetCache.get(file)
+    if (previous) staticAssetCacheBytes -= previous.bytes.length
+    staticAssetCache.delete(file)
+    staticAssetCache.set(file, asset)
+    staticAssetCacheBytes += bytes.length
+    while (staticAssetCacheBytes > staticAssetCacheBudget || staticAssetCache.size > 128) {
+      const oldest = staticAssetCache.keys().next().value
+      staticAssetCacheBytes -= staticAssetCache.get(oldest).bytes.length
+      staticAssetCache.delete(oldest)
+    }
+  }
+  return asset
+}
 function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' })
@@ -4461,7 +5955,7 @@ function serveStatic(req, res, url) {
     res.end('403 Forbidden')
     return
   }
-  fs.stat(filePath, (err, st) => {
+  fs.stat(filePath, async (err, st) => {
     if (res.destroyed || res.writableEnded) return
     if (err || !st.isFile()) {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
@@ -4474,24 +5968,36 @@ function serveStatic(req, res, url) {
     const type = MIME[ext] || 'application/octet-stream'
     const text = compressibleType(type)
     const zipped = HTTP_COMPRESSION && text && st.size >= 1024 && req.method !== 'HEAD' && !req.headers.range && acceptsGzip(req)
-    const etag = `W/"${st.size}-${st.mtimeMs}-${zipped ? 'gzip' : 'identity'}"`
+    const versioned = ['.html','.js','.css'].includes(ext) || pathname === '/build.json'
+    let asset
+    if(versioned) {
+      // Mutable pages and unversioned resource requests keep full content revalidation.
+      const version = url.searchParams.get('dsr-build')
+      const cacheable = (ext === '.js' || ext === '.css') && /^[a-f0-9]{64}$/.test(version || '')
+      try { asset = await readStaticAsset(filePath, st, cacheable) }
+      catch { if(!res.destroyed){res.writeHead(503,{'cache-control':'no-store'});res.end()}return }
+      if(res.destroyed||res.writableEnded)return
+    }
+    const body = asset?.bytes
+    const digest = asset?.digest ?? st.size+'-'+st.mtimeMs
+    const etag = `W/"${digest}-${zipped ? 'gzip' : 'identity'}"`
     cors(res)
     const ims = req.headers['if-modified-since']
     const matched = req.headers['if-none-match']
-    const cache = pathname === '/harmonyos-update.json' ? 'no-store' : ext === '.html' || ext === '.js' || ext === '.css' ? 'no-cache' : 'public, max-age=300'
+    const cache = ['/harmonyos-update.json','/build.json'].includes(pathname) ? 'no-store' : versioned ? 'no-cache' : 'public, max-age=300'
     const headers = { 'content-type': type, 'cache-control': cache, 'last-modified': lastModified, etag }
     if (text) addEncodingVary(headers, res.getHeader('vary'))
-    if (cache !== 'no-store' && (matched ? String(matched).split(',').some(v => v.trim() === etag || v.trim() === '*') : ims && new Date(ims).getTime() >= mtimeSec)) {
+    if (cache !== 'no-store' && (matched ? String(matched).split(',').some(v => v.trim() === etag || v.trim() === '*') : !versioned && ims && new Date(ims).getTime() >= mtimeSec)) {
       res.writeHead(304, headers)
       res.end()
       return
     }
     if (zipped) headers['content-encoding'] = 'gzip'
-    else headers['content-length'] = st.size
+    else headers['content-length'] = body?.length ?? st.size
     res.writeHead(200, headers)
     if (req.method === 'HEAD') res.end()
     else {
-      const stream = fs.createReadStream(filePath)
+      const stream = body ? require('node:stream').Readable.from([body]) : fs.createReadStream(filePath)
       const done = error => { if (error && !res.destroyed) res.destroy() }
       if (zipped) pipeline(stream, zlib.createGzip({ level: 3 }), res, done)
       else pipeline(stream, res, done)
@@ -4505,8 +6011,35 @@ function upstreamReachable(cb) {
   cb(healthProbeState.reachable)
 }
 
+function gatewayRuntimeIdentity() {
+  return { pid: process.pid, executable: process.execPath, version: process.versions.node,
+    supervisorPid: Number(process.env.DSH_REMOTE_SUPERVISOR_PID) || 0 }
+}
+
 async function serveAdminApi(req, res, url) {
   const sub = url.pathname.slice('/admin/api'.length) || '/'
+  if (sub === '/lan') {
+    const reply = (status, body) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)) }
+    if (!adminAuthorized(req, url)) return reply(401, { error: 'unauthorized' })
+    if (req.method === 'GET') return reply(200, { ok: true, ...lanPairing.status() })
+    if (req.method !== 'POST') return reply(405, { error: 'POST_REQUIRED' })
+    try {
+      const input = JSON.parse(await readBody(req, 1024))
+      if (typeof input?.enabled !== 'boolean') return reply(400, { error: 'BAD_REQUEST' })
+      if (!input.enabled) { lanPairing.close(); return reply(200, { ok: true, ...lanPairing.status() }) }
+      return reply(200, { ok: true, ...await lanPairing.open() })
+    } catch (err) { return reply(err.status || 400, { error: err.code || 'PAIRING_FAILED' }) }
+  }
+  // 实际进程信息只通过认证管理接口返回，公共 /health 不暴露本机解释器路径。
+  if (sub === '/runtime') {
+    const reply = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify(body))
+    }
+    if (!adminAuthorized(req, url)) return reply(401, { error: 'unauthorized' })
+    if (req.method !== 'GET') { res.setHeader('allow', 'GET'); return reply(405, { error: 'method-not-allowed' }) }
+    return reply(200, { ok: true, gatewayRuntime: gatewayRuntimeIdentity() })
+  }
   if (sub === '/autostart') {
     const reply = (status, value) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)) }
     if (!adminAuthorized(req, url)) return reply(401, { error: 'unauthorized' })
@@ -4521,6 +6054,8 @@ async function serveAdminApi(req, res, url) {
     } catch (error) { return reply(error.status || 500, { ok: false, error: error.code || 'STARTUP_FAILED', detail: error.message }) }
   }
   if (sub === '/relay') return serveRelaySettings(req, res, url)
+  if (sub === '/relay/e2ee') return serveRelayDevices(req, res, url)
+  if (sub === '/relay/pair') return serveRelayPair(req, res, url)
   if (sub === '/dsh') return serveDshControl(req, res, url)
   if (sub === '/state' && req.method === 'GET') {
     if (!adminAuthorized(req, url)) {
@@ -4539,6 +6074,7 @@ async function serveAdminApi(req, res, url) {
         version: VERSION,
         pid: process.pid,
         platform: process.platform,
+        gatewayRuntime: gatewayRuntimeIdentity(),
         hostname: os.hostname(),
         lanIPs: lanAddresses(),
         startedAt: STARTED_AT,
@@ -4606,12 +6142,13 @@ async function serveAdminApi(req, res, url) {
           return send(500, { error: 'write-failed', detail: '无法保存独立设备密钥设置' })
         }
         wsTickets.clear()
+        lanPairing.close()
         const disconnected = kickRemoteClients()
         return send(200, { ok: true, disconnected, deviceKeys: deviceKeysPayload() })
       }
       if (sub === '/device-keys/create') {
         if (deviceKeyState.keys.length >= 100) return send(409, { error: 'too-many-device-keys', detail: '设备密钥数量已达到上限' })
-        const record = createDeviceKey(payload.note)
+        const record = createDeviceKey(payload.note, payload.hostStateReadOnly === true)
         return record
           ? send(201, { ok: true, entry: { ...record }, deviceKeys: deviceKeysPayload() })
           : send(500, { error: 'write-failed', detail: '无法保存设备密钥' })
@@ -4620,6 +6157,16 @@ async function serveAdminApi(req, res, url) {
       const index = deviceKeyState.keys.findIndex(record => record.id === id)
       if (index < 0) return send(404, { error: 'device-key-not-found', detail: '找不到该设备密钥' })
       const record = deviceKeyState.keys[index]
+      if (sub === '/device-keys/host-state-access') {
+        if (typeof payload.readOnly !== 'boolean') return send(400, { error: 'bad-access' })
+        const previous = record.hostStateReadOnly
+        record.hostStateReadOnly = payload.readOnly
+        if (!saveDeviceKeys()) {
+          record.hostStateReadOnly = previous
+          return send(500, { error: 'write-failed' })
+        }
+        return send(200, { ok: true, entry: { ...record } })
+      }
       if (sub === '/device-keys/note') {
         const previous = { note: record.note, updatedAt: record.updatedAt }
         record.note = String(payload.note || '').trim().slice(0, 40)
@@ -4696,6 +6243,26 @@ async function serveAdminApi(req, res, url) {
     }, 150)
     return
   }
+  if (sub === '/upstream' && req.method === 'POST') {
+    if (!adminAuthorized(req, url)) {
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ error: 'unauthorized' }))
+      return
+    }
+    withRequestBody(req, res, 4096, body => {
+      let value
+      try { value = JSON.parse(body || '{}') } catch { value = null }
+      const applied = value && typeof value.url === 'string' ? applyUpstream(value.url) : null
+      if (!applied) {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ error: 'invalid-upstream' }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: true, upstream: applied }))
+    })
+    return
+  }
   if (sub === '/note' && req.method === 'POST') {
     if (!adminAuthorized(req, url)) {
       res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' })
@@ -4742,6 +6309,70 @@ async function serveAdminApi(req, res, url) {
   res.end(JSON.stringify({ error: 'not-found' }))
 }
 
+let relayActivationRequest = null
+
+function currentRelayActivation() {
+  if (relayActivationRequest?.expiresAt <= Date.now() && relayActivationRequest.phase !== 'binding') relayActivationRequest = null
+  return relayActivationRequest
+}
+
+function relayActivationView(req, canManage, request = currentRelayActivation()) {
+  if (!request || !(canManage && localRelayManagement(req)) && request.owner !== relayActivationOwner(req)) return {}
+  const { id, phase, expiresAt, error } = request
+  return { activationRequest: { id, phase, expiresAt, ...(error ? { error } : {}) } }
+}
+
+function relayActivationOwner(req) {
+  return JSON.stringify([req.dshRemoteAuth.type, req.dshRemoteAuth.id, String(req.headers['x-dsh-remote-client-id'] || '').slice(0, 96)])
+}
+
+async function activateRelayFile(code, id) {
+  const before = relayHost.status().activationId
+  const status = await relayHost.change('activate-file', code, id)
+  if (status.activationId !== before) legacyPush('host', { type: 'host/relay-activation', activationId: status.activationId })
+  return status
+}
+
+async function changeRelayActivation(req, canManage, value) {
+  const fail = (code, status) => { throw Object.assign(new Error(code), { code, status }) }
+  if (!localRelayPairing(req)) fail('LOCAL_PAIRING_REQUIRED', 403)
+  if (value.action === 'activate-file') {
+    const file = value.activation
+    if (Object.keys(value).some(key => !['action', 'activation'].includes(key)) || !file ||
+        Object.keys(file).some(key => !['type', 'version', 'code', 'expiresAt'].includes(key)) ||
+        file.type !== 'dsh-remote-relay-activation' || file.version !== 1 || !Number.isSafeInteger(file.expiresAt) ||
+        typeof file.code !== 'string' || !/^dsra_[a-f0-9]{16}\.[A-Za-z0-9_-]{43}$/.test(file.code)) fail('INVALID_ACTIVATION_FILE', 400)
+    if (file.expiresAt <= Date.now()) fail('ACTIVATION_FILE_EXPIRED', 409)
+    const pending = currentRelayActivation()
+    if (pending?.phase === 'binding' || pending?.phase === 'pending' && (canManage || pending.code !== file.code || pending.owner !== relayActivationOwner(req))) {
+      fail('RELAY_ACTIVATION_PENDING', 409)
+    }
+    if (canManage) return activateRelayFile(file.code, crypto.randomBytes(16).toString('hex'))
+    if (!pending || pending.phase !== 'pending') relayActivationRequest = {
+      id: crypto.randomBytes(16).toString('hex'), phase: 'pending', owner: relayActivationOwner(req), code: file.code,
+      expiresAt: Math.min(file.expiresAt, Date.now() + 5 * 60 * 1000),
+    }
+    return { ...relayHost.status(), ...relayActivationView(req, canManage) }
+  }
+  if (!canManage || !localRelayManagement(req)) fail('RELAY_ADMIN_REQUIRED', 403)
+  if (Object.keys(value).some(key => !['action', 'requestId'].includes(key))) fail('INVALID_RELAY_ACTION', 400)
+  const pending = currentRelayActivation()
+  if (pending?.phase !== 'pending' || pending.id !== value.requestId) fail('RELAY_ACTIVATION_NOT_PENDING', 409)
+  const code = pending.code
+  delete pending.code
+  pending.phase = value.action === 'approve-activation' ? 'binding' : 'rejected'
+  if (pending.phase === 'binding') {
+    try {
+      await activateRelayFile(code, pending.id)
+      pending.phase = 'bound'
+    } catch (error) {
+      pending.phase = 'failed'
+      pending.error = error.code || 'RELAY_OPERATION_FAILED'
+    }
+  }
+  return { ...relayHost.status(), ...relayActivationView(req, canManage) }
+}
+
 async function serveRelaySettings(req, res, url) {
   cors(res)
   const reply = (status, value) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)) }
@@ -4749,19 +6380,115 @@ async function serveRelaySettings(req, res, url) {
   if (!['GET', 'POST'].includes(req.method)) { res.setHeader('allow', 'GET, POST, OPTIONS'); return reply(405, { error: 'METHOD_NOT_ALLOWED' }) }
   const canManage = adminAuthorized(req, url)
   if (!canManage && !authorized(req, url)) return reply(401, { error: 'unauthorized' })
-  if (req.method === 'GET') return reply(200, { ...relayHost.status(), canManage })
-  if (!canManage) return reply(403, { error: 'RELAY_ADMIN_REQUIRED' })
+  if (req.method === 'GET') {
+    const canManageDevices = canManage && localRelayManagement(req)
+    const pairingActivity = canManageDevices ? relayHost.pairingActivity() : undefined
+    return reply(200, { ...relayHost.status(), canManage, canManageDevices, canPairLocally: localRelayPairing(req), pairingActivity, ...relayActivationView(req, canManage) })
+  }
   try {
     const chunks = []; let size = 0
     for await (const chunk of req) { size += chunk.length; if (size > 4096) return reply(413, { error: 'BODY_TOO_LARGE' }); chunks.push(chunk) }
     let value
     try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return reply(400, { error: 'INVALID_JSON' }) }
-    if (!value || Object.keys(value).some(key => !['action', 'key'].includes(key))) return reply(400, { error: 'INVALID_RELAY_ACTION' })
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return reply(400, { error: 'INVALID_RELAY_ACTION' })
+    if (['activate-file', 'approve-activation', 'reject-activation'].includes(value.action)) {
+      const result = await changeRelayActivation(req, canManage, value)
+      return reply(200, { ...result, canManage, canManageDevices: canManage && localRelayManagement(req), canPairLocally: true })
+    }
+    if (!canManage) return reply(403, { error: 'RELAY_ADMIN_REQUIRED' })
+    if (Object.keys(value).some(key => !['action', 'key'].includes(key))) return reply(400, { error: 'INVALID_RELAY_ACTION' })
     const result = await relayHost.change(value.action, value.key)
     return reply(200, { ...result, canManage: true })
   } catch (error) {
-    const known = new Set(['INVALID_AUTHORIZATION', 'HOST_ALREADY_BOUND', 'REGISTRY_BUSY', 'TRY_LATER', 'ENROLLMENT_CONNECTION_FAILED', 'ENROLLMENT_REJECTED', 'RELAY_OPERATION_BUSY', 'HOST_NOT_CONFIGURED', 'INVALID_RELAY_ACTION', 'RELAY_SERVER_MISMATCH', 'INVALID_SERVER_RESPONSE', 'HOST_ALREADY_CONFIGURED', 'LEGACY_RELAY_UNAVAILABLE'])
+    const known = new Set(['INVALID_AUTHORIZATION', 'HOST_ALREADY_BOUND', 'REGISTRY_BUSY', 'TRY_LATER', 'ENROLLMENT_CONNECTION_FAILED', 'ENROLLMENT_REJECTED', 'RELAY_OPERATION_BUSY', 'HOST_NOT_CONFIGURED', 'INVALID_RELAY_ACTION', 'RELAY_SERVER_MISMATCH', 'INVALID_SERVER_RESPONSE', 'HOST_ALREADY_CONFIGURED', 'LEGACY_RELAY_UNAVAILABLE', 'LOCAL_PAIRING_REQUIRED', 'INVALID_ACTIVATION_FILE', 'ACTIVATION_FILE_EXPIRED', 'RELAY_ACTIVATION_PENDING', 'RELAY_ACTIVATION_NOT_PENDING', 'RELAY_ADMIN_REQUIRED'])
     return reply(error.status || 503, { error: known.has(error.code) ? error.code : 'RELAY_OPERATION_FAILED' })
+  }
+}
+
+function localRelayPairing(req) {
+  // Pairing trust must come from a direct local connection, never the broker.
+  const privateAddress = value => {
+    const ip = String(value || '').replace(/^::ffff:/, '').replace(/^\[|\]$/g, '')
+    if (net.isIP(ip) === 4) {
+      const [a,b] = ip.split('.').map(Number)
+      return a === 10 || a === 127 || a === 192 && b === 168 || a === 172 && b >= 16 && b <= 31
+    }
+    return net.isIP(ip) === 6 && (ip === '::1' || /^(?:fc|fd|fe[89ab])/i.test(ip))
+  }
+  if (!privateAddress(req.socket.remoteAddress) || relayHost.isRelayRequest(req)) return false
+  if (['forwarded','x-forwarded-for','x-forwarded-host','x-real-ip'].some(key => req.headers[key])) return false
+  try {
+    const host = new URL('http://' + req.headers.host)
+    return (host.hostname === 'localhost' || privateAddress(host.hostname)) && Number(host.port || 80) === req.socket.localPort
+  } catch { return false }
+}
+function appendPairingLog(entry) {
+  try {
+    const line = JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n'
+    fs.mkdirSync(path.dirname(PAIRING_LOG_FILE), { recursive: true, mode: 0o700 })
+    try {
+      if (fs.statSync(PAIRING_LOG_FILE).size + Buffer.byteLength(line) > PAIRING_LOG_LIMIT_BYTES) {
+        try { fs.rmSync(PAIRING_LOG_FILE + '.1', { force: true }) } catch {}
+        fs.renameSync(PAIRING_LOG_FILE, PAIRING_LOG_FILE + '.1')
+      }
+    } catch {}
+    fs.appendFileSync(PAIRING_LOG_FILE, line, { mode: 0o600 })
+  } catch {}
+}
+async function serveRelayPair(req, res, url) {
+  cors(res)
+  const started = Date.now(), source = String(req.socket.remoteAddress || ''), hostHeader = String(req.headers.host || '')
+  const pairLog = (event, detail = {}) => appendPairingLog({ event, source, host: hostHeader, method: req.method, ms: Date.now() - started, ...detail })
+  const reply = (status, value) => { res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store'}); res.end(JSON.stringify(value)) }
+  if (!localRelayPairing(req)) { pairLog('pair.denied', { reason: 'local-only' }); return reply(403,{error:'LOCAL_PAIRING_REQUIRED'}) }
+  if (req.method === 'OPTIONS') {res.writeHead(204);return res.end()}
+  if (!/^Bearer \S+$/i.test(req.headers.authorization || '') || !adminAuthorized(req,url) && !authorized(req,url)) { pairLog('pair.denied', { reason: 'unauthorized' }); return reply(401,{error:'unauthorized'}) }
+  if (req.method !== 'POST') { pairLog('pair.denied', { reason: 'method' }); return reply(405,{error:'METHOD_NOT_ALLOWED'}) }
+  if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) { pairLog('pair.denied', { reason: 'content-type' }); return reply(415,{error:'JSON_REQUIRED'}) }
+  pairLog('pair.attempt')
+  try {
+    const chunks=[]; let size=0
+    for await (const chunk of req) {size+=chunk.length;if(size>1024){pairLog('pair.rejected',{code:'BODY_TOO_LARGE'});return reply(413,{error:'BODY_TOO_LARGE'})};chunks.push(chunk)}
+    let value
+    try {value=JSON.parse(Buffer.concat(chunks).toString('utf8'))}catch{pairLog('pair.rejected',{code:'INVALID_JSON'});return reply(400,{error:'INVALID_JSON'})}
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key=>!['fingerprint','label','setupId'].includes(key)) || (value.setupId !== undefined && (typeof value.setupId !== 'string' || !/^[a-f0-9]{32}$/.test(value.setupId)))) { pairLog('pair.rejected',{code:'INVALID_DEVICE'}); return reply(400,{error:'INVALID_DEVICE'}) }
+    if (!relayHost.e2eeEnabled || !relayHost.endpoint) { pairLog('pair.rejected',{code:'E2EE_NOT_CONFIGURED'}); return reply(409,{error:'E2EE_NOT_CONFIGURED'}) }
+    if (value.fingerprint !== relayHost.e2eeFingerprint) { pairLog('pair.rejected',{code:'E2EE_PAIRING_CHANGED'}); return reply(409,{error:'E2EE_PAIRING_CHANGED'}) }
+    const result=await relayHost.changeDevice({action:'create-device',label:value.label,days:30,setupId:value.setupId})
+    pairLog('pair.created', { deviceId: String(result?.pairing?.deviceId || '').slice(0, 64), expiresAt: Number(result?.pairing?.expiresAt) || 0, label: String(value.label || '').slice(0, 80), relayPhase: String(relayHost.phase || '') })
+    return reply(200,{pairing:result.pairing})
+  } catch(error) {
+    const known=new Set(['INVALID_DEVICE','E2EE_DEVICE_LIMIT','E2EE_SETUP_ALREADY_USED','RELAY_OPERATION_BUSY','E2EE_NOT_CONFIGURED','HOST_NOT_CONFIGURED'])
+    pairLog('pair.failed', { code: String(error?.code || 'E2EE_OPERATION_FAILED'), httpStatus: Number(error?.status) || 503 })
+    return reply(error.status||503,{error:known.has(error.code)?error.code:'E2EE_OPERATION_FAILED'})
+  }
+}
+function localRelayManagement(req) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) || relayHost.isRelayRequest(req)) return false
+  try {
+    const host = new URL('http://' + req.headers.host)
+    if (!['localhost','127.0.0.1','[::1]'].includes(host.hostname)) return false
+    if (Number(host.port || 80) !== req.socket.localPort) return false
+    if (req.headers.origin && new URL(req.headers.origin).host !== host.host) return false
+    return true
+  } catch { return false }
+}
+async function serveRelayDevices(req, res, url) {
+  const reply = (status, value) => {res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value))}
+  if (!localRelayManagement(req)) return reply(403,{error:'LOCAL_MANAGEMENT_REQUIRED'})
+  if (!adminAuthorized(req,url)) return reply(403,{error:'RELAY_ADMIN_REQUIRED'})
+  if (req.method === 'GET') return reply(200,relayHost.deviceStatus())
+  if (req.method !== 'POST') return reply(405,{error:'METHOD_NOT_ALLOWED'})
+  try {
+    const chunks=[];let size=0
+    for await (const chunk of req) {size+=chunk.length;if(size>2048)return reply(413,{error:'BODY_TOO_LARGE'});chunks.push(chunk)}
+    let value
+    try {value=JSON.parse(Buffer.concat(chunks).toString('utf8'))}catch{return reply(400,{error:'INVALID_JSON'})}
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!['action','id','label','days','confirm'].includes(k))) return reply(400,{error:'INVALID_RELAY_ACTION'})
+    return reply(200,await relayHost.changeDevice(value))
+  } catch(error) {
+    const known = new Set(['RELAY_OPERATION_BUSY','HOST_NOT_CONFIGURED','E2EE_CONFIRMATION_REQUIRED','E2EE_NOT_CONFIGURED','INVALID_DEVICE','DEVICE_NOT_FOUND','E2EE_DEVICE_LIMIT','INVALID_RELAY_ACTION','E2EE_IDENTITY_INVALID','E2EE_DEVICE_STATE_INVALID','E2EE_DISABLED_BY_POLICY'])
+    return reply(error.status||503,{error:known.has(error.code)?error.code:'E2EE_OPERATION_FAILED'})
   }
 }
 
@@ -5469,7 +7196,7 @@ async function fsMkdir(req, res, url) {
   fsJson(res, 201, { ok: true, name, path: path.join(resolved.abs, name) })
 }
 
-function fsUploadResumable(req, res, url, dirLex, dirReal) {
+function fsUploadResumable(req, res, url, dirLex, dirReal, maxUpload = FS_MAX_UPLOAD) {
   rememberUploadDir(dirReal)
   cleanupExpiredUploadParts(dirReal)
   const name = url.searchParams.get('name') || ''
@@ -5493,6 +7220,7 @@ function fsUploadResumable(req, res, url, dirLex, dirReal) {
   if (uploadLength !== null && (!Number.isSafeInteger(uploadLength) || uploadLength < 0)) {
     return fsJson(res, 400, { error: 'bad-length', detail: 'size/Upload-Length 必须是非负整数' })
   }
+  if (uploadLength !== null && uploadLength > maxUpload) return fsJson(res, 413, { error: 'too-large', limit: maxUpload })
   const finish = url.searchParams.get('finish') === '1' || url.searchParams.get('complete') === '1'
   const overwrite = url.searchParams.get('overwrite') === '1' || url.searchParams.get('overwrite') === 'true'
   const sha256Expected = (url.searchParams.get('sha256') || '').trim().toLowerCase()
@@ -5579,8 +7307,8 @@ function fsUploadResumable(req, res, url, dirLex, dirReal) {
   req.on('data', (chunk) => {
     if (finished) return
     bytes += chunk.length
-    if (offset + bytes > FS_MAX_UPLOAD) {
-      abort(413, 'too-large', { limit: FS_MAX_UPLOAD })
+    if (offset + bytes > maxUpload) {
+      abort(413, 'too-large', { limit: maxUpload })
       return
     }
     stream.write(chunk)
@@ -5677,6 +7405,100 @@ async function fsUploadControl(req, res, url) {
     fsJson(res, 200, { ok: true, cancelled: true, removed, session })
 }
 
+const CHAT_FILE_LIMIT = 30_000_000
+const CHAT_FILE_CHUNK = 4 * 1024 * 1024
+const CHAT_UPLOAD_DIR = path.join(os.homedir(), '.dsh-remote', 'chat-uploads', String(PORT))
+const DSH_CHAT_UPLOAD_PATH = '/api/session/uploadFileBinary'
+const chatUploads = new Map()
+rememberUploadDir(CHAT_UPLOAD_DIR)
+
+function removeChatUpload(key, job) {
+  clearTimeout(job.timer)
+  chatUploads.delete(key)
+  try { fs.unlinkSync(job.part) } catch {}
+}
+
+async function finishChatUpload(res, job) {
+  const upstream = new URL(DSH_CHAT_UPLOAD_PATH, UPSTREAM)
+  upstream.searchParams.set('sessionId', job.sessionId)
+  upstream.searchParams.set('name', job.fileName)
+  const body = fs.createReadStream(job.part)
+  const closed = finished(body).catch(() => {})
+  const abort = new AbortController()
+  const cancel = () => abort.abort()
+  res.once('close', cancel)
+  try {
+    const reply = await fetch(upstream, {
+      method: 'POST', redirect: 'error', body, duplex: 'half',
+      headers: dshUpstreamHeaders({ 'content-type': 'application/octet-stream', 'content-length': String(job.size) }),
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(90_000)]),
+    })
+    const raw = await readResponseText(reply, 16384)
+    const result = parseRpcJson(raw)
+    return { status: reply.status === 200 && !result ? 502 : reply.status, result: result || { error: 'chat-file-host-unsupported' } }
+  } finally {
+    res.off('close', cancel)
+    body.destroy()
+    await closed
+  }
+}
+
+async function proxyChatUpload(req, res, url) {
+  const query = url.searchParams
+  const sessionId = query.get('chatSessionId')
+  const fileName = query.get('fileName')
+  const uploadId = query.get('uploadId')
+  const size = Number(query.get('size'))
+  const offset = Number(query.get('offset'))
+  if (!sessionId || sessionId.length > 200 || /[\x00-\x1f]/.test(sessionId)
+      || !fsValidName(fileName) || /[\x00-\x1f]/.test(fileName) || !/^[a-f0-9]{32}$/.test(uploadId || '')
+      || query.size !== 5 || new Set(query.keys()).size !== 5 || !/^\d+$/.test(query.get('size') || '')
+      || !/^\d+$/.test(query.get('offset') || '') || !Number.isSafeInteger(size) || !Number.isSafeInteger(offset)) {
+    return fsJson(res, 400, { error: 'invalid-chat-file' })
+  }
+  if (size >= CHAT_FILE_LIMIT) return fsJson(res, 413, { error: 'chat-file-too-large', limit: CHAT_FILE_LIMIT })
+  const relayLimit = relayHost.uploadLimit(req)
+  if (relayLimit !== null && size > relayLimit) return fsJson(res, 413, { error: 'BASIC_CHAT_UPLOAD_TOO_LARGE', limit: relayLimit })
+  if (req.headers['content-type'] !== 'application/octet-stream') {
+    return fsJson(res, 415, { error: 'invalid-chat-file-type' })
+  }
+  const length = Number(req.headers['content-length'])
+  if (!Number.isSafeInteger(length) || length < 0) return fsJson(res, 411, { error: 'content-length-required' })
+  if (length > CHAT_FILE_CHUNK || offset + length > size || (!length && size)) {
+    return fsJson(res, 413, { error: 'invalid-chat-file-chunk', limit: CHAT_FILE_CHUNK })
+  }
+  const { type, id } = req.dshRemoteAuth
+  const key = JSON.stringify([type, id, uploadId])
+  let job = chatUploads.get(key)
+  try {
+    if (!job && !offset) {
+      if (chatUploads.size >= 32) return fsJson(res, 429, { error: 'chat-upload-busy' })
+      fs.mkdirSync(CHAT_UPLOAD_DIR, { recursive: true, mode: 0o700 })
+      job = { sessionId, fileName, size, offset: 0, part: fsPartPath(CHAT_UPLOAD_DIR, 'chat-file', crypto.randomUUID()) }
+      chatUploads.set(key, job)
+    }
+    if (!job || job.busy || job.offset !== offset || job.size !== size || job.sessionId !== sessionId || job.fileName !== fileName) {
+      return fsJson(res, 409, { error: 'chat-upload-conflict' })
+    }
+    clearTimeout(job.timer)
+    job.busy = true
+    await pipelineAsync(req, fs.createWriteStream(job.part, { flags: offset ? 'a' : 'wx', mode: 0o600 }))
+    job.offset += length
+    if (job.offset < size) {
+      job.busy = false
+      job.timer = setTimeout(() => removeChatUpload(key, job), 10 * 60_000)
+      job.timer.unref?.()
+      return fsJson(res, 200, { ok: true, offset: job.offset })
+    }
+    const { status, result } = await finishChatUpload(res, job)
+    removeChatUpload(key, job)
+    if (!res.destroyed) fsJson(res, status, result)
+  } catch {
+    if (job) removeChatUpload(key, job)
+    if (!res.headersSent && !res.destroyed) fsJson(res, 502, { error: 'chat-file-upload-failed' })
+  }
+}
+
 async function serveFs(req, res, url) {
   const sub = url.pathname.slice('/fs'.length)
 
@@ -5702,6 +7524,16 @@ async function serveFs(req, res, url) {
       return
     }
     if (!fsAuthorized(req, url, res)) return
+    // Keep conversation uploads on the file route already gated by both relay transports.
+    if (url.searchParams.has('chatSessionId')) return proxyChatUpload(req, res, url)
+    const relayLimit = relayHost.uploadLimit(req)
+    if (relayLimit !== null) {
+      const size = url.searchParams.get('size'), offset = url.searchParams.get('offset')
+      if (!url.searchParams.get('session') || !/^\d+$/.test(size || '') || !/^\d+$/.test(offset || '') || Number(offset) > Number(size)) {
+        return fsJson(res, 400, { error: 'invalid-file-upload' })
+      }
+      if (Number(size) > relayLimit) return fsJson(res, 413, { error: 'BASIC_UPLOAD_TOO_LARGE', limit: relayLimit })
+    }
     touchDevice(req)
     const resolved = await fsResolve(url.searchParams.get('path') ?? '')
     if (resolved.error) return fsJson(res, resolved.error === 'forbidden' ? 403 : 404, { error: resolved.error })
@@ -5719,7 +7551,7 @@ async function serveFs(req, res, url) {
     }
     // 带 session/offset 进入分块续传模式; 不带则保持 raw/multipart 一次性上传
     if (url.searchParams.has('session') || url.searchParams.has('offset')) {
-      return fsUploadResumable(req, res, url, resolved.abs, checked.abs)
+      return fsUploadResumable(req, res, url, resolved.abs, checked.abs, filePageUploadLimit(req))
     }
     const contentType = String(req.headers['content-type'] || '')
     if (contentType.startsWith('multipart/form-data')) {
@@ -5943,29 +7775,22 @@ function serveWorkbench(req, res, url) {
 
 // ---------- /api 代理 ----------
 const ADAPTIVE_RPC_METHODS = new Set([
-  'agentPresets.list', 'permissionPresets.catalog',
+  'session.queueState', 'session.deliveryStatus', 'schedule.list', 'schedule.view', 'schedule.history', 'schedule.create', 'schedule.edit', 'schedule.run',
+  'agentPresets.list', 'permissionPresets.catalog', 'skills.list',
   'host.describe', 'session.list', 'session.history', 'session.models', 'session.search',
   'session.create', 'session.selectModel', 'session.rename', 'session.fork', 'session.prompt',
   'session.attachment', 'session.updateQueue', 'session.cancel', 'workspace.list',
   'workspace.create', 'workspace.rename', 'workspace.delete', 'workspace.insertBefore',
-  'workspace.insertSessionBefore', 'workspace.archiveSession', 'goal.create', 'goal.edit',
+  'workspace.insertSessionBefore', 'workspace.archiveSession', 'workspace.unarchiveSession',
+  'workspace.pinSession', 'workspace.unpinSession', 'goal.create', 'goal.edit',
   'goal.pause', 'goal.resume', 'goal.complete', 'goal.clear', 'subagent.list',
-  'subagent.interrupt', 'settings.describe', 'settings.mutate', 'settings.openDocument',
+  'subagent.interrupt', 'commands.list', 'fileReferences.list',
+  'sessionReferenceResolver.candidates', 'settings.describe', 'settings.mutate', 'settings.openDocument',
   'credentials.describe', 'credentials.set', 'credentials.unset', 'llm.providers', 'llm.discoverModels',
 ])
 
 function readApiRequest(req, maxBytes = 4 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    let raw = ''
-    req.setEncoding('utf8')
-    req.on('data', chunk => {
-      raw += chunk
-      if (Buffer.byteLength(raw) > maxBytes) reject(new Error('request body too large'))
-    })
-    req.once('end', () => resolve(raw))
-    req.once('error', reject)
-    req.once('aborted', () => reject(new Error('request aborted')))
-  })
+  return readBody(req, maxBytes)
 }
 
 // Only the explicit pre-admission image rejection is safe to retry. Never retry
@@ -6011,13 +7836,18 @@ async function bridgeVisionPrompt(payload) {
   return { ...payload, content }
 }
 
-async function forwardLegacyRpc(url, raw, allowVisionBridge = true) {
+function parseRpcJson(raw) {
+  try { return JSON.parse(raw) } catch { return null }
+}
+
+async function forwardLegacyRpc(url, raw, allowVisionBridge = true, signal = AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS)) {
   const target = new URL(url.pathname + url.search, UPSTREAM)
   const response = await fetch(target, {
     method: 'POST',
     headers: dshUpstreamHeaders({ 'content-type': 'application/json' }),
     body: raw,
-    signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+    signal,
+    redirect: 'manual',
   })
   const result = { status: response.status, headers: response.headers, raw: await response.text() }
   if (allowVisionBridge) {
@@ -6037,6 +7867,13 @@ async function forwardLegacyRpc(url, raw, allowVisionBridge = true) {
 
 function sendBufferedUpstreamResponse(res, response) {
   cors(res)
+  if (isSessionListRequest(res.req) && typeof response.raw === 'string') {
+    try {
+      const parsed = JSON.parse(response.raw)
+      compactSessionList(parsed)
+      response = { ...response, raw: JSON.stringify(parsed) }
+    } catch { }
+  }
   sendHttpBody(res, response.status || 502, {
     'content-type': response.headers?.get?.('content-type') || 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -6046,7 +7883,8 @@ function sendBufferedUpstreamResponse(res, response) {
 // A durable receipt records intent before forwarding. Only a hash of the
 // payload is stored. A crash/timeout is UNKNOWN, never permission to replay a
 // potentially committed upstream write. Old DSH needs no invented RPC support.
-const OPERATION_METHODS = new Set(['session.fork', 'session.create', 'session.prompt', 'session.updateQueue',
+const OPERATION_METHODS = new Set(['session.fork', 'session.create', 'session.prompt', 'session.continue', 'session.updateQueue',
+  'schedule.create', 'schedule.edit', 'schedule.run',
   'session.selectModel', 'session.rename', 'session.cancel', 'workspace.create',
   'workspace.archiveSession', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.complete', 'goal.clear'])
 const OPERATION_DIR = path.join(path.dirname(TOKEN_FILE), 'operations')
@@ -6070,13 +7908,17 @@ function loadOperation(key) {
     if (Date.now() - job.createdAt <= OPERATION_TTL) return job
     operationJobs.delete(key)
   }
-  try {
-    const job = JSON.parse(fs.readFileSync(path.join(OPERATION_DIR, key + '.json'), 'utf8'))
-    if (Date.now() - job.createdAt > OPERATION_TTL) return null
-    if (job.phase === 'running') { job.phase = 'unknown'; job.error = 'gateway-restarted'; saveOperation(key, job) }
-    operationJobs.set(key, job)
-    return job
-  } catch { return null }
+  let raw
+  try { raw = fs.readFileSync(path.join(OPERATION_DIR, key + '.json'), 'utf8') }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error }
+  const job = JSON.parse(raw)
+  if (!Number.isFinite(job?.createdAt) || !['running', 'unknown', 'rejected', 'complete'].includes(job.phase)) {
+    throw new Error('invalid-operation-receipt')
+  }
+  if (Date.now() - job.createdAt > OPERATION_TTL) return null
+  if (job.phase === 'running') { job.phase = 'unknown'; job.error = 'gateway-restarted'; saveOperation(key, job) }
+  operationJobs.set(key, job)
+  return job
 }
 function operationSnapshot(job) {
   return { id: job.id, method: job.method, phase: job.phase, createdAt: job.createdAt,
@@ -6094,13 +7936,14 @@ function operationFailureFacts(error, stage, createdAt) {
     ...(Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? { httpStatus } : {}),
     durationMs: Math.max(0, Date.now() - createdAt) }
 }
-function operationResult(body) {
+function operationResult(body, method) {
   const guidance = {
     'image-vision-failed': '图片处理未完成，消息尚未提交。请检查视觉辅助插件或切换支持图片的模型。',
     'session/agent-busy': '当前会话正忙，请等待当前任务结束后再操作。',
     'session/not-found': '会话不存在，请刷新列表后重新打开。',
     'session/model-not-found': '所选模型不可用，请重新选择模型。',
     'session/attachment-invalid': '图片或附件未被主机接受，请检查文件及所选模型的支持情况。',
+    'schedule/input-invalid': '主机拒绝了任务设置。请核对时间、时区、重复规则和投递目标。',
   }
   const visionGuidance = {
     VISION_PLUGIN_MISSING: '当前模型不支持图片，且未安装视觉辅助插件。请安装并启用 dsh-image-vision，或切换支持图片的模型。',
@@ -6112,7 +7955,9 @@ function operationResult(body) {
     message: (code === 'image-vision-failed' && Object.hasOwn(visionGuidance, body.result.error?.details?.reason) && visionGuidance[body.result.error.details.reason]) || (Object.hasOwn(guidance, code) && guidance[code]) || '主机拒绝了操作，请核对会话和当前配置。'
   } } }
   const input = body.result.value || {}, value = {}
-  for (const key of ['accepted', 'sessionId', 'workspaceId', 'archivedSessionIds', 'ref', 'selected', 'model', 'cleared']) {
+  const fields = method?.startsWith('schedule.') ? ['id', 'deleted']
+    : ['accepted', 'deleted', 'sessionId', 'workspaceId', 'archivedSessionIds', 'pinnedSessionIds', 'ref', 'selected', 'model', 'cleared', 'title', 'seq']
+  for (const key of fields) {
     if (input[key] !== undefined) value[key] = input[key]
   }
   if (input.workspace) value.workspace = Object.fromEntries(['workspaceId','path','title','sessionIds'].filter(key => input.workspace[key] !== undefined).map(key => [key,input.workspace[key]]))
@@ -6126,7 +7971,8 @@ async function executeOperation(key, job, payload) {
   try {
     let body
     const url = new URL('/api/' + job.method, UPSTREAM)
-    if (await detectUpstreamApiFlavor() === 'modern') {
+    const modernFirst = job.method === 'session.continue' || await detectUpstreamApiFlavor() === 'modern'
+    if (modernFirst) {
       stage = 'modern-request'
       body = await translateModernRpc(job.method, request.payload, request.rpcId, true)
     }
@@ -6134,17 +7980,23 @@ async function executeOperation(key, job, payload) {
       stage = 'legacy-request'
       const legacy = await forwardLegacyRpc(url, JSON.stringify(request))
       responseStatus = legacy.status
-      if ([404, 405, 501].includes(legacy.status)) {
-        body = await translateModernRpc(job.method, request.payload, request.rpcId, true)
+      const legacyBody = parseRpcJson(legacy.raw)
+      if (modernResponseNeedsLegacyFallback({ status: legacy.status, body: legacyBody })) {
+        if (!modernFirst) {
+          stage = 'modern-request'
+          body = await translateModernRpc(job.method, request.payload, request.rpcId, true)
+        }
         if (body?.__dshRemoteLegacyFallback) body = null
       } else if (legacy.status >= 500) throw Object.assign(new Error('upstream-uncertain'), { httpStatus: legacy.status, receiptCategory: 'upstream-http' })
-      else {
-        try { body = JSON.parse(legacy.raw) } catch { throw Object.assign(new Error('upstream-uncertain'), { httpStatus: legacy.status, receiptCategory: 'invalid-response' }) }
-      }
+      else body = legacyBody
     }
     stage = 'response-validation'
     if (typeof body?.result?.ok !== 'boolean' || Buffer.byteLength(JSON.stringify(body)) > 256 * 1024) throw Object.assign(new Error('upstream-uncertain'), { receiptCategory: 'invalid-response', httpStatus: responseStatus })
-    job.result = operationResult(body)
+    job.result = operationResult(body, job.method)
+    if (job.method === 'session.prompt' && job.result.result.value?.accepted === true
+      && Array.isArray(payload.content) && payload.content.some(block => block?.type === 'file')) {
+      job.result.result.value.requestId = job.id
+    }
     job.phase = body.result.ok === true ? 'complete' : 'rejected'
   } catch (error) {
     job.phase = 'unknown'
@@ -6168,7 +8020,10 @@ async function serveOperations(req, res, url) {
   const reply = (status, value) => sendHttpBody(res, status, {
     'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'
   }, JSON.stringify(value), true)
-  if (req.method === 'OPTIONS') return reply(204, {})
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204)
+    return res.end()
+  }
   if (!['GET', 'POST'].includes(req.method)) return reply(405, { error: 'method-not-allowed' })
   if (!controlAuthorized(req, url)) return reply(401, { error: 'unauthorized' })
   touchDevice(req)
@@ -6178,20 +8033,32 @@ async function serveOperations(req, res, url) {
   // automatically trusted as the same logical host, and device keys cannot read
   // the shared token's operation results.
   const key = operationHash(UPSTREAM.origin + '\0' + String(tokenOf(req, url) || '') + '\0' + id)
-  let old = loadOperation(key)
-  if (req.method === 'GET') return old ? reply(200, operationSnapshot(old)) : reply(404, { error: 'operation-not-found' })
+  if (req.method === 'GET') {
+    try {
+      const old = loadOperation(key)
+      return old ? reply(200, operationSnapshot(old)) : reply(404, { error: 'operation-not-found' })
+    } catch { return reply(503, { error: 'receipt-unavailable' }) }
+  }
   let body
-  try { body = JSON.parse(await readApiRequest(req)) } catch { return reply(400, { error: 'bad-operation' }) }
+  try { body = JSON.parse(await readApiRequest(req)) } catch (error) { return reply(error.status === 413 ? 413 : 400, { error: error.status === 413 ? 'body-too-large' : 'bad-operation' }) }
   if (!OPERATION_METHODS.has(body?.method) || !body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) {
     return reply(400, { error: 'unsupported-operation' })
   }
+  if (req.dshRemoteAuth?.hostStateReadOnly && hostStateWrite(body.method)) return reply(403, { error: 'host-state/access-denied' })
   const fingerprint = operationHash(operationJson({ method: body.method, payload: body.payload }))
-  old = loadOperation(key) // The request body yielded; another POST may have won.
+  let old
+  try { old = loadOperation(key) } catch { return reply(503, { error: 'receipt-unavailable' }) }
   if (old) {
     if (old.fingerprint !== fingerprint) return reply(409, { error: 'operation-conflict' })
     return reply(old.phase === 'running' ? 202 : 200, operationSnapshot(old))
   }
   // Bounded receipts. Never evict an uncertain intent merely to allow replay.
+  const receiptUnavailable = () => {
+    const facts = { method: body.method, stage: 'receipt-save', status: 503 }
+    recordCompatibility('operation-admission-failed', facts)
+    console.warn('[operation]', JSON.stringify(facts))
+    return reply(503, { error: 'receipt-unavailable' })
+  }
   try {
     fs.mkdirSync(OPERATION_DIR, { recursive: true, mode: 0o700 })
     for (const name of fs.readdirSync(OPERATION_DIR)) {
@@ -6202,9 +8069,9 @@ async function serveOperations(req, res, url) {
       }
     }
     if (fs.readdirSync(OPERATION_DIR).filter(n => n.endsWith('.json')).length >= 1000) return reply(429, { error: 'operation-capacity' })
-  } catch { return reply(503, { error: 'receipt-unavailable' }) }
+  } catch { return receiptUnavailable() }
   const job = { id, method: body.method, fingerprint, phase: 'running', createdAt: Date.now() }
-  try { saveOperation(key, job) } catch { return reply(503, { error: 'receipt-unavailable' }) }
+  try { saveOperation(key, job) } catch { return receiptUnavailable() }
   operationJobs.set(key, job)
   // Reply before the upstream completes. A dropped HTTP response never cancels
   // or starts a second operation. The client only retries GET status requests.
@@ -6214,14 +8081,22 @@ async function serveOperations(req, res, url) {
 
 async function proxyLegacyRpcWithModernFallback(req, res, url) {
   const raw = await readApiRequest(req)
+  let body
+  try { body = JSON.parse(raw || '{}') } catch { body = null }
+  if (decodeURIComponent(url.pathname) === '/api/session.attachment' && body?.method !== 'session.attachment') {
+    cors(res)
+    return sendHttpBody(res, 400, { 'content-type': 'application/json' }, JSON.stringify({ error: 'bad-request' }))
+  }
+  if (req.dshRemoteAuth?.hostStateReadOnly && hostStateWrite(body?.method)) {
+    sendHttpBody(res, 403, { 'content-type': 'application/json; charset=utf-8' }, JSON.stringify({ error: 'host-state/access-denied' }))
+    return
+  }
   const legacy = await forwardLegacyRpc(url, raw)
-  if (![404, 405, 501].includes(legacy.status)) {
+  if (!modernResponseNeedsLegacyFallback({ status: legacy.status, body: parseRpcJson(legacy.raw) })) {
     if (legacy.status >= 400) recordCompatibility('legacy-rpc-error', { method: url.pathname.slice('/api/'.length), status: legacy.status })
     sendBufferedUpstreamResponse(res, legacy)
     return
   }
-  let body
-  try { body = JSON.parse(raw || '{}') } catch { body = null }
   if (body?.type !== 'client-request' || typeof body.rpcId !== 'string' || !ADAPTIVE_RPC_METHODS.has(body.method)) {
     sendBufferedUpstreamResponse(res, legacy)
     return
@@ -6234,7 +8109,7 @@ async function proxyLegacyRpcWithModernFallback(req, res, url) {
   }
   // A generated RPC completed, so subsequent requests and live collectors can use
   // the modern contract immediately instead of waiting for the periodic probe.
-  if (body.method !== 'host.describe') {
+  if (!['host.describe', 'workspace.list'].includes(body.method) && !['schedule/unsupported', 'session/queue-state-unsupported'].includes(translated.result?.error?.code)) {
     const previous = upstreamApiFlavor
     upstreamApiFlavor = 'modern'
     upstreamApiFlavorCheckedAt = Date.now()
@@ -6245,7 +8120,24 @@ async function proxyLegacyRpcWithModernFallback(req, res, url) {
     }
   }
   cors(res)
+  if (body.method === 'session.list') compactSessionList(translated)
   sendHttpBody(res, 200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, JSON.stringify(translated), compressibleRpc(req))
+}
+
+// Session projections include the full per-session context headers and activity feed. The
+// Remote session list never renders either one, and here they were about 76% of the payload.
+function isSessionListRequest(req) {
+  return String(req?.url || '').split('?')[0] === '/api/session.list'
+}
+function compactSessionList(response) {
+  const items = response?.result?.value?.items
+  if (!Array.isArray(items)) return
+  for (const item of items) {
+    const values = item?.projections?.values
+    if (!values || typeof values !== 'object') continue
+    delete values.contextHeaders
+    delete values.contextActivity
+  }
 }
 
 async function proxyModernApi(req, res, url) {
@@ -6262,6 +8154,9 @@ async function proxyModernApi(req, res, url) {
       const eventId = body.rpcId
       const pending = modernState.pendingEvents.get(eventId)
       if (!pending || !modernState.eventClientId) {
+        // A pending request without a live event client is dead: drop it and tell
+        // every connected client, so the card does not reappear after reconnect.
+        if (pending) resolveModernPendingEvent(eventId, true)
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         res.end(JSON.stringify({ accepted: false }))
         return true
@@ -6275,7 +8170,11 @@ async function proxyModernApi(req, res, url) {
         outcome: { kind: 'result', value: answer },
       })
       const accepted = response.status === 200 && response.body?.result?.ok === true
+      // accepted:false means the host no longer holds this request. Clear the
+      // replay baseline and broadcast a cancelled resolution instead of leaving a
+      // stale card that every reconnect restores.
       if (accepted) resolveModernPendingEvent(eventId, false)
+      else resolveModernPendingEvent(eventId, true)
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       res.end(JSON.stringify({ accepted }))
       return true
@@ -6285,6 +8184,10 @@ async function proxyModernApi(req, res, url) {
       res.end(JSON.stringify({ error: 'bad-request' }))
       return true
     }
+    if (req.dshRemoteAuth?.hostStateReadOnly && hostStateWrite(body.method)) {
+      sendHttpBody(res, 403, { 'content-type': 'application/json; charset=utf-8' }, JSON.stringify({ error: 'host-state/access-denied' }))
+      return true
+    }
     const translated = await translateModernRpc(body.method, body.payload || {}, body.rpcId)
     if (translated?.__dshRemoteLegacyFallback) {
       recordCompatibility('modern-legacy-fallback', { method: body.method, detail: translated.reason })
@@ -6292,20 +8195,72 @@ async function proxyModernApi(req, res, url) {
       sendBufferedUpstreamResponse(res, legacy)
       return true
     }
+    if (body.method === 'session.list') compactSessionList(translated)
     sendHttpBody(res, 200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, JSON.stringify(translated), compressibleRpc(req))
     return true
   } catch (error) {
     if (!res.headersSent) {
       cors(res)
-      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
+      res.writeHead(error.status === 413 ? 413 : 502, { 'content-type': 'application/json; charset=utf-8' })
     }
-    if (!res.writableEnded) res.end(JSON.stringify({ error: 'upstream-incompatible', detail: String(error?.message || error) }))
+    if (!res.writableEnded) res.end(JSON.stringify(error.status === 413 ? { error: 'body-too-large', max: 4 * 1024 * 1024 } : { error: 'upstream-incompatible', detail: String(error?.message || error) }))
     return true
   }
 }
 
+// Legacy /api/respond proxies straight to DSH. When DSH answers accepted:false the
+// request is already gone; clear its replay baseline and broadcast the resolution so
+// phones do not restore a dead card on every reconnect.
+function resolveLegacyPending(body) {
+  const value = body?.result?.value && typeof body.result.value === 'object' ? body.result.value : {}
+  const rpcId = typeof body?.rpcId === 'string' ? body.rpcId : ''
+  const sessionId = typeof value.sessionId === 'string' ? value.sessionId : ''
+  const approvalId = typeof value.approvalId === 'string' ? value.approvalId : ''
+  if (approvalId) legacyPush('mux', { type: 'approval/resolved', sessionId, approvalId, outcome: 'cancelled' })
+  else if (rpcId) legacyPush('mux', { type: 'question/resolved', sessionId, questionRpcId: rpcId, outcome: 'cancelled' })
+}
+
+async function proxyLegacyRespond(req, res) {
+  let raw
+  try {
+    raw = await readBody(req, 64 * 1024)
+  } catch (error) {
+    cors(res)
+    res.writeHead(error.status === 413 ? 413 : 400, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: error.status === 413 ? 'body-too-large' : 'bad-request' }))
+    return
+  }
+  const headers = { host: UPSTREAM.host, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(raw)) }
+  Object.assign(headers, dshUpstreamHeaders())
+  let upstream, text = ''
+  try {
+    upstream = await fetch(UPSTREAM.origin + '/api/respond', {
+      method: 'POST', headers, body: raw, redirect: 'error',
+      signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+    })
+    text = await upstream.text()
+  } catch (error) {
+    cors(res)
+    if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'upstream-unreachable', detail: String(error?.message || error) }))
+    return
+  }
+  let accepted = null
+  try { accepted = JSON.parse(text)?.accepted } catch {}
+  if (upstream.ok && accepted === false) {
+    try { resolveLegacyPending(JSON.parse(raw)) } catch {}
+  }
+  cors(res)
+  res.writeHead(upstream.status, {
+    'content-type': upstream.headers.get('content-type') || 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(text)
+}
+
 async function proxyLegacyApi(req, res, url) {
   const method = url.pathname.startsWith('/api/') ? decodeURIComponent(url.pathname.slice('/api/'.length)) : ''
+  if (req.method === 'POST' && url.pathname === '/api/respond') return proxyLegacyRespond(req, res)
   if (req.method === 'POST' && ADAPTIVE_RPC_METHODS.has(method)) {
     return proxyLegacyRpcWithModernFallback(req, res, url)
   }
@@ -6347,7 +8302,7 @@ async function proxyLegacyApi(req, res, url) {
     upstreamRes.pipe(res)
   })
 
-  const requestTimeout = ['/api/session.export', '/remote/api/command'].includes(url.pathname)
+  const requestTimeout = ['/api/session.export', '/remote/api/command', '/remote/api/plugins/preflight'].includes(url.pathname)
     ? Math.max(UPSTREAM_REQUEST_TIMEOUT_MS, 130000) : UPSTREAM_REQUEST_TIMEOUT_MS
   upstreamReq.setTimeout(requestTimeout, () => {
     upstreamReq.destroy(new Error('upstream request timeout'))
@@ -6368,6 +8323,11 @@ async function proxyLegacyApi(req, res, url) {
   req.pipe(upstreamReq)
 }
 
+function hostStateWrite(method) {
+  const name = method.replace(/\//g, '.').replace(/\.+$/, '')
+  return name === 'session.updateQueue' || (name.startsWith('schedule.') && !['schedule.list', 'schedule.history', 'schedule.catalog', 'schedule.view', 'schedule.deliveryLimits'].includes(name))
+}
+
 function proxyApi(req, res, url) {
   if (req.method === 'OPTIONS') {
     cors(res)
@@ -6383,6 +8343,7 @@ function proxyApi(req, res, url) {
     || (url.pathname === '/remote/api/insights/peak-reminders' && req.method === 'GET')
     || (url.pathname === '/remote/api/teams' && req.method === 'GET')
     || (url.pathname === '/remote/api/task-board' && req.method === 'GET')
+    || (url.pathname === '/remote/api/approval-summary' && req.method === 'POST')
     || (url.pathname === '/remote/api/doctor/target' && req.method === 'GET')
     || /^\/remote\/api\/skills\/(list|read)$/.test(url.pathname)
     || /^\/remote\/api\/plugins\/(state|details|readme|market(?:\/indexes)?|operations|preflight|recover)$/.test(url.pathname)
@@ -6396,15 +8357,249 @@ function proxyApi(req, res, url) {
     res.end(JSON.stringify({ error: 'unauthorized' }))
     return
   }
+  if (url.pathname === '/api/host-state-access' && req.method === 'GET') {
+    cors(res)
+    return sendHttpBody(res, 200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, JSON.stringify({ writable: req.dshRemoteAuth?.hostStateReadOnly !== true }))
+  }
+  let rpcRoute
+  try { rpcRoute = decodeURIComponent(url.pathname).replace(/\/{2,}/g, '/').replace(/\/+$/, '') } catch { rpcRoute = '' }
+  const hostFileUpload = /^\/api\/(?:session[./]uploadFile(?:Binary)?|fileUploads[./]upload)$/i.test(rpcRoute)
+  if (hostFileUpload || rpcRoute === '/api/session/attachment' || (rpcRoute === '/api/session.attachment' && (url.pathname !== '/api/session.attachment' || req.method !== 'POST')) || rpcRoute === '/api/session.continue') {
+    cors(res)
+    return sendHttpBody(res, 404, { 'content-type': 'application/json' }, JSON.stringify({ error: 'unsupported-endpoint' }))
+  }
+  if (req.dshRemoteAuth?.hostStateReadOnly && hostStateWrite(rpcRoute.slice('/api/'.length))) {
+    cors(res)
+    return sendHttpBody(res, 403, { 'content-type': 'application/json; charset=utf-8' }, JSON.stringify({ error: 'host-state/access-denied' }))
+  }
   void proxyModernApi(req, res, url).then(handled => {
     if (!handled) return proxyLegacyApi(req, res, url)
   }).catch(error => {
     cors(res)
-    if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
-    if (!res.writableEnded) res.end(JSON.stringify({ error: 'upstream-unreachable', detail: String(error?.message || error) }))
+    if (!res.headersSent) res.writeHead(error.status === 413 ? 413 : 502, { 'content-type': 'application/json; charset=utf-8' })
+    if (!res.writableEnded) res.end(JSON.stringify(error.status === 413 ? { error: 'body-too-large', max: 4 * 1024 * 1024 } : { error: 'upstream-unreachable', detail: String(error?.message || error) }))
   })
 }
 
+// BEGIN FILE INBOX — local durable single-file deliveries, no external service.
+function createFileInbox({ root, resolveSource, validAuth, now = Date.now, maxFile = 50 * 1024 * 1024, ttl = 86400000 }) {
+  const digest = value => crypto.createHash('sha256').update(value).digest('hex')
+  const fail = (code, status = 400) => Object.assign(new Error(code), { code, status })
+  const idOk = value => typeof value === 'string' && value.length >= 16 && value.length <= 80 && !/[^a-zA-Z0-9-]/.test(value)
+  const keyOk = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value)
+  const terminal = new Set(['complete', 'downloaded', 'rejected', 'expired'])
+  let state, persisted, serial = Promise.resolve()
+  const file = id => path.join(root, id + '.bin')
+  const save = () => {
+    const temp = path.join(root, 'index.' + process.pid + '.tmp')
+    try {
+      fs.writeFileSync(temp, JSON.stringify(state), { mode: 0o600 })
+      fs.renameSync(temp, path.join(root, 'index.json'))
+      persisted = JSON.parse(JSON.stringify(state))
+    } catch (error) { state = JSON.parse(JSON.stringify(persisted)); throw error }
+  }
+  const clean = () => {
+    let changed = false
+    for (const row of state.transfers) if ((row.expiresAt <= now() || !validAuth(row.auth)) && !row.snapshotDeleted) {
+      if (!terminal.has(row.phase)) { row.phase = 'expired'; row.expiresAt = Math.min(row.expiresAt, now()) }
+      delete row.ticketHash; row.snapshotDeleted = true; changed = true
+      try { fs.unlinkSync(file(row.id)) } catch (e) { if (e.code !== 'ENOENT') throw e }
+    }
+    const old = state.transfers.length
+    state.transfers = state.transfers.filter(row => row.expiresAt > now() - ttl)
+    if (changed || old !== state.transfers.length) save()
+  }
+  const lock = work => {
+    const result = serial.catch(() => {}).then(async () => {
+      if (!state) {
+        fs.mkdirSync(root, { recursive: true, mode: 0o700 })
+        try { state = JSON.parse(fs.readFileSync(path.join(root, 'index.json'), 'utf8')) }
+        catch (e) { if (e.code !== 'ENOENT') throw fail('inbox-storage-invalid', 503); state = { devices: [], transfers: [] } }
+        if (!Array.isArray(state?.devices) || !Array.isArray(state?.transfers) || state.transfers.some(r => !idOk(r.id))) { state = null; throw fail('inbox-storage-invalid', 503) }
+        persisted = JSON.parse(JSON.stringify(state))
+        // Failed/crashed snapshots are private, bounded, and never exposed as deliveries.
+        for (const name of fs.readdirSync(root)) if (/^[a-zA-Z0-9-]{16,80}\.(bin|part)$/.test(name)) {
+          const id = name.replace(/\.(bin|part)$/, '')
+          if (!state.transfers.some(row => row.id === id)) fs.unlinkSync(path.join(root, name))
+        }
+      }
+      clean()
+      return work()
+    })
+    serial = result
+    return result
+  }
+  const device = (auth, key) => {
+    if (!keyOk(key)) throw fail('receiver-key-required', 403)
+    const found = state.devices.find(row => row.auth === auth && row.keyHash === digest(key))
+    if (!found || !validAuth(auth)) throw fail('receiver-not-registered', 403)
+    return found
+  }
+  const view = row => Object.fromEntries(['id', 'deviceId', 'fileName', 'size', 'sha256', 'phase', 'title', 'message', 'sessionId', 'createdAt', 'expiresAt', 'updatedAt'].map(k => [k, row[k]]))
+  const owned = (auth, key, id) => {
+    const d = device(auth, key), row = state.transfers.find(row => row.id === id && row.deviceId === d.id)
+    if (!row) throw fail('transfer-not-found', 404)
+    return row
+  }
+  return {
+    register: (auth, key, name, legacyKey) => lock(() => {
+      if (!keyOk(key) || !validAuth(auth) || (legacyKey !== undefined && !keyOk(legacyKey))) throw fail('invalid-receiver', 403)
+      const keyHash = digest(key)
+      const legacyHash = legacyKey ? digest(legacyKey) : keyHash
+      let d = state.devices.find(row => row.auth === auth && row.keyHash === keyHash)
+      const legacy = legacyHash === keyHash ? null : state.devices.find(row => row.auth === auth && row.keyHash === legacyHash)
+      if (!d && legacy) {
+        d = legacy; d.keyHash = keyHash
+      } else if (d && legacy) {
+        for (const row of state.transfers) if (row.deviceId === legacy.id && row.auth === auth) row.deviceId = d.id
+        state.devices = state.devices.filter(row => row !== legacy)
+      }
+      if (!d) {
+        state.devices = state.devices.filter(row => validAuth(row.auth) && row.lastSeenAt > now() - 30 * ttl)
+        if (state.devices.length >= 100) throw fail('too-many-receivers', 409)
+        d = { id: crypto.randomUUID(), auth, keyHash }; state.devices.push(d)
+      }
+      d.name = String(name || 'Remote 设备').replace(/[\x00-\x1f]/g, '').slice(0, 60)
+      d.lastSeenAt = now(); save()
+      return { id: d.id, name: d.name, maxFile, ttl }
+    }),
+    devices: () => lock(() => state.devices.filter(d => validAuth(d.auth)).map(d => ({ id: d.id, name: d.name, lastSeenAt: d.lastSeenAt, online: now() - d.lastSeenAt < 45000 }))),
+    list: (auth, key) => lock(() => {
+      const d = device(auth, key)
+      const rows = state.transfers.filter(row => row.deviceId === d.id).reverse()
+      let historyLimit = 50 - rows.filter(row => !terminal.has(row.phase)).length
+      return rows.filter(row => !terminal.has(row.phase) || historyLimit-- > 0).map(view)
+    }),
+    send: body => lock(async () => {
+      if (!idOk(body.id) || typeof body.path !== 'string' || typeof body.workspaceRoot !== 'string' || typeof body.deviceId !== 'string' || typeof body.sessionId !== 'string') throw fail('invalid-delivery')
+      const requestHash = digest(JSON.stringify([body.deviceId, body.path, body.workspaceRoot, body.sessionId, body.title || '', body.message || '']))
+      const previous = state.transfers.find(row => row.id === body.id)
+      if (previous) { if (previous.requestHash !== requestHash) throw fail('delivery-id-conflict', 409); return view(previous) }
+      const recipient = state.devices.find(d => d.id === body.deviceId && validAuth(d.auth))
+      if (!recipient) throw fail('receiver-not-found', 404)
+      if (state.transfers.length >= 200 || state.transfers.filter(row => !terminal.has(row.phase)).length >= 20 || state.transfers.filter(row => row.expiresAt > now() && !row.snapshotDeleted && row.phase !== 'rejected').reduce((sum, row) => sum + row.size, 0) >= 200 * 1024 * 1024) throw fail('inbox-full', 409)
+      const source = await resolveSource(body.path, body.workspaceRoot)
+      let input, output
+      const part = path.join(root, body.id + '.part')
+      try {
+        input = await fs.promises.open(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0))
+        const before = await input.stat()
+        if (!before.isFile() || before.size > maxFile) throw fail('file-too-large-or-not-regular', 413)
+        if (state.transfers.filter(row => row.expiresAt > now() && !row.snapshotDeleted && row.phase !== 'rejected').reduce((sum, row) => sum + row.size, 0) + before.size > 200 * 1024 * 1024) throw fail('inbox-full', 409)
+        // Recheck path policy after opening; aliases must still identify the opened inode.
+        if (await resolveSource(body.path, body.workspaceRoot) !== source) throw fail('source-changed', 409)
+        const current = await fs.promises.stat(source)
+        if (current.dev !== before.dev || current.ino !== before.ino) throw fail('source-changed', 409)
+        output = await fs.promises.open(part, 'wx', 0o600)
+        const hasher = crypto.createHash('sha256'), buffer = Buffer.alloc(65536)
+        let size = 0
+        for (;;) {
+          const { bytesRead } = await input.read(buffer, 0, buffer.length, null)
+          if (!bytesRead) break
+          size += bytesRead
+          if (size > maxFile) throw fail('file-too-large', 413)
+          const chunk = buffer.subarray(0, bytesRead); hasher.update(chunk); await output.writeFile(chunk)
+        }
+        const after = await input.stat()
+        if (size !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw fail('source-changed', 409)
+        await output.close(); output = null
+        await fs.promises.rename(part, file(body.id))
+        const row = { id: body.id, deviceId: recipient.id, auth: recipient.auth, requestHash, fileName: path.basename(source).replace(/[\x00-\x1f]/g, '').slice(0, 180), size, sha256: hasher.digest('hex'), phase: 'pending', title: String(body.title || '').slice(0, 120), message: String(body.message || '').slice(0, 600), sessionId: body.sessionId.slice(0, 200), createdAt: now(), updatedAt: now(), expiresAt: now() + ttl }
+        state.transfers.push(row)
+        try { save() } catch (e) { state.transfers = state.transfers.filter(row => row.id !== body.id); await fs.promises.unlink(file(body.id)); throw e }
+        return view(row)
+      } finally {
+        await input?.close(); await output?.close()
+        try { await fs.promises.unlink(part) } catch (e) { if (e.code !== 'ENOENT') throw e }
+      }
+    }),
+    status: (id, sessionId) => lock(() => {
+      const row = state.transfers.find(r => r.id === id && r.sessionId === sessionId)
+      if (!row) throw fail('transfer-not-found', 404)
+      return view(row)
+    }),
+    decide: (auth, key, id, action) => lock(() => {
+      const row = owned(auth, key, id)
+      if (row.expiresAt <= now()) throw fail('transfer-expired', 410)
+      if (action === 'reject') {
+        if (row.phase === 'rejected') return view(row)
+        if (row.phase !== 'pending') throw fail('transfer-already-decided', 409)
+        row.phase = 'rejected'; row.updatedAt = now(); save()
+        try { fs.unlinkSync(file(row.id)) } catch (e) { if (e.code !== 'ENOENT') throw e }
+        return view(row)
+      }
+      if (action !== 'accept' || !['pending', 'accepted', 'downloading', 'failed'].includes(row.phase)) throw fail('transfer-already-decided', 409)
+      const ticket = crypto.randomBytes(24).toString('hex')
+      row.phase = 'accepted'; row.ticketHash = digest(ticket); row.ticketExpiresAt = Math.min(row.expiresAt, now() + 1800000); row.updatedAt = now(); save()
+      return { ...view(row), ticket }
+    }),
+    download: (auth, id, ticket) => lock(async () => {
+      const row = state.transfers.find(r => r.id === id && r.auth === auth)
+      if (!row || !validAuth(auth) || typeof ticket !== 'string' || !row.ticketHash || row.ticketHash !== digest(ticket) || row.ticketExpiresAt <= now() || !['accepted', 'downloading'].includes(row.phase)) throw fail('download-not-authorized', 403)
+      const bytes = await fs.promises.readFile(file(row.id))
+      if (bytes.length !== row.size || digest(bytes) !== row.sha256) { row.phase = 'failed'; delete row.ticketHash; save(); throw fail('snapshot-integrity-failed', 409) }
+      row.phase = 'downloading'; row.updatedAt = now(); save()
+      return { bytes, row: view(row) }
+    }),
+    acknowledge: (auth, key, id, phase) => lock(() => {
+      const row = owned(auth, key, id)
+      if (!['downloaded', 'complete', 'failed'].includes(phase)) throw fail('invalid-receipt')
+      if (row.phase === phase) return view(row)
+      if (row.phase !== 'downloading' && !(phase === 'failed' && row.phase === 'accepted')) throw fail('download-not-started', 409)
+      row.phase = phase; row.updatedAt = now(); delete row.ticketHash; save()
+      return view(row)
+    }),
+  }
+}
+// END FILE INBOX STORE
+const inboxAuthHash = token => crypto.createHash('sha256').update(String(token || '')).digest('hex')
+const fileInbox = createFileInbox({
+  root: path.join(os.homedir(), '.dsh-remote', 'file-inbox'),
+  validAuth: hash => (deviceKeyState.enabled ? deviceKeyState.keys.map(d => d.token) : [TOKEN]).some(token => inboxAuthHash(token) === hash),
+  resolveSource: async (input, workspaceRoot) => {
+    if (!path.isAbsolute(input) || !path.isAbsolute(workspaceRoot)) throw Object.assign(Error('absolute-local-path-required'), { status: 400 })
+    const resolved = await fsResolve(input)
+    const checked = !resolved.error && fsRealChecked(resolved.abs)
+    let root
+    try { root = (fs.realpathSync.native || fs.realpathSync)(workspaceRoot) } catch {}
+    if (!root || !checked?.abs || !fsInsideRoot(checked.abs, root)) throw Object.assign(Error('source-outside-workspace-or-forbidden'), { status: 403 })
+    return checked.abs
+  },
+})
+async function serveFileInbox(req, res, url) {
+  cors(res)
+  const reply = (status, value) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' }); res.end(JSON.stringify(value)) }
+  if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return }
+  const admin = url.pathname === '/admin/api/file-inbox'
+  if (!(admin ? adminAuthorized(req, url) : authorized(req, url))) return reply(401, { error: 'unauthorized' })
+  const auth = inboxAuthHash(tokenOf(req, url)), key = req.headers['x-dsh-remote-inbox-key']
+  try {
+    const body = req.method === 'POST' ? JSON.parse(await readBody(req, 16384)) : {}
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return reply(400, { error: 'invalid-body' })
+    if (admin) {
+      if (req.method === 'GET') return reply(200, { devices: await fileInbox.devices() })
+      if (req.method !== 'POST') return reply(405, { error: 'method-not-allowed' })
+      if (body.action === 'send') return reply(200, await fileInbox.send(body))
+      if (body.action === 'status') return reply(200, await fileInbox.status(body.id, body.sessionId))
+      return reply(400, { error: 'invalid-action' })
+    }
+    touchDevice(req)
+    if (url.pathname === '/fs/inbox-file') {
+      if (req.method !== 'GET') return reply(405, { error: 'method-not-allowed' })
+      const out = await fileInbox.download(auth, url.searchParams.get('id'), url.searchParams.get('ticket'))
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': out.bytes.length, 'content-disposition': fsContentDisposition(out.row.fileName), 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' })
+      res.end(out.bytes); return
+    }
+    if (url.pathname !== '/api/file-inbox') return reply(404, { error: 'not-found' })
+    if (req.method === 'GET') return reply(200, { transfers: await fileInbox.list(auth, key) })
+    if (req.method !== 'POST') return reply(405, { error: 'method-not-allowed' })
+    if (body.action === 'register') return reply(200, await fileInbox.register(auth, key, body.name))
+    if (body.action === 'register-device') return reply(200, await fileInbox.register(auth, key, body.name, body.legacyKey))
+    if (['accept', 'reject'].includes(body.action)) return reply(200, await fileInbox.decide(auth, key, body.id, body.action))
+    if (body.action === 'receipt') return reply(200, await fileInbox.acknowledge(auth, key, body.id, body.phase))
+    return reply(400, { error: 'invalid-action' })
+  } catch (e) { return reply(e.status || (e instanceof SyntaxError ? 400 : 503), { error: e.status ? e.message : 'inbox-unavailable' }) }
+}
 // ---------- 其它 ----------
 // Expensive OS/upstream checks run once in the background; public status never
 // grants restart authority. Actual lifecycle actions still verify fresh evidence.
@@ -6470,7 +8665,7 @@ async function serveHealth(req, res, url) {
   if (fresh) await probeTask
   // A small cold-start budget preserves useful readiness on fast local upstreams.
   if (!live && !healthProbeState.checkedAt) await Promise.race([probeTask, delay(100)])
-  const { ok: upstreamOk, reachable: upstreamReachable, status: upstreamStatus, error: upstreamError } = healthProbeState
+  const { ok: upstreamOk, reachable: upstreamReachable, status: upstreamStatus, error: upstreamError, code: upstreamCode, elapsedMs: upstreamLatencyMs } = healthProbeState
   const eventsOk = eventHealth.mux.connected && eventHealth.host.connected
   const readiness = { ok: upstreamOk && eventsOk, upstreamOk, eventsOk }
   const status = readiness.ok ? 'ready' : upstreamReachable ? 'degraded' : 'offline'
@@ -6486,7 +8681,9 @@ async function serveHealth(req, res, url) {
     readiness,
     version: VERSION,
     protocol: { version: PROTOCOL_VERSION },
-    capabilities: { ...CAPABILITIES, dshLifecycle: control.supported ? 2 : 0 },
+    capabilities: { ...CAPABILITIES, dshLifecycle: control.supported ? 2 : 0,
+      chatFileUploadMaxBytes: relayHost.uploadLimit(req) ?? CHAT_FILE_LIMIT - 1,
+      filePageUploadMaxBytes: filePageUploadLimit(req) },
     dshControl: control,
     pid: process.pid,
     upstream: UPSTREAM.origin,
@@ -6496,6 +8693,8 @@ async function serveHealth(req, res, url) {
     upstreamStatus,
     upstreamCheckedAt: healthProbeState.checkedAt,
     upstreamChecking: !!healthProbeTask,
+    ...(upstreamCode ? { upstreamCode } : {}),
+    ...(Number.isFinite(upstreamLatencyMs) ? { upstreamLatencyMs } : {}),
     ...(upstreamError ? { upstreamError } : {}),
     events: eventHealth,
     runtime: runtimeState,
@@ -6517,7 +8716,11 @@ function lanAddresses() {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://dsh-remote.local')
+    if (url.pathname === '/api/lan-pair') return await serveLanPair(req, res)
+    if (url.pathname === '/api/file-inbox' || url.pathname.startsWith('/api/file-inbox/') || url.pathname === '/fs/inbox-file' || url.pathname === '/admin/api/file-inbox') return await serveFileInbox(req, res, url)
     if (url.pathname === '/relay') return await serveRelaySettings(req, res, url)
+    if (url.pathname === '/relay/e2ee') return await serveRelayDevices(req, res, url)
+    if (url.pathname === '/relay/pair') return await serveRelayPair(req, res, url)
     if (url.pathname === '/fs' || url.pathname.startsWith('/fs/')) return await serveFs(req, res, url)
     if (url.pathname === '/workbench' || url.pathname.startsWith('/workbench/')) return serveWorkbench(req, res, url)
     if (url.pathname === '/diagnostics') return serveDiagnostics(req, res, url)
@@ -6719,6 +8922,12 @@ function acceptCollectorClient(req, socket, head, kind, device) {
   if (head?.length) socket.unshift(head)
   socket.setNoDelay(true)
   collectorClients[kind].add(socket)
+  const streamId = new URL(req.url, 'http://dsh-remote.local').searchParams.get('stream')
+  if (/^[a-f0-9]{32}$/.test(streamId || '')) {
+    const id = continuityKey(req.dshRemoteAuth, kind, streamId)
+    continuitySockets.set(id, socket)
+    socket.once('close', () => { if (continuitySockets.get(id) === socket) continuitySockets.delete(id) })
+  }
   eventCollectorState[kind].clients = collectorClients[kind].size
   // 客户端（鸿蒙 lws 等严格 RFC 实现）会发掩码 Ping 并等待 Pong；
   // 网关必须按 RFC6455 回 Pong(0x8A)，且服务端→客户端方向不带掩码位

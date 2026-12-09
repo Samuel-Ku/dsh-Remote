@@ -13,7 +13,7 @@ const pluginMode = location.pathname === '/remote'
 const API = pluginMode ? '/remote/admin/api' : '/admin/api'
 window.mountAdminRelaySettings = () => window.DshRelaySettings?.mount($('relay-settings'), {
   connection: () => { const saved=token;return {url:route=>API+route,headers:adminHeaders({},saved),valid:()=>token===saved} },
-  path:'/relay', credentials:'same-origin'
+  path:'/relay', credentials:'same-origin', phonePairingCode, deviceManagement:!pluginMode
 })
 // 沙箱 iframe/隐私模式里 localStorage 可能抛 SecurityError, 不能让它杀死整个页面
 const store = {
@@ -38,6 +38,63 @@ let qrShown = false
 let qrToken = ''
 let qrLabel = ''
 let deviceKeyBusy = false
+let lanBusy = false, lanCode = '', lanExpiry = 0, lanRevision = 0, lanRead = null
+const lanText = (zh, en) => I18N.lang === 'en' ? en : zh
+function lanError(code) {
+  return {
+    DEVICE_KEYS_REQUIRED: lanText('请先启用独立设备密钥。', 'Enable independent device keys first.'),
+    LAN_LISTENER_REQUIRED: lanText('网关目前仅允许本机访问，请改用可从局域网访问的监听地址。', 'The gateway only accepts local connections. Configure a LAN-accessible listener.'),
+    DISCOVERY_PORT_UNAVAILABLE: lanText('发现端口被占用，请检查是否运行了其他网关。', 'The discovery port is occupied. Check for another gateway.'),
+    GATEWAY_UNAVAILABLE: lanText('网关暂不可用，请检查运行状态。', 'The gateway is unavailable. Check its status.'),
+    PAIRING_CLOSED: lanText('配对已关闭，请重新开放。', 'Pairing is closed. Open a new window.'),
+  }[code] || lanText('操作失败，请检查网关后重试。', 'Operation failed. Check the gateway and try again.')
+}
+function renderLan(state = {}) {
+  $('lan-pairing-title').textContent = lanText('局域网发现与配对', 'LAN discovery and pairing')
+  $('lan-pairing-hint').textContent = lanText('需先启用上方的独立设备密钥，再开放配对。Android 手机可搜索同一 Wi-Fi 下的电脑，输入限时配对码连接。配对码仅显示本次，成功后自动关闭；扫码与手动连接仍可使用。', 'Enable independent device keys above, then open pairing. Find this computer from the Android app on the same Wi-Fi and enter the one-time code. Pairing closes after success; QR and manual connections remain available.')
+  $('btn-lan-open').textContent = lanText('开放 10 分钟配对', 'Open pairing for 10 minutes')
+  $('btn-lan-close').textContent = lanText('关闭配对', 'Close pairing')
+  const enabled = state.enabled === true
+  if (!enabled || state.expiresAt !== lanExpiry || Date.now() >= lanExpiry) lanCode = ''
+  $('lan-pairing-code').textContent = lanCode
+  $('lan-pairing-code').hidden = !lanCode
+  $('btn-lan-open').disabled = lanBusy || !lastState?.deviceKeys?.enabled
+  $('btn-lan-close').disabled = lanBusy || !enabled
+  $('lan-pairing-status').textContent = enabled ? lanText('配对开放至 ', 'Pairing open until ') + new Date(state.expiresAt).toLocaleTimeString()
+    : state.error ? lanError(state.error) : lanText('当前未开放配对。', 'Pairing is closed.')
+}
+async function refreshLan() {
+  if (lanBusy || lanRead || !lastState) return
+  const savedToken = token, revision = lanRevision, job = {}
+  lanRead = job
+  try {
+    const response = await fetch(API + '/lan', { headers: adminHeaders(), credentials: 'same-origin', signal: AbortSignal.timeout(5000) })
+    const state = await response.json()
+    if (savedToken !== token || lanBusy || revision !== lanRevision) return
+    if (!response.ok) { lanCode = ''; renderLan({ error: state.error || 'GATEWAY_UNAVAILABLE' }); return }
+    renderLan(state)
+  } catch { if (savedToken === token && !lanBusy && revision === lanRevision) { lanCode = ''; renderLan({ error: 'GATEWAY_UNAVAILABLE' }) } }
+  finally { if (lanRead === job) lanRead = null }
+}
+async function changeLan(enabled) {
+  if (lanBusy) return
+  lanRevision++
+  lanBusy = true
+  $('btn-lan-open').disabled = true; $('btn-lan-close').disabled = true
+  const savedToken = token, revision = lanRevision
+  try {
+    const response = await fetch(API + '/lan', { method: 'POST', headers: adminHeaders({ 'content-type': 'application/json' }),
+      credentials: 'same-origin', signal: AbortSignal.timeout(8000), body: JSON.stringify({ enabled }) })
+    const state = await response.json()
+    if (savedToken !== token || revision !== lanRevision) return
+    if (!response.ok || !state.ok) throw Error(state.error || 'PAIRING_FAILED')
+    lanCode = state.code || ''; lanExpiry = state.expiresAt || 0
+    lanBusy = false; renderLan(state)
+  } catch (error) { if (savedToken === token && revision === lanRevision) { lanCode = ''; lanBusy = false; renderLan({ error: error.message }); toast(lanError(error.message), 'err') } }
+  finally { if (revision === lanRevision) lanBusy = false }
+}
+$('btn-lan-open').addEventListener('click', () => changeLan(true))
+$('btn-lan-close').addEventListener('click', () => changeLan(false))
 const revealedDeviceKeys = new Set()
 let gatewayPort = 8787
 let gatewayPortLoaded = false
@@ -417,6 +474,7 @@ function renderDeviceKeys(st, isGateway) {
         <button class="mini-btn" type="button" data-device-key-show="${esc(entry.id)}">${esc(window.DshRemoteUI?.t(revealedDeviceKeys.has(entry.id) ? 'hide' : 'show') || '显示令牌')}</button>
         <button class="mini-btn" type="button" data-device-key-qr="${esc(entry.id)}">${esc(t('qrCode'))}</button>
         <button class="mini-btn" type="button" data-device-key-rotate="${esc(entry.id)}">${esc(t('rotateToken'))}</button>
+        <button class="mini-btn" type="button" data-device-key-access="${esc(entry.id)}" aria-pressed="${!!entry.hostStateReadOnly}">${esc(t(entry.hostStateReadOnly ? 'deviceKeys.hostStateReadOnly' : 'deviceKeys.hostStateWritable'))}</button>
         <button class="mini-btn" type="button" data-device-key-copy="${esc(entry.id)}">${esc(t('copyToken'))}</button>
         <button class="mini-btn danger" type="button" data-device-key-revoke="${esc(entry.id)}">${esc(t('deviceKeys.revoke'))}</button>
       </div>
@@ -470,6 +528,7 @@ async function readState(job) {
 
 function render(st) {
   lastState = st
+  void refreshLan()
   const isPlugin = st.mode === 'plugin'
   const isGateway = st.mode === 'gateway'
   shownToken = st.gatewayAuthError ? '' : st.token || token
@@ -603,6 +662,27 @@ function pairTarget(st, accessToken) {
   }
 }
 
+function pairQrSvg(url) {
+  const qr = window.qrcode(0, 'M')
+  qr.addData(url)
+  qr.make()
+  return qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true })
+}
+
+async function phonePairingCode(setupId) {
+  const st = lastState, currentToken = token
+  if (st?.mode !== 'gateway' || st.gatewayAuthError || !enabledHostIPs(st).length) return ''
+  let access = shownToken
+  if (st.deviceKeys?.enabled) {
+    const note = I18N.lang === 'en' ? 'Android phone' : 'Android 手机'
+    access = (await deviceKeyMutation('create', { note }))?.entry?.token
+  }
+  if (!access || token !== currentToken) return ''
+  const url = new URL(pairTarget(st, access).url)
+  url.searchParams.set('relaySetup', setupId)
+  return pairQrSvg(url.href)
+}
+
 function renderQr(st) {
   const box = $('pair-box')
   const accessToken = qrToken || shownToken
@@ -612,10 +692,7 @@ function renderQr(st) {
   }
   try {
     const pt = pairTarget(st, accessToken)
-    const qr = window.qrcode(0, 'M')
-    qr.addData(pt.url)
-    qr.make()
-    $('pair-qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true })
+    $('pair-qr').innerHTML = pairQrSvg(pt.url)
     $('pair-hint').textContent = `${qrLabel ? qrLabel + ' · ' : ''}${t('pair.hint', { base: pt.base })}`
     box.classList.remove('hidden')
   } catch (e) {
@@ -716,6 +793,12 @@ async function editDeviceKeyNote(entry) {
   await loadState()
 }
 
+async function toggleDeviceKeyAccess(entry) {
+  if (!entry || deviceKeyBusy) return
+  const out = await deviceKeyMutation('host-state-access', { id: entry.id, readOnly: !entry.hostStateReadOnly })
+  if (out) await loadState()
+}
+
 function showDeviceKeyQr(entry) {
   if (!entry?.token) return
   window.DshConsole?.select('devices')
@@ -777,6 +860,8 @@ function showMain() {
 }
 
 function logout() {
+  lanRevision++; lanBusy = false; lanCode = ''; lanExpiry = 0
+  $('lan-pairing-code').textContent = ''; $('lan-pairing-code').hidden = true
   token = ''
   store.del('dshAdminToken')
   clearInterval(timer)
@@ -800,7 +885,7 @@ $('btn-device-key-add').addEventListener('click', createDeviceKey)
 $('device-key-rows').addEventListener('click', event => {
   const button = event.target.closest('button')
   if (!button) return
-  for (const [name,handler] of [['note',editDeviceKeyNote],['qr',showDeviceKeyQr],['rotate',rotateDeviceKey],['copy',copyDeviceKey],['revoke',revokeDeviceKey]]) {
+  for (const [name,handler] of [['note',editDeviceKeyNote],['qr',showDeviceKeyQr],['rotate',rotateDeviceKey],['copy',copyDeviceKey],['revoke',revokeDeviceKey],['access',toggleDeviceKeyAccess]]) {
     const id=button.dataset['deviceKey'+name[0].toUpperCase()+name.slice(1)]
     if (id) { handler(lastState?.deviceKeys?.entries?.find(entry=>entry.id===id)); return }
   }
@@ -992,7 +1077,15 @@ const THEME_META = [
   { id: 'light', sw: ['#F5F7F8', '#FFFFFF', '#176B87'] },
   { id: 'neutral', sw: ['#EEF1E8', '#FAFBF6', '#47643C'] },
   { id: 'mono', sw: ['#050505', '#333333', '#F5F5F5'] },
-  { id: 'fish', sw: ['#EAF6FF', '#FFFFFF', '#2F52D0'] }
+  { id: 'fish', sw: ['#EAF6FF', '#FFFFFF', '#2F52D0'] },
+  { id: 'penguin', sw: ['#EDF3FA', '#FFFFFF', '#2B6CB0'] },
+  { id: 'penguin-night', sw: ['#10151B', '#1A222C', '#F2C230'] },
+  { id: 'bocchi', sw: ['#FFD9E8', '#FFFFFF', '#D0105A'] },
+  { id: 'nijika', sw: ['#FFF3D5', '#FFFFFF', '#94600C'] },
+  { id: 'ryo', sw: ['#E9F1FA', '#FFFFFF', '#315D91'] },
+  { id: 'kita', sw: ['#FFE9E5', '#FFFFFF', '#B6373C'] },
+  { id: 'penguin-logistics', sw: ['#12161B', '#1D252E', '#E9B66F'] },
+  { id: 'miku', sw: ['#F3FFFC', '#FFFFFF', '#126D69'] }
 ]
 
 function renderThemeBtn() {
@@ -1006,28 +1099,11 @@ function renderThemeBtn() {
   if (btn) btn.title = t('theme.' + cur)
 }
 
-function renderThemeOptions() {
-  const box = $('theme-options')
-  if (!box) return
-  const cur = window.DSHTheme.get()
-  box.innerHTML = THEME_META.map(m => `
-    <button type="button" class="theme-option ${m.id === cur ? 'current' : ''}" data-theme="${m.id}" aria-pressed="${m.id === cur}" title="${t('theme.' + m.id)}">
-      <span class="theme-swatches">${m.sw.map(c => `<i style="background:${c}"></i>`).join('')}</span>
-      <span class="theme-name">${t('theme.' + m.id)}</span>
-      <span class="theme-check">${m.id === cur ? '✓' : ''}</span>
-    </button>`).join('')
-  box.querySelectorAll('.theme-option').forEach(btn =>
-    btn.addEventListener('click', () => {
-      window.DSHTheme.set(btn.dataset.theme)
-      renderThemeBtn()
-      renderThemeOptions()
-      $('modal-theme').classList.add('hidden')
-    }))
-}
-
 function openThemePanel() {
-  renderThemeOptions()
-  $('modal-theme').classList.remove('hidden')
+  window.DSHTheme.openPicker({
+    themes: THEME_META, label: id => t('theme.' + id), lang: I18N.lang,
+    onSelect: id => { window.DSHTheme.set(id); renderThemeBtn() }
+  })
 }
 
 function openDonateModal() {
@@ -1045,9 +1121,8 @@ $('btn-lang').addEventListener('click', () => {
 })
 
 $('btn-theme').addEventListener('click', openThemePanel)
-$('theme-close').addEventListener('click', () => $('modal-theme').classList.add('hidden'))
 // 赞赏支持
-$('btn-donate').addEventListener('click', openDonateModal)
+$('btn-support').addEventListener('click', openDonateModal)
 $('donate-close').addEventListener('click', () => $('modal-donate').classList.add('hidden'))
 $('modal-donate').addEventListener('click', (e) => { if (e.target === $('modal-donate')) $('modal-donate').classList.add('hidden') })
 // 反馈

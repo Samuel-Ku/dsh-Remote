@@ -14,6 +14,8 @@ android/app/build/
 android/build/
 .gradle-home/
 .npm-cache/
+.cache/
+.playwright-mcp/
 SHA256SUMS-rc.txt
 packages/plugin/*.tgz
 harmonyos/local.properties
@@ -25,5 +27,9 @@ relay/invite*.json
 relay/host-private.pem
 relay/registry.json*
 relay/daily-quota.json*
+relay/monthly-quota.json*
+relay/sponsor-proofs/
 relay/usage.json
+**/e2ee/identity.json
+**/e2ee/pairing.json
 relay/*.log

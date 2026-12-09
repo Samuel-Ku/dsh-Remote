@@ -248,8 +248,9 @@ async function createDshServer(port, tmpRoot, records, options = {}) {
     server.once('error', reject)
     server.listen(port, '127.0.0.1', resolve)
   })
+  const boundPort = server.address().port
   return {
-    port: server.address().port,
+    port: boundPort,
     state,
     broadcast,
     broadcastSessionEvent,
@@ -266,10 +267,8 @@ async function createDshServer(port, tmpRoot, records, options = {}) {
       broadcast('host', { type: 'host/agent-error', sessionId, message })
     },
     async restart() {
-      const port=server.address().port
-      for(const group of Object.values(sockets))for(const socket of group)socket.destroy()
-      await new Promise(resolve=>server.close(resolve))
-      await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve)})
+      await this.close()
+      await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(boundPort,'127.0.0.1',resolve)})
     },
     async close() {
       for (const group of Object.values(sockets)) for (const socket of group) socket.destroy()
@@ -370,7 +369,7 @@ async function createRealisticStack(options = {}) {
     ] },
   }] }))
   const dsh = await createDshServer(0, tmpRoot, records, options)
-  const feedback = options.publicFeedback ? null : await createFeedbackCollector(0, records)
+  const feedback = options.publicFeedback || options.feedbackUrl ? null : await createFeedbackCollector(0, records)
   let logs = ''
   const env = {
     ...process.env,
@@ -398,7 +397,8 @@ async function createRealisticStack(options = {}) {
     HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', NO_PROXY: '*',
   }
   delete env.NODE_USE_ENV_PROXY
-  if (feedback) env.DSH_REMOTE_FEEDBACK_URL = `http://127.0.0.1:${feedback.port}/submit`
+  if (options.feedbackUrl) env.DSH_REMOTE_FEEDBACK_URL = options.feedbackUrl
+  else if (feedback) env.DSH_REMOTE_FEEDBACK_URL = `http://127.0.0.1:${feedback.port}/submit`
   else delete env.DSH_REMOTE_FEEDBACK_URL
   delete env.http_proxy
   delete env.https_proxy
@@ -411,10 +411,12 @@ async function createRealisticStack(options = {}) {
   }
   let gateway=launchGateway()
   const waitForGateway = () => waitFor(async () => {
-    const res = await fetch(`http://127.0.0.1:${gatewayPort}/health`, { signal: AbortSignal.timeout(500) })
+    // A replacement uses the same origin: do not retain sockets to the old PID.
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/health`, { headers: { connection: 'close' }, signal: AbortSignal.timeout(500) })
     if (!res.ok) return false
     const health = await res.json()
-    return health.upstreamOk && health.events?.mux?.connected && health.events?.host?.connected
+    return health.pid === gateway.pid && health.upstreamOk
+      && (options.waitForEvents === false || health.events?.mux?.connected && health.events?.host?.connected)
   }, 7000, `gateway failed to become healthy\n${logs}`)
   await waitForGateway()
   const mobileProxy = await createMobileUiProxy(0, gatewayPort, dsh, records)

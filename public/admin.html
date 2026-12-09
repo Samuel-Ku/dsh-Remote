@@ -1,17 +1,26 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
+<meta name="dsh-remote-build" content="b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0D1117">
   <title>DSH Remote · 管理</title>
-  <script>/* 首帧前应用皮肤 */ (function(){try{var t=localStorage.getItem('dshTheme');if(t!=='default'&&t!=='dark'&&t!=='light'&&t!=='neutral'&&t!=='mono'&&t!=='fish'){t='fish'}}catch(e){t='fish'}document.documentElement.setAttribute('data-theme',t)})()</script>
-  <link rel="stylesheet" href="../styles.css">
-  <link rel="stylesheet" href="../relay-settings.css">
-  <link rel="stylesheet" href="../insights.css">
-  <link rel="stylesheet" href="../setup.css">
-  <link rel="stylesheet" href="../doctor.css">
-  <link rel="stylesheet" href="../skins/blue-fish/skin.css">
+  <script>/* 首帧前应用皮肤 */ (function(){try{var t=localStorage.getItem('dshTheme');if(t!=='default'&&t!=='dark'&&t!=='light'&&t!=='neutral'&&t!=='mono'&&t!=='fish'&&t!=='penguin'&&t!=='penguin-night'&&t!=='bocchi'&&t!=='nijika'&&t!=='ryo'&&t!=='kita'&&t!=='penguin-logistics'&&t!=='miku'){t='fish'}}catch(e){t='fish'}document.documentElement.setAttribute('data-theme',t)})()</script>
+  <link rel="stylesheet" href="../styles.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../relay-settings.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../insights.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../setup.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../doctor.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/blue-fish/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/penguin/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/bocchi/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/kessoku/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/nijika/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/ryo/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/kita/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/penguin-logistics/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/miku/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
   <style>
     .admin-wrap { max-width: 1180px; margin: 0 auto; padding: calc(env(safe-area-inset-top, 0px) + 14px) 14px 40px; }
     .admin-title {
@@ -341,7 +350,8 @@
       .admin-title .left { gap: 7px; }
     }
   </style>
-  <link rel="stylesheet" href="../remote-ui.css">
+  <link rel="stylesheet" href="../remote-ui.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../theme-picker.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
 </head>
 <body>
   <div class="admin-wrap">
@@ -358,7 +368,7 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8.01 8.01 0 0 0 5.47 7.59c.4.08.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
           <span class="gh-label" data-i18n="repo">仓库</span>
         </a>
-        <button id="btn-donate" class="mini-btn tb-btn" data-i18n-title="donateTitle" data-i18n-aria="donateTitle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8h11v6a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4Z"/><path d="M17 10h1.5a2.5 2.5 0 0 1 0 5H17M9 4c0 1 1 1.2 1 2M13 4c0 1 1 1.2 1 2M5 20h13"/></svg></button>
+        <button id="btn-support" class="mini-btn tb-btn" data-donate-open data-i18n="donateTitle">赞赏支持</button>
         <div class="fb-wrap">
           <button id="btn-feedback" class="mini-btn fb-btn tb-btn" data-i18n-title="feedbackTitle" data-i18n-aria="feedbackTitle" aria-haspopup="menu" aria-expanded="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H5l-1.5 2L4 20a8 8 0 0 1-1-4 8 8 0 0 1 18-4Z"/></svg>
@@ -510,6 +520,14 @@
         <div class="muted" id="pair-hint"></div>
       </div>
 
+      <section class="host-ip-card" id="lan-pairing-panel" aria-labelledby="lan-pairing-title">
+        <div class="host-ip-title" id="lan-pairing-title">局域网发现与配对</div>
+        <p class="muted" id="lan-pairing-hint"></p>
+        <p class="muted" id="lan-pairing-status" role="status"></p>
+        <p><code id="lan-pairing-code" hidden></code></p>
+        <button id="btn-lan-open" class="mini-btn" type="button" disabled>开放 10 分钟配对</button>
+        <button id="btn-lan-close" class="mini-btn" type="button" disabled>关闭配对</button>
+      </section>
       <div class="stat-grid" id="stats"></div>
 
       <div class="section-head"><span data-i18n="devices">已连接设备</span><span id="device-summary" class="muted"></span></div>
@@ -525,17 +543,6 @@
         <div id="device-empty" class="empty hidden" data-i18n="noDevices">暂无设备记录</div>
       </div>
 
-    </div>
-  </div>
-
-  <!-- 皮肤选择模态 -->
-  <div id="modal-theme" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
-      <div class="modal-title" data-i18n="theme.panelTitle">选择配色</div>
-      <div id="theme-options" class="theme-panel-list"></div>
-      <div class="modal-actions">
-        <button id="theme-close" class="btn subtle" data-i18n="theme.close">关闭</button>
-      </div>
     </div>
   </div>
 
@@ -575,7 +582,7 @@
         'doctor.realtime': '实时消息通道', 'doctor.realtimePass': 'mux 与 host 通道均已连接', 'doctor.realtimeFail': '实时通道未全部建立；可先使用轮询，检查 DSH 后会自动恢复',
         'doctor.start': '启动', 'doctor.showQr': '显示二维码', 'doctor.copyAddress': '复制地址', 'doctor.copyCommand': '复制命令',
         'doctor.reportCopied': '诊断报告已复制', 'doctor.commandCopied': '防火墙命令已复制，请确认网络范围后手动执行', 'doctor.addressCopied': '服务器地址已复制',
-        'theme.default': '默认深空', 'theme.dark': '落日', 'theme.light': '易北爱乐厅', 'theme.neutral': '草原孤塔', 'theme.mono': '黑曜白', 'theme.fish': '蓝色大肥鱼',
+        'theme.default': '默认深空', 'theme.dark': '落日', 'theme.light': '易北爱乐厅', 'theme.neutral': '草原孤塔', 'theme.mono': '黑曜白', 'theme.fish': '蓝色大肥鱼', 'theme.penguin': '企鹅女管·白昼', 'theme.penguin-night': '企鹅女管·极夜', 'theme.bocchi': '波奇酱', 'theme.nijika': '伊地知虹夏', 'theme.ryo': '山田凉', 'theme.kita': '喜多郁代', 'theme.penguin-logistics': '企鹅物流', 'theme.miku': '初音未来',
         'theme.panelTitle': '选择配色', 'theme.close': '关闭',
         'repo': '仓库',
         'donateTitle': '赞赏支持', 'donateThanks': '感谢你的支持 ☕',
@@ -694,7 +701,7 @@
         'doctor.realtime': 'Realtime channels', 'doctor.realtimePass': 'Both mux and host channels are connected', 'doctor.realtimeFail': 'Realtime channels are incomplete. Polling remains available and recovery is automatic.',
         'doctor.start': 'Start', 'doctor.showQr': 'Show QR', 'doctor.copyAddress': 'Copy address', 'doctor.copyCommand': 'Copy command',
         'doctor.reportCopied': 'Diagnostic report copied', 'doctor.commandCopied': 'Firewall command copied. Review the network scope before running it.', 'doctor.addressCopied': 'Server address copied',
-        'theme.default': 'Default', 'theme.dark': 'Sunset', 'theme.light': 'Elbphilharmonie', 'theme.neutral': 'Prairie Tower', 'theme.mono': 'Monochrome', 'theme.fish': 'Blue Fat Fish',
+        'theme.default': 'Default', 'theme.dark': 'Sunset', 'theme.light': 'Elbphilharmonie', 'theme.neutral': 'Prairie Tower', 'theme.mono': 'Monochrome', 'theme.fish': 'Blue Fat Fish', 'theme.penguin': 'Penguin Admin Day', 'theme.penguin-night': 'Penguin Admin Night', 'theme.bocchi': 'Bocchi', 'theme.nijika': 'Nijika', 'theme.ryo': 'Ryo', 'theme.kita': 'Kita', 'theme.penguin-logistics': 'Penguin Logistics', 'theme.miku': 'Hatsune Miku',
         'theme.panelTitle': 'Choose theme', 'theme.close': 'Close',
         'repo': 'Repo',
         'donateTitle': 'Support', 'donateThanks': 'Thanks for your support ☕',
@@ -796,18 +803,20 @@
       }
     }
   </script>
-  <script src="../setup.js"></script>
-  <script src="../qrcode.min.js"></script>
-  <script src="../i18n.js"></script>
-  <script src="../theme.js"></script>
-  <script src="../vendor/gsap/gsap.min.js"></script>
-  <script src="../motion.js"></script>
-  <script src="../remote-state.js"></script>
-  <script src="../remote-ui.js"></script>
-  <script src="../admin.js"></script>
-  <script src="../doctor.js"></script>
-  <script src="../doctor-entry.js"></script>
-  <script src="../relay-settings.js"></script>
+  <script src="../setup.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../qrcode.min.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../i18n.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../theme.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../vendor/gsap/gsap.min.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../motion.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../remote-state.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../remote-ui.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../admin.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../doctor.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../doctor-entry.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../sponsor-entry.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../relay-devices.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../relay-settings.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
   <script>window.mountAdminRelaySettings?.()</script>
 </body>
 </html>

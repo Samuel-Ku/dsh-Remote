@@ -145,7 +145,7 @@ test('local markdown images load through an authenticated request and become pre
   assert.equal(button.classList.contains('is-loading'), false)
   assert.equal(button.classList.contains('is-loaded'), true)
   assert.equal(button.dataset.chatImageLoaded, '1')
-  assert.equal(button.dataset.chatImagePath, undefined)
+  assert.equal(button.dataset.chatImagePath, 'dist/example.png')
 })
 
 test('a failed local image request shows a readable error instead of a download link', async () => {
@@ -184,9 +184,30 @@ test('durable user image references resolve through the session attachment API a
   h.api.configure({ resolveAttachment: async (...args) => { calls.push(args); return { attachment: { attachmentId: id, mediaType: 'image/png' }, data: 'AAAA' } } })
   h.api.hydrate({ querySelectorAll: selector => selector.includes('attachment') ? [button] : [] })
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(calls, [[id, 'S']]); assert.equal(button.children[0].src, 'data:image/png;base64,AAAA')
+  assert.equal(calls.length, 1); assert.equal(calls[0][0].attachmentId, id); assert.equal(calls[0][1], 'S'); assert.equal(button.children[0].src, 'data:image/png;base64,AAAA')
   const html = h.api.attachmentHtml({ attachmentId: id, name: '<image>.png' }, '图片', 'S')
-  assert.match(html, /data-chat-image-session="S"/); assert.match(html, /&lt;image&gt;/); assert.doesNotMatch(html, /data:.*base64,/)
+  assert.match(html, /data-chat-image-session="S"/); assert.match(html, /data-chat-image-ref="/); assert.match(html, /&lt;image&gt;/); assert.doesNotMatch(html, /data:.*base64,/)
+})
+
+test('attachment placeholders carry the full reference required by the modern attachment RPC', async () => {
+  const h = fixture(), id = 'sha256:' + 'a'.repeat(64)
+  const ref = { attachmentId: id, mediaType: 'image/jpeg', bytes: 204551, width: 1080, height: 2186, name: 'x.jpg' }
+  const html = h.api.attachmentHtml(ref, '图片', 'S')
+  assert.match(html.replace(/&quot;/g, '"'), /"mediaType":"image\/jpeg"/)
+  assert.match(html.replace(/&quot;/g, '"'), /"bytes":204551/)
+  const { button } = pathButton(); delete button.dataset.chatImagePath
+  Object.assign(button.dataset, { chatImageAttachment: id, chatImageRef: JSON.stringify(ref), chatImageSession: 'S' })
+  let received = null
+  h.api.configure({ resolveAttachment: async attachment => { received = attachment; return { attachment: ref, data: 'AAAA' } } })
+  h.api.hydrate({ querySelectorAll: selector => selector.includes('attachment') ? [button] : [] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(received.attachmentId, id)
+  assert.equal(received.mediaType, 'image/jpeg')
+  assert.equal(received.bytes, 204551)
+  assert.equal(received.width, 1080)
+  assert.equal(received.height, 2186)
+  assert.equal(received.name, 'x.jpg')
+  assert.equal(button.children[0].src, 'data:image/jpeg;base64,AAAA')
 })
 
 test('attachment images reject mismatched identities and unsupported content types', async () => {
@@ -208,7 +229,7 @@ test('both shells reject late attachment replies after switching session or host
     vm.runInContext(source.slice(start, end), context)
     const pending = context.chatImageAttachment('a'.repeat(64), 'S')
     valid = false; state.current = 'OTHER'; resolve({ data: 'AAAA' })
-    await assert.rejects(pending, /stale image/); assert.equal(calls[0][0], 'session.attachment'); assert.equal(calls[0][1].sessionId, 'S')
+    await assert.rejects(pending, /stale image/); assert.equal(calls[0][0], 'session.attachment'); assert.equal(calls[0][1].sessionId, 'S'); assert.equal(calls[0][1].attachment.attachmentId, 'a'.repeat(64))
     await assert.rejects(context.chatImageAttachment('a'.repeat(64), 'S'), /stale image/); assert.equal(calls.length, 1)
   }
 })
@@ -219,7 +240,7 @@ test('both shells render chat images as preview buttons and share the lightbox m
     assert.match(source, /class="chat-image" data-chat-image aria-label=/, file)
     assert.match(source, /data:.*mediaType.*base64/, file)
     assert.match(source, /function chatImageRequest\(pathValue\)/, file)
-    assert.match(source, /window\.DshImagePreview\?\.configure\?\.\(\{ resolvePath: chatImageRequest, resolveAttachment: chatImageAttachment \}\)/, file)
+    assert.match(source, /window\.DshImagePreview\?\.configure\?\.\(\{ resolvePath: chatImageRequest, resolveAttachment: chatImageAttachment, capture: captureChatImage(?:, save: saveChatImage)? \}\)/, file)
     assert.match(source, /window\.DshImagePreview\?\.hydrate\?\.\(\$\('history'\)\)/, file)
     assert.match(source, /imageLabel: t\('block\.image'\)/, file)
   }
@@ -239,5 +260,48 @@ test('both shells render chat images as preview buttons and share the lightbox m
   assert.match(css, /\.chat-image\.is-loading/)
   assert.match(css, /\.image-lightbox\.hidden \{ display:none; \}/)
   assert.match(css, /\.image-lightbox\.is-zoomed/)
+  // The lightbox must use the safe-area variable theme-vars.css actually defines.
+  assert.match(css, /\.image-lightbox-close[^\n]*var\(--dsr-safe-top, 0px\)/)
+  assert.doesNotMatch(css, /var\(--dsr-safe-t\b/)
   assert.match(read('public/app.js'), /window\.DshImagePreview\?\.isOpen\?\.\(\)/)
+})
+
+async function until(check){for(let i=0;i<150;i++){if(check())return;await new Promise(setImmediate)}assert.fail('image did not settle')}
+function persistent(h,db){
+  Object.assign(h.window,{Blob,atob,indexedDB:db.indexedDB})
+  vm.runInNewContext(read('public/image-cache.js'),{window:h.window,setTimeout,clearTimeout,Date,Map,Promise,JSON,Error})
+}
+test('persistent attachments skip the network after node reconstruction and release blob URLs',async()=>{
+  const db=require('./fixtures/image-indexeddb.cjs')(),h=fixture(),id='a'.repeat(64),revoked=[];let calls=0
+  persistent(h,db);h.window.URL.revokeObjectURL=url=>revoked.push(url)
+  h.api.configure({capture:()=>({scope:'credential-hash',valid:()=>true}),resolveAttachment:async()=>{calls++;return {attachment:{attachmentId:id,mediaType:'image/png'},data:'AAAA'}}})
+  for(let i=0;i<2;i++){
+    const {button}=pathButton();delete button.dataset.chatImagePath
+    Object.assign(button.dataset,{chatImageAttachment:id,chatImageSession:'S'})
+    h.api.hydrate({querySelectorAll:selector=>selector.includes('attachment')?[button]:[]})
+    await until(()=>button.dataset.chatImageLoaded)
+    assert.equal(button.children[0].src,'blob:image')
+  }
+  assert.equal(calls,1);assert.equal((await h.window.DshImageCache.stats()).count,1)
+  h.api.reset();assert.equal(revoked.length,2)
+})
+test('cached path images send validators and reuse the image body on 304',async()=>{
+  const requests=[],db=require('./fixtures/image-indexeddb.cjs')(),h=fixture('zh',async(url,options)=>{
+    requests.push(options)
+    return requests.length===1?{ok:true,status:200,blob:async()=>new Blob(['image'],{type:'image/png'}),headers:{get:key=>key==='etag'?'"etag-1"':null}}:{ok:false,status:304}
+  })
+  persistent(h,db);h.api.configure({capture:()=>({scope:'credential-hash',valid:()=>true}),resolvePath:()=>({url:'http://host/fs/file?path=x',headers:{authorization:'Bearer private'}})})
+  for(let i=0;i<2;i++){const {button}=pathButton();h.api.hydrate({querySelectorAll:()=>[button]});await until(()=>button.dataset.chatImageLoaded)}
+  assert.equal(requests.length,2);assert.equal(requests[1].headers['If-None-Match'],'"etag-1"')
+  assert.equal(requests[1].headers.authorization,'Bearer private');assert.equal((await h.window.DshImageCache.stats()).bytes,5)
+  assert.doesNotMatch(JSON.stringify([...db.rows.values()]),/Bearer private/)
+})
+test('an identity switch during a file-image body read never paints or persists the old image',async()=>{
+  let finish,valid=true,started=false
+  const db=require('./fixtures/image-indexeddb.cjs')(),h=fixture('zh',async()=>({ok:true,blob:()=>new Promise(resolve=>{finish=resolve;started=true})}))
+  persistent(h,db);h.api.configure({capture:()=>({scope:'old-credential',valid:()=>valid}),resolvePath:()=>({url:'http://host/fs/file?path=x'})})
+  const {button}=pathButton();h.api.hydrate({querySelectorAll:()=>[button]});await until(()=>started)
+  valid=false;finish(new Blob(['private'],{type:'image/png'}));await until(()=>db.rows.size===0)
+  await new Promise(setImmediate)
+  assert.equal(button.dataset.chatImageLoaded,undefined);assert.equal(db.rows.size,0)
 })

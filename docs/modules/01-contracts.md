@@ -44,6 +44,22 @@ dshremote://pair?token=<token>&server=<url-1>&server=<url-2>...
 
 ## 4. 服务器列表与持久化
 
+### Android 通知投递身份（0.8.2-rc.2）
+
+网关收集 `host/session-status`、`host/agent-error` 时，为帧顶层覆盖生成 `remoteEventId: <EVENT_STREAM_EPOCH>:host:<collector seq>`，同一帧在 WS 和 `/api/events.poll` 的 `event` 内保持一致；不使用上游 rpcId 推断投递身份。字段只作有界客户端去重，不参与鉴权；网关重启 epoch 更换。旧客户端忽略额外字段，新 Android 遇到旧网关无此字段时仅用 host 周期状态判定。只有 host 状态可建立运行周期，mux 会话日志的开始/结束不能再建立第二个周期。通知被系统拒绝时不记录已成功处理回执。
+
+
+### Android 局域网配对 v1（0.8.2-rc.1）
+
+- 默认关闭，仅主令牌可 `GET/POST /admin/api/lan`；POST `{enabled:true}` 要求独立设备密钥模式和非回环监听，返回 10 分钟有效的随机 80-bit 十六进制配对码，GET 不回读配对码。`{enabled:false}` 关闭发现并销毁挑战；重启亦失效。插件 `/remote/admin/api/lan` 经已有认证管理代理转发，不向普通手机设备开放管理能力。
+- UDP 8788：请求 `{type:'dsh-remote-discover',version:1,nonce:<32 hex>,padding:...}`，总长 256–512 字节。回复 `{type:'dsh-remote-host',version:1,nonce,instanceId,name,port}`，不包含 code/token，回复不长于请求。Android 只搜索当前 Wi-Fi IPv4 子网，从回复包源地址构造 URL；发现结果仍是不可信候选，必须验证配对码。
+- `POST /api/lan-pair` 不要求已有 Token，只接受真实 socket 来源为私网/回环、合法 Origin 与 JSON，忽略转发头。hello 为 `{step:'hello',instanceId,nonce,clientPublic}`，clientPublic/serverPublic 均为 P-256 DER SPKI 的标准 Base64。回复 `{challengeId,serverPublic,serverProof}`。
+- transcript 是 `dsh-lan-v1`、instanceId、challengeId、nonce、clientPublic、serverPublic 以 LF 拼接，无尾 LF。配对码去空白/分隔横线后大写，其 SHA-256 为 codeKey。serverProof/clientProof 分别为 HMAC-SHA256(codeKey, `server\n`/`client\n` + transcript)，小写 hex。Android 在发送 clientProof 前验证 serverProof。
+- finish 为 `{step:'finish',challengeId,proof:<clientProof>}`；挑战绑定来源 IP，30 秒有效且一次使用（失败亦消耗）。每来源最多 12 次 hello、最多 32 个待处理挑战、最多 128 个来源；10 次错误 proof 关闭整个窗口。输入长度有界，不把错误内容或密钥写入日志。
+- AES-256-GCM 密钥为 HMAC-SHA256(codeKey, UTF-8(`key\n` + transcript + `\n`) || ECDH sharedSecret)，12-byte 随机 IV，AAD 为 transcript，16-byte tag。结果 `{iv,ciphertext,tag}` 均为标准 Base64，明文仅 `{token,deviceId}`。成功创建可撤销的独立设备密钥后关闭配对窗口。不交付管理令牌、不自动启用独立设备密钥模式，不自动重试不确定的凭据兑换。
+- Android `NativeLan`：`search()`、`getState()`、`pair(hostId,code)`、`takePairResult()`、`cancel()`。hostId 必须来自当前搜索结果；成功凭据通过 take 一次消费，不进入发现状态。关闭/退后台递增 generation，晚到响应不能切换当前连接。
+
+
 手机端和桌面端共享 localStorage 的 `servers-v2`：
 
 ```json
@@ -73,7 +89,7 @@ dshremote://pair?token=<token>&server=<url-1>&server=<url-2>...
 | `/api/*` | DSH HTTP RPC 代理 | Bearer token；不得凭空发明 DSH RPC |
 | `/api/ws-ticket` | 短时 WS 凭证 | 新客户端优先使用；旧网关保留 token 回退 |
 | `/api/events.mux`、`/api/events.host` | 实时事件双通道 | downlink-only；客户端不发送应用层 ping |
-| `/api/events.poll` | WS 受阻时的增量轮询 | `kind` 为 `mux`/`host`，使用 `since` 序号 |
+| `/api/events.poll` | WS 受阻时的增量轮询 | `kind` 为 `mux`/`host`，使用 `since` 序号；可选 `pending=1` 返回仍待处理请求 |
 | `/fs/*` | 文件列表、预览、上传、下载 | Bearer token、根目录与符号链接隔离 |
 | `/handoff` | 跨端接续指针（单条记录） | Bearer token；GET/PUT/DELETE；7 天过期；只传指针不传消息内容 |
 | `/admin/api/*` | 管理状态、设备密钥、网关控制 | 主令牌；设备令牌只可访问指定控制路由 |
@@ -98,6 +114,8 @@ DSH RPC 通用请求形态：
 `session.prompt` 必须使用 `{ sessionId, mode: "queue", content: [{ type: "text", text }] }`；带图片时在 `content` 中加入图片块。斜杠命令走插件 `ctx.commands.execute`，不走 DSH API proxy 白名单。
 
 网关通过点号 RPC 与 generated slash RPC 双向适配 DSH 版本。在点号 RPC 返回 404/405/501 时，网关只对已知的无副作用或客户端既有 RPC 尝试对应的 slash RPC；成功后切换实时采集器。`/feedback` 只有 `includeDiagnostics: true` 时才把当前脱敏诊断快照交给收集器，客户端默认不勾选。
+
+普通 `/feedback` 正文上限为 20000 个 UTF-16 单元，投票编码上限仍为 2000，网关/配套收集器请求体上限为 256 KiB。收集器正文落盘后返回 `messageSha256`，网关核对已提供的摘要；旧服务明确拒绝长度/请求体时返回可辨识的 `collector-message-limit` / `collector-body-limit`，摘要不一致返回 `feedback-content-unconfirmed`，不裁剪或自动重发正文。轮询缓冲保留完整事件，按条数和总字节目标淘汰整条记录，与 WS 正文一致。详见[限制审计](../size-limits-and-chat-copy.md)。
 
 generated Remote 的 `api-session/activity(sessionId, updatedAt)` 统一转换为 `host/session-activity`；手机和桌面端用它增量更新列表排序，避免新版 DSH 按需会话读取时每次活动都全量拉取。Remote/legacy 请求失败的诊断只记录 RPC 名称、HTTP 状态与稳定错误码，不记录错误正文。
 
@@ -157,6 +175,8 @@ Web 轮询使用 mux/host 独立长请求（wait=25000）与 since 游标；4 �
 
 `/api/events.poll` 新增可选 `epoch` 参数及响应 `epoch/reset/baseline`。网关实例变化、序号回退或缓冲截断均可触发 reset；客户端清理旧游标，处理基线和新事件，重新同步会话。baseline 来自 collector 的当前会话及待处理请求重放记录，不是完整历史。移动 Web、桌面 Web、Android 后台和 HarmonyOS 轮询都读取该实例标识。WS 仍遵守仅下行协议，慢客户端积压超过上限后断开并按既有重连/轮询机制恢复。
 
+`/api/events.poll` 另增可选 `pending` 窄查询（`pending=1`）。响应新增 `pending` 数组，只含 collector 重放基线中仍待处理的 `approval/requested` 与 `question/requested` 记录；`since>0` 的增量轮询也能取到它们，用于补发此前未投递的提醒。`pending` 与 `since` 无关，首次/重置响应里可能与 `baseline` 重复，客户端必须按请求身份去重（Android 的 `seen:` tombstone 已保证同一请求只提醒一次）；resolved 事件在网关重放表里删除对应条目，不会复活。`pending=0` 或省略参数时响应不含该字段，其他取值返回 400 `bad-pending`。`pending` 不改变 `events`/`latestSeq`/`reset`/`baseline` 的既有语义，也不作为长轮询的唤醒条件（避免客户端拿同一快照忙轮询）。旧客户端完全兼容；旧网关忽略未知参数，新客户端退化为原来的“仅重置补发”行为。
+
 - 不把二维码、HTTP API、WS、文件传输和 DSH RPC 混成一个未经说明的“万能协议”。
 - 不因为 HTTP `/health` 返回 200 就声称实时链路健康。
 - 不在前端或插件内复制一套与 DSH Web 不一致的 RPC 字段。
@@ -177,7 +197,15 @@ Web 轮询使用 mux/host 独立长请求（wait=25000）与 since 游标；4 �
 - 是否需要同步 plugin public 副本？
 - 是否补了结构测试和至少一个真实/隔离流程测试？
 
-## 10. 未决事项
+## 10. 赞助三端与插件只读适配（2026-11-01 开发变更）
+
+- 赞助接收端：`/sponsor/api/applications` 创建编号，`/applications/:id` 以独立 Bearer 查询/提交；可复制的 `申请编号.随机凭证` 只用于恢复查询，不是中转密钥，不放入 URL。
+- 管理端：`/sponsor/api/admin/config` GET/POST 读写布尔 `accepting`，环境紧急暂停优先；`/admin/applications/:id/revoke` POST 接收非空 `note`，只撤销该申请当前服务月的资格。列表可含受限 `usage`（month、online、usedBytes/limitBytes/remainingBytes/resetsAt），不返回凭据。
+- 客户端：`/relay` 状态新增 `quotaPeriod: day|month`、`monthlyLimitBytes: number|null`、`fileTransfer: boolean`；旧响应缺字段仍兼容。文件限制由云端执行，界面说明不是授权依据。
+- 任务看板：原生 `taskBoard.snapshot()` 接受 schema 6/7，投影仍返回 Remote `schema:1`；不透传新增 provider 配置或电源控制，schema 8 等未知值返回 unsupported。
+- 团队：原生状态路由 404 返回 `available:false,code:endpoint-missing`，不把 404 当成卸载证据；原生 401/403 映射 host-denied。工作区成员边界不变。
+
+## 11. 未决事项
 
 - 当前二维码使用重复 `server` 参数；暂不改成 JSON/Base64 承载，以保持可读、兼容和低改动。
 - /handoff 已实现；旧客户端可忽略，旧网关无端点时消费者须静默降级。

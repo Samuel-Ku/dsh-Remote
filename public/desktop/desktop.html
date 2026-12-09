@@ -1,21 +1,33 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
+<meta name="dsh-remote-build" content="b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DSH Remote · 桌面</title>
-  <script>/* 首帧前应用皮肤 */ (function(){try{var t=localStorage.getItem('dshTheme');if(t!=='default'&&t!=='dark'&&t!=='light'&&t!=='neutral'&&t!=='mono'&&t!=='fish'){t='fish'}}catch(e){t='fish'}document.documentElement.setAttribute('data-theme',t)})()</script>
-  <link rel="stylesheet" href="../theme-vars.css">
-  <link rel="stylesheet" href="desktop.css">
-  <link rel="stylesheet" href="../plugin-center.css">
-  <link rel="stylesheet" href="../skills.css">
-  <link rel="stylesheet" href="../doctor.css">
-  <link rel="stylesheet" href="../extensions.css">
-  <link rel="stylesheet" href="../insights.css">
-  <link rel="stylesheet" href="../workflow.css">
-  <link rel="stylesheet" href="../relay-settings.css">
-  <link rel="stylesheet" href="../subagents.css">
-  <link rel="stylesheet" href="../skins/blue-fish/skin.css">
+  <script>/* 首帧前应用皮肤 */ (function(){try{var t=localStorage.getItem('dshTheme');if(t!=='default'&&t!=='dark'&&t!=='light'&&t!=='neutral'&&t!=='mono'&&t!=='fish'&&t!=='penguin'&&t!=='penguin-night'&&t!=='bocchi'&&t!=='nijika'&&t!=='ryo'&&t!=='kita'&&t!=='penguin-logistics'&&t!=='miku'){t='fish'}}catch(e){t='fish'}document.documentElement.setAttribute('data-theme',t)})()</script>
+  <link rel="stylesheet" href="../theme-vars.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="desktop.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../slash-suggestions.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../plugin-center.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skills.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../doctor.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../extensions.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../insights.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../workflow.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../relay-settings.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../subagents.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/blue-fish/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/penguin/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/bocchi/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/kessoku/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/nijika/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/ryo/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/kita/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/penguin-logistics/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../skins/miku/skin.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../theme-picker.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../host-state.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
 </head>
 <body>
   <div class="ds-app" id="ds-app">
@@ -60,41 +72,11 @@
           </div>
         </div>
         <button class="ds-nav-item" data-view="view-overview"><span class="ds-nav-ico">◌</span><span data-i18n="ds.overview">主页</span></button>
+        <button class="ds-nav-item" data-view="view-schedule"><span class="ds-nav-ico" aria-hidden="true">◷</span><span data-i18n="hostSchedule.title">自动化</span></button>
         <button class="ds-nav-item" data-view="view-files"><span class="ds-nav-ico">⇅</span><span data-i18n="ds.files">文件传输</span></button>
           <button class="ds-nav-item" data-view="view-plugins"><span class="ds-nav-ico" aria-hidden="true">▦</span><span data-i18n="ds.plugins">插件</span></button>
         <button class="ds-nav-item" data-view="view-settings"><span class="ds-nav-ico"><svg class="settings-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.09a2 2 0 0 1 1 1.73v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.51a2 2 0 0 1 1-1.73l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/></svg></span><span data-i18n="ds.settings">设置</span></button>
-        <div class="ds-feedback">
-          <button id="btn-feedback" class="ds-feedback-btn" aria-haspopup="menu" aria-expanded="false" data-i18n-title="ds.feedback" data-i18n-aria="ds.feedback">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H5l-1.5 2L4 20a8 8 0 0 1-1-4 8 8 0 0 1 18-4Z"/></svg>
-            <span data-i18n="ds.feedback">反馈</span>
-          </button>
-          <div id="feedback-menu" class="ds-feedback-menu hidden" role="menu" data-i18n-aria="ds.feedbackTitle">
-            <button class="ds-feedback-item" id="btn-doctor" role="menuitem">
-              <span class="ds-feedback-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 1 0 16 0 8 8 0 0 0-16 0Z"/><path d="m9 12 2 2 4-5"/><path d="M12 2v2M2 12h2M20 12h2M12 20v2"/></svg></span>
-              <span class="ds-feedback-body"><span class="ds-feedback-name" data-i18n="ds.feedbackDoctor">AI 排查问题</span><span class="ds-feedback-desc" data-i18n="ds.feedbackDoctorDesc">使用你的 DSH 和模型，只读诊断</span></span>
-            </button>
-            <button class="ds-feedback-item" id="btn-write-feedback" role="menuitem">
-              <span class="ds-feedback-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span>
-              <span class="ds-feedback-body"><span class="ds-feedback-name" data-i18n="ds.feedbackWrite">写反馈</span><span class="ds-feedback-desc" data-i18n="ds.feedbackWriteDesc">App 内直接提交</span></span>
-            </button>
-            <a class="ds-feedback-item" href="https://github.com/Blank-not-black/dsh-Remote/issues" target="_blank" rel="noopener" role="menuitem">
-              <span class="ds-feedback-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8.01 8.01 0 0 0 5.47 7.59c.4.08.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></span>
-              <span class="ds-feedback-body"><span class="ds-feedback-name">GitHub Issues</span><span class="ds-feedback-desc" data-i18n="ds.feedbackGithubDesc">反馈 bug / 提建议</span></span>
-            </a>
-            <a class="ds-feedback-item" href="https://gitee.com/Blankneverfails/dsh-Remote/issues" target="_blank" rel="noopener" role="menuitem">
-              <span class="ds-feedback-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="9" r="6"/><path d="M7.5 13.5 7 19a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l-.5-5.5"/><circle cx="10" cy="8.6" r=".5" fill="currentColor" stroke="none"/><circle cx="14" cy="8.6" r=".5" fill="currentColor" stroke="none"/><path d="M11 10.8c.6.5 1.4.5 2 0"/></svg></span>
-              <span class="ds-feedback-body"><span class="ds-feedback-name">Gitee 反馈</span><span class="ds-feedback-desc" data-i18n="ds.feedbackGiteeDesc">国内镜像，无需代理</span></span>
-            </a>
-            <a class="ds-feedback-item" href="https://space.bilibili.com/419009275/dynamic" target="_blank" rel="noopener" role="menuitem">
-              <span class="ds-feedback-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="6" width="17" height="11" rx="2"/><path d="M8.5 3.5v3M15.5 3.5v3"/><circle cx="9.2" cy="10.6" r=".5" fill="currentColor" stroke="none"/><circle cx="14.8" cy="10.6" r=".5" fill="currentColor" stroke="none"/><path d="M9.5 14c1.4 1 3.6 1 5 0"/></svg></span>
-              <span class="ds-feedback-body"><span class="ds-feedback-name">B站交流</span><span class="ds-feedback-desc" data-i18n="ds.feedbackBiliDesc">UP 动态页交流</span></span>
-            </a>
-            <button class="ds-feedback-item" id="btn-copy-link" role="menuitem">
-              <span class="ds-feedback-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="12" height="12" rx="2"/><path d="M16 8h3a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1v-3"/></svg></span>
-              <span class="ds-feedback-body"><span class="ds-feedback-name" data-i18n="ds.feedbackCopyLink">复制项目链接</span><span class="ds-feedback-desc" data-i18n="ds.feedbackCopyDesc">手动分享给朋友</span></span>
-            </button>
-          </div>
-        </div>
+
       </div>
     </aside>
     <button id="ds-sidebar-backdrop" class="ds-sidebar-backdrop hidden" type="button" data-i18n-aria="ds.close" aria-label="关闭菜单"></button>
@@ -121,7 +103,12 @@
         <div class="ds-top-right">
           <button id="btn-subagents" class="subagents-entry hidden" type="button" aria-haspopup="dialog" aria-controls="subagent-page" data-i18n="subagent.title">子代理</button>
         <button id="btn-session-more" class="ds-icon-btn" type="button" aria-haspopup="dialog" aria-controls="session-actions" data-i18n-aria="ds.sessionMore" aria-label="更多操作">⋯</button>
-          <span class="ds-conn" id="conn-badge" title="">●</span>
+          <div class="ext-shortcuts">
+            <button id="btn-plugin-shortcuts" class="ds-btn" type="button" aria-haspopup="menu" aria-controls="plugin-shortcuts-menu" aria-expanded="false" data-i18n="ds.plugins">插件</button>
+            <div id="plugin-shortcuts-menu" class="ext-shortcuts-menu hidden" role="menu" data-i18n-aria="ds.plugins"></div>
+          </div>
+          <button class="ds-conn" id="conn-badge" type="button" aria-describedby="conn-refresh-hint" data-i18n-title="ds.connRefresh" data-i18n-aria="ds.connRefresh">●</button>
+          <span id="conn-refresh-hint" class="ext-sr-only" data-i18n="ds.connRefresh">点击刷新连接与数据</span>
           <span class="ds-server" id="server-badge"></span>
         </div>
       </header>
@@ -179,24 +166,37 @@
 
         <!-- 会话详情 -->
         <section id="view-chat" class="ds-view">
-          <div id="session-cards" class="ds-session-cards"></div>
-          <div id="queue-dock" class="ds-queue-dock hidden" aria-live="polite"></div>
-          <section id="session-pending" class="ds-session-pending hidden" aria-live="polite"></section>
+          <section id="session-deck" class="session-deck">
+            <div id="session-deck-stage" class="session-deck-stage">
+              <div id="session-cards" class="ds-session-cards"></div>
+              <div id="queue-dock" class="ds-queue-dock hidden" aria-live="polite"></div>
+              <div class="session-attention">
+                <section id="session-pending" class="ds-session-pending hidden" aria-live="polite"></section>
+                <section id="file-inbox-session" class="file-inbox-session" aria-label="待接收文件" aria-live="polite" hidden></section>
+              </div>
+            </div>
+          </section>
           <div id="history-source" class="history-source" role="status" aria-live="polite"></div>
           <div class="ds-history-wrap"><div id="history" class="ds-history"></div><button id="btn-history-latest" class="history-latest hidden" type="button" data-i18n="ds.historyLatest">回到最新</button></div>
           <div class="ds-composer">
             <div id="composer-status" class="ds-composer-status hidden" role="status" aria-live="polite"><span class="ds-composer-status-dot" aria-hidden="true"></span><span id="composer-status-text" data-i18n="ds.composerRunning">运行中…</span></div>
-            <textarea id="composer" rows="1" data-i18n-placeholder="ds.composerPlaceholder" placeholder="输入消息…"></textarea>
+            <div id="composer-files" class="composer-files hidden" aria-live="polite"></div>
+            <input id="composer-file-input" class="hidden" type="file" multiple>
+            <div class="ds-composer-input">
+              <textarea id="composer" rows="1" data-i18n-placeholder="ds.composerPlaceholder" placeholder="输入消息…"></textarea>
+            </div>
             <div class="ds-composer-actions">
               <div class="ds-composer-left">
                 <div style="position:relative">
                   <button id="btn-cmd" class="ds-btn" data-i18n="ds.commands">指令</button>
                   <div id="cmd-menu" class="ds-group-menu hidden" style="width:280px; left:0; right:auto; top:auto; bottom:calc(100% + 8px)">
-                    <button class="ds-feedback-item" data-ds-cmd="/compact" data-i18n="ds.cmdCompact">/compact 压缩对话历史</button>
-                    <button class="ds-feedback-item" data-ds-cmd="/export" data-i18n="ds.cmdExport">/export 导出会话日志 ZIP</button>
-                    <button class="ds-feedback-item" data-ds-cmd="/feedback" data-i18n="ds.cmdFeedback">/feedback 反馈当前会话</button>
-                    <button class="ds-feedback-item" data-ds-cmd="/goal" data-i18n="ds.cmdGoal">/goal 设置/查看任务目标</button>
-                    <button class="ds-feedback-item" data-ds-cmd="/plan" data-i18n="ds.cmdPlan">/plan 进入/退出计划模式</button>
+                    <div id="desktop-command-list" style="display:contents">
+                      <button class="ds-action-item" data-ds-cmd="/compact" data-i18n="ds.cmdCompact">/compact 压缩对话历史</button>
+                      <button class="ds-action-item" data-ds-cmd="/export" data-i18n="ds.cmdExport">/export 导出会话日志 ZIP</button>
+                      <button class="ds-action-item" data-ds-cmd="/feedback" data-i18n="ds.cmdFeedback">/feedback 反馈当前会话</button>
+                      <button class="ds-action-item" data-ds-cmd="/goal" data-i18n="ds.cmdGoal">/goal 设置/查看任务目标</button>
+                      <button class="ds-action-item" data-ds-cmd="/plan" data-i18n="ds.cmdPlan">/plan 进入/退出计划模式</button>
+                    </div>
                     <div class="ds-cmd-section-title" data-i18n="perm.groupLabel">权限模式</div>
                     <div id="cmd-perm-inline" class="ds-cmd-perm-inline"></div>
                   </div>
@@ -211,6 +211,7 @@
                 </div>
               </div>
               <div class="ds-composer-right">
+                <button id="btn-chat-file" class="ds-btn hidden" type="button" data-i18n="ds.addFile">添加文件</button>
                 <button id="btn-cancel" class="ds-btn ds-stop-btn hidden" data-i18n="ds.sessionStop">停止本轮</button>
                 <button id="btn-send" class="ds-btn primary ds-send-btn" data-i18n-aria="ds.send" data-i18n-title="ds.send" aria-label="发送">↑</button>
               </div>
@@ -221,6 +222,7 @@
         <!-- 文件传输 -->
         <section id="view-files" class="ds-view hidden">
           <div class="ds-section-label" data-i18n="ds.files">文件传输</div>
+          <section id="file-inbox-files" class="file-inbox-files" aria-label="文件收件箱"></section>
           <div class="ds-fs-bar">
             <button id="fs-up" class="ds-btn" data-i18n="ds.fsUp">上级</button>
             <select id="fs-root" class="ds-fs-root hidden" data-i18n-aria="ds.fsRoot" aria-label="允许根目录"></select>
@@ -233,6 +235,7 @@
 
         <!-- 设置 -->
         <section id="view-plugins" class="ds-view hidden"><div id="desktop-plugin-page"></div></section>
+        <section id="view-schedule" class="ds-view hidden" aria-label="Schedule"></section>
         <section id="view-settings" class="ds-view hidden">
           <div class="ds-section-label" data-i18n="ds.settings">设置</div>
           <div id="settings-home">
@@ -313,7 +316,7 @@
               <div class="ds-setting-name" data-i18n="ds.groupTheme">皮肤</div>
             </div>
             <div class="ds-setting-row">
-              <div><div class="ds-setting-name" data-i18n="ds.themeTitle">皮肤</div><div class="ds-setting-desc" data-i18n="ds.themeDesc">六套皮肤</div></div>
+              <div><div class="ds-setting-name" data-i18n="ds.themeTitle">皮肤</div><div class="ds-setting-desc" data-i18n="ds.themeDesc">十四套皮肤</div></div>
               <button id="btn-theme" class="ds-btn">默认深空</button>
             </div>
           </div>
@@ -387,10 +390,11 @@
         <button id="btn-rename-session" class="ds-icon-btn hidden" data-i18n-title="ds.sessionRename" data-i18n-aria="ds.sessionRename" data-i18n="ds.sessionRename">✎</button>
           <button id="btn-insights" class="ds-icon-btn hidden" data-i18n-title="ds.insights" data-i18n-aria="ds.insights" data-i18n="ds.insights">上下文与费用</button>
 
-          <button id="btn-donate" class="ds-icon-btn" data-i18n-aria="ds.donate" data-i18n-title="ds.donate" data-i18n="ds.donate">赞赏支持</button>
+
 
           <button id="btn-stats-top" class="ds-icon-btn" data-i18n-aria="ds.stats" data-i18n-title="ds.stats" data-i18n="ds.stats">统计</button>
 
+    <button id="btn-plan-enter" class="hidden" type="button" disabled>进入计划模式</button>
     <button id="btn-session-info" type="button" data-i18n="ds.sessionDetails">会话详情</button>
         <button id="btn-archive-session" class="ds-btn hidden" data-i18n="ds.sessionArchive">归档</button>
   </dialog>
@@ -422,12 +426,14 @@
           <button class="ds-fb-chip" data-fb-type="suggestion" data-i18n="ds.feedbackTypeSuggestion">建议</button>
           <button class="ds-fb-chip" data-fb-type="other" data-i18n="ds.feedbackTypeOther">其他</button>
         </div>
-        <textarea id="fb-msg" class="ds-fb-textarea" rows="5" maxlength="2000" data-i18n-placeholder="ds.feedbackMessagePlaceholder" placeholder="请描述遇到的问题或建议（必填，≤2000 字）"></textarea>
+        <textarea id="fb-msg" class="ds-fb-textarea" rows="5" aria-describedby="fb-length" data-i18n-placeholder="ds.feedbackMessagePlaceholder" placeholder="请描述遇到的问题或建议（必填，最多 20000 字符）"></textarea>
+        <p id="fb-length" class="feedback-length" role="status" aria-live="polite"></p>
+        <button id="fb-copy-draft" type="button" class="ds-btn ds-fb-copy-draft">复制全文</button>
         <input id="fb-contact" class="ds-fb-input" maxlength="200" data-i18n-placeholder="ds.feedbackContactPlaceholder" placeholder="联系方式（可选）：邮箱 / 微信 / B站 ID">
-        <label class="ds-fb-diagnostics"><input id="fb-include-diagnostics" type="checkbox"> <span data-i18n="ds.feedbackIncludeDiagnostics">附带兼容性诊断日志（可选）</span><small data-i18n="ds.feedbackDiagnosticsPrivacy">仅上传网关/协议版本、接口失败摘要和实时链路状态；不包含令牌、Cookie、对话内容或文件路径。</small></label>
+        <label class="ds-fb-diagnostics"><input id="fb-include-diagnostics" type="checkbox"> <span data-i18n="ds.feedbackIncludeDiagnostics">附带客户端与网关诊断（可选）</span><small data-i18n="ds.feedbackDiagnosticsPrivacy">上传客户端操作与错误位置、存储占用、版本和网关链路状态；不含令牌、Cookie、对话正文、答案或完整路径。可在下方预览。</small></label>
         <label class="ds-fb-diagnostics"><input id="fb-include-crashes" type="checkbox"> <span data-i18n="ds.feedbackIncludeCrashes">附带崩溃日志摘要（可选）</span><small data-i18n="ds.feedbackCrashPrivacy">默认仅在本机记录。勾选后上传最近 3 条退出、重启和错误位置摘要，不含对话、密钥或完整路径。</small></label>
         <section class="client-diagnostics" aria-label="操作诊断日志">
-          <p data-log-label="privacy">操作日志仅保存在此设备，记录操作阶段、耗时、错误位置与连接状态。可复制或导出后自行反馈。</p>
+          <p data-log-label="privacy">操作日志默认保存在此设备。提交反馈时勾选诊断选项可附带脱敏日志，也可复制或导出。</p>
           <details id="fb-client-log-details"><summary data-log-label="details">查看操作诊断日志</summary><pre id="fb-client-log-preview"></pre></details>
           <div class="client-log-actions"><button id="fb-log-preview" type="button" data-log-label="refresh">刷新预览</button><button id="fb-log-copy" type="button" data-log-label="copy">复制日志</button><button id="fb-log-export" type="button" data-log-label="export">导出日志</button><button id="fb-log-clear" type="button" data-log-label="clear">清除日志</button></div>
           <p id="fb-client-log-status" role="status" aria-live="polite"></p>
@@ -524,6 +530,7 @@
   </div>
 
   <!-- 赞赏支持模态 -->
+
   <div id="modal-donate" class="ds-modal hidden" role="dialog" aria-modal="true">
     <div class="ds-modal-card">
       <div class="ds-modal-title" data-i18n="ds.donate">赞赏支持</div>
@@ -567,9 +574,12 @@
         'ds.attention': '需要你处理', 'ds.runtime': '运行指标', 'ds.recentActivity': '近期活动', 'ds.dshVersion': 'DSH 版本', 'ds.gatewayStatus': '网关状态', 'ds.activeSessions': '活跃会话', 'ds.connectionMode': '连接模式', 'ds.liveWs': '实时 WS', 'ds.poll': '降级轮询', 'ds.running': '运行中', 'ds.noReason': '无说明', 'ds.noActivity': '暂无后台活动', 'ds.noSessions': '暂无会话', 'ds.refreshOverview': '刷新总览', 'ds.pendingCount': '{n} 项待处理', 'ds.activeCount': '{n} 个活跃会话', 'ds.nothingPending': '暂无事项', 'ds.action.openSession': '打开最近会话', 'ds.action.newSession': '新建会话', 'ds.action.attention': '处理待办', 'ds.action.connect': '去设置连接', 'ds.action.refresh': '重新检查连接',
         'ds.sortLabel': '会话排序', 'ds.sortTime': '按时间', 'ds.sortWorkspace': '按工作区', 'ds.workspace': '工作区', 'ds.workspaceUnknown': '未指定工作区', 'ds.wbOrderSaved': '顺序已保存到当前设备',
         'ds.insights': '上下文与费用',
+        'ds.connRefresh': '点击刷新连接与数据',
         'ds.insightsContext': '上下文分析',
         'ds.insightsCost': '费用与额度',
         'ds.files': '文件传输', 'ds.plugins': '插件', 'ds.settings': '设置', 'ds.stats': '统计', 'ds.menu': '导航',
+        'slash.suggestions': '命令和技能', 'slash.command': '命令', 'slash.skill': '技能',
+        'ds.addFile': '添加文件', 'ds.fileSlashUnsupported': '带文件时不能发送斜杠命令', 'ds.fileUploadFailed': '上传文件失败：{msg}', 'ds.compressingImage': '正在压缩图片，请稍候',
         'ds.send': '发送', 'ds.composerPlaceholder': '输入消息，Enter 发送…', 'ds.composerRunning': '运行中…', 'ds.presets': '预设', 'ds.sessionRename': '重命名会话', 'ds.sessionRenameTitle': '重命名会话', 'ds.sessionRenamePlaceholder': '输入新的会话名称', 'ds.sessionRenameConfirm': '保存', 'ds.sessionRenameFailed': '重命名失败', 'ds.sessionRenameEmpty': '会话名称不能为空', 'ds.sessionRenamed': '会话名称已更新', 'ds.sessionArchive': '归档', 'ds.sessionArchiveConfirm': '归档这个会话？归档后可在“显示已归档”中打开。', 'ds.sessionArchived': '会话已归档', 'ds.sessionStop': '停止本轮', 'ds.sessionStopConfirm': '停止当前回合？排队中的消息不会被删除。', 'ds.sessionStopFailed': '停止失败', 'ds.sessionStopRequested': '已请求停止本轮', 'ds.sessionRecovering': '恢复会话中…', 'ds.sessionReady': '会话已恢复', 'ds.sessionRecoveryFailed': '会话恢复失败',
         'ds.commands': '指令',
         'ds.cmdCompact': '/compact 压缩对话历史', 'ds.cmdExport': '/export 导出会话日志 ZIP', 'ds.commandTimedOut': '命令执行超时，未作为普通消息发送', 'ds.exportStarted': '会话日志已开始下载，请在浏览器下载中查看', 'ds.exportFailed': '无法导出会话日志：{msg}', 'ds.compacting': '正在压缩对话 · 已用时 {elapsed}', 'ds.compactComplete': '对话压缩完成', 'ds.compactFailed': '对话压缩未完成：{msg}', 'ds.commandRunning': '正在执行 /{command} · 已用时 {elapsed}', 'ds.commandComplete': '/{command} 已完成', 'ds.commandFailed': '/{command} 未完成：{msg}',
@@ -604,18 +614,18 @@
         'ds.back': '‹ 返回', 'ds.emptyGroup': '暂无设置项',
         'ds.serversTitle': '服务器（分组）', 'ds.speedTest': '测速', 'ds.currentGroup': '当前组',
         'ds.addGroup': '+ 组', 'ds.addServer': '添加', 'ds.saveToken': '保存并连接', 'ds.tokenTitle': '访问令牌', 'ds.copyToken': '复制',
-        'ds.themeTitle': '皮肤', 'ds.themeDesc': '默认深空 / 落日 / 易北爱乐厅 / 草原孤塔 / 黑曜白 / 蓝色大肥鱼', 'ds.langTitle': '语言 / Language',
+        'ds.themeTitle': '皮肤', 'ds.themeDesc': '默认深空 / 落日 / 易北爱乐厅 / 草原孤塔 / 黑曜白 / 蓝色大肥鱼 / 企鹅女管·白昼 / 企鹅女管·极夜 / 波奇酱 / 伊地知虹夏 / 山田凉 / 喜多郁代 / 企鹅物流 / 初音未来', 'ds.langTitle': '语言 / Language',
         'ds.feedbackTitle': '反馈渠道', 'ds.feedbackDesc': 'GitHub / Gitee / B站：反馈 bug、提建议、唠嗑',
         'ds.feedback': '反馈', 'ds.feedbackGithubDesc': '反馈 bug / 提建议', 'ds.feedbackGiteeDesc': '国内镜像，无需代理',
         'ds.feedbackDoctor': 'AI 排查问题', 'ds.feedbackDoctorDesc': '使用你的 DSH 和模型，只读诊断',
         'ds.feedbackBiliDesc': 'UP 动态页交流', 'ds.feedbackCopyLink': '复制项目链接', 'ds.feedbackCopyDesc': '手动分享给朋友',
         'ds.feedbackCopied': '项目链接已复制', 'ds.feedbackCopyFailed': '复制失败，请手动复制',
-        'ds.feedbackWrite': '写反馈', 'ds.feedbackWriteDesc': 'App 内直接提交', 'ds.feedbackModalTitle': '写反馈', 'ds.feedbackIncludeDiagnostics': '附带兼容性诊断日志（可选）', 'ds.feedbackDiagnosticsPrivacy': '仅上传网关/协议版本、接口失败摘要和实时链路状态；不包含令牌、Cookie、对话内容或文件路径。', 'ds.feedbackIncludeCrashes': '附带崩溃日志摘要（可选）', 'ds.feedbackCrashPrivacy': '默认仅在本机记录。勾选后上传最近 3 条退出、重启和错误位置摘要，不含对话、密钥或完整路径。', 'ds.feedbackCrashPreview': '查看拟上传的日志摘要', 'ds.feedbackCrashLoading': '读取本机日志…', 'ds.feedbackCrashUnavailable': '当前网关暂时无法读取日志，请更新网关或稍后重试。',
+        'ds.feedbackWrite': '写反馈', 'ds.feedbackWriteDesc': 'App 内直接提交', 'ds.feedbackModalTitle': '写反馈', 'ds.feedbackIncludeDiagnostics': '附带客户端与网关诊断（可选）', 'ds.feedbackDiagnosticsPrivacy': '上传客户端操作与错误位置、存储占用、版本和网关链路状态；不含令牌、Cookie、对话正文、答案或完整路径。可在下方预览。', 'ds.feedbackIncludeCrashes': '附带崩溃日志摘要（可选）', 'ds.feedbackCrashPrivacy': '默认仅在本机记录。勾选后上传最近 3 条退出、重启和错误位置摘要，不含对话、密钥或完整路径。', 'ds.feedbackCrashPreview': '查看拟上传的日志摘要', 'ds.feedbackCrashLoading': '读取本机日志…', 'ds.feedbackCrashUnavailable': '当前网关暂时无法读取日志，请更新网关或稍后重试。',
         'ds.feedbackTypeBug': 'Bug', 'ds.feedbackTypeSuggestion': '建议', 'ds.feedbackTypeOther': '其他',
-        'ds.feedbackMessagePlaceholder': '请描述遇到的问题或建议（必填，≤2000 字）',
+        'ds.feedbackMessagePlaceholder': '请描述遇到的问题或建议（必填，最多 20000 字符）',
         'ds.feedbackContactPlaceholder': '联系方式（可选）：邮箱 / 微信 / B站 ID',
         'ds.feedbackCancel': '取消', 'ds.feedbackSubmit': '提交',
-        'ds.feedbackEmpty': '请填写描述内容', 'ds.feedbackTooLong': '描述不能超过 2000 字',
+        'ds.feedbackEmpty': '请填写描述内容', 'ds.feedbackTooLong': '描述不能超过 20000 字符，全文已保留',
         'ds.feedbackSubmitted': '已提交，感谢反馈',
         'ds.feedbackRateLimited': '提交太频繁，请 5 分钟后再试', 'ds.feedbackSubmitFailed': '提交失败：{msg}', 'ds.feedbackNetworkError': '网络错误',
         'ds.questionTitle': '回答问题', 'ds.ignore': '忽略', 'ds.submit': '提交',
@@ -624,8 +634,9 @@
         'ds.connPollTitle': '当前网络不支持实时推送，已降级为轮询（延迟数秒）',
         'ds.currentServer': '{group} · {url}', 'ds.origin': '当前页面',
         'ds.toastSent': '已发送', 'ds.toastCopied': '令牌已复制', 'ds.toastAuth': '令牌无效',
+        'ds.sendUnconfirmedSwitched': '连接已切换（原连接：{host}）。上次操作结果未确认，可能已生效；请核对会话，并可在首页“查看回执”中查询。',
         'ds.toastConnFailed': '连接失败', 'ds.toastOpFailed': '操作失败',
-        'ds.sessionsEmpty': '暂无会话', 'ds.loading': '加载中…',
+        'ds.pinnedSession': '已置顶', 'ds.searchSessions': '搜索会话', 'ds.manageWorkspaces': '管理工作区', 'ds.workspaceRenamePrompt': '输入新的工作区名称', 'ds.quoteSelection': '引用到输入框', 'ds.quoteAdded': '已加入待发送引用，可检查或移除', 'ds.turnDiffTitle': '显示交付物与文件改动', 'ds.turnDiffDesc': '在本机显示每个回合的交付物、改动文件和 Diff；默认关闭，关闭时不请求 Diff。', 'ds.sessionsEmpty': '暂无会话', 'ds.loading': '加载中…',
         'ds.historyRenderFailed': '部分记录显示失败，请重试',
         'ds.historyCached': '本地缓存', 'ds.historySyncing': '本地缓存 · 正在同步', 'ds.historySynced': '最新记录已同步', 'ds.historySaved': '最新记录 · 已缓存', 'ds.historyOffline': '本地记录 · 网络不可用', 'ds.historyEarlier': '加载更早的记录', 'ds.historyLoadingEarlier': '正在加载更早的记录…', 'ds.historyLatest': '回到最新', 'ds.historyCacheFailed': '已同步 · 本地缓存未保存', 'ds.historyLoading': '加载历史…', 'ds.historyEmpty': '暂无消息', 'ds.historyRetry': '重试',
         'ds.allow': '允许', 'ds.reject': '拒绝',
@@ -659,7 +670,7 @@
         'ds.groupsConfirmDelete': '删除组「{group}」？组内服务器将归入默认组。', 'ds.groupsDeleted': '组已删除',
         'ds.groupsDrawerOpen': '切换服务器组', 'ds.groupsDrawerClose': '关闭组列表', 'ds.groupsDrawerEyebrow': '快速切换', 'ds.groupsDrawerTitle': '切换服务器组', 'ds.groupsDrawerCurrent': '当前连接组',
         'ds.groupsDrawerManage': '管理服务器与组', 'ds.groupsDrawerManageDesc': '编辑、测速和调整组', 'ds.groupsServerCount': '{count} 台服务器',
-        'ds.theme.default': '默认深空', 'ds.theme.dark': '落日', 'ds.theme.light': '易北爱乐厅', 'ds.theme.neutral': '草原孤塔', 'ds.theme.mono': '黑曜白', 'ds.theme.fish': '蓝色大肥鱼',
+        'ds.theme.default': '默认深空', 'ds.theme.dark': '落日', 'ds.theme.light': '易北爱乐厅', 'ds.theme.neutral': '草原孤塔', 'ds.theme.mono': '黑曜白', 'ds.theme.fish': '蓝色大肥鱼', 'ds.theme.penguin': '企鹅女管·白昼', 'ds.theme.penguin-night': '企鹅女管·极夜', 'ds.theme.bocchi': '波奇酱', 'ds.theme.nijika': '伊地知虹夏', 'ds.theme.ryo': '山田凉', 'ds.theme.kita': '喜多郁代', 'ds.theme.penguin-logistics': '企鹅物流', 'ds.theme.miku': '初音未来',
         'ds.role.me': '我', 'ds.role.dsh': 'DSH', 'ds.toolDefault': '工具',
         'ds.eventSystemReminder': '系统提示',
         'ds.questionOptions': '选项', 'ds.questionCustom': '自定义回答',
@@ -681,6 +692,7 @@
         'session.migrationRequired': '请先在 DSH 中打开原会话完成迁移，然后刷新。',
         'subagent.title': '子代理', 'subagent.count': '子代理 · {n} 个', 'subagent.expand': '展开子代理', 'subagent.collapse': '收起子代理', 'subagent.diagnostic': '诊断项', 'subagent.running': '· 运行中', 'subagent.interrupt': '中断',
         'subagent.confirmInterrupt': '中断这个子代理当前回合？', 'subagent.interruptFailed': '中断失败', 'subagent.interruptSubmitted': '中断请求已提交',
+        'hostSchedule.title': '自动化',
         'queue.title': '排队消息', 'queue.steer': '插话', 'queue.steerUnavailable': '仅运行中可插话', 'queue.steerSubmitted': '插话请求已提交', 'queue.steerFailed': '插话失败：{msg}', 'queue.image': '图片消息',
         'models.loading': '模型加载中…', 'models.loadFailed': '模型列表加载失败：{msg}', 'models.unavailable': '不可用', 'models.none': '没有可用模型',
         'models.switchFailed': '切换模型失败', 'models.switched': '已切换模型：{model}',
@@ -696,9 +708,12 @@
         'ds.attention': 'Needs attention', 'ds.runtime': 'Runtime metrics', 'ds.recentActivity': 'Recent activity', 'ds.dshVersion': 'DSH version', 'ds.gatewayStatus': 'Gateway status', 'ds.activeSessions': 'Active sessions', 'ds.connectionMode': 'Connection mode', 'ds.liveWs': 'Live WS', 'ds.poll': 'Degraded polling', 'ds.running': 'Running', 'ds.noReason': 'No reason given', 'ds.noActivity': 'No background activity', 'ds.noSessions': 'No sessions yet', 'ds.refreshOverview': 'Refresh overview', 'ds.pendingCount': '{n} pending', 'ds.activeCount': '{n} active sessions', 'ds.nothingPending': 'Nothing pending', 'ds.action.openSession': 'Open recent session', 'ds.action.newSession': 'New session', 'ds.action.attention': 'Review pending', 'ds.action.connect': 'Set up connection', 'ds.action.refresh': 'Check connection',
         'ds.sortLabel': 'Session sort', 'ds.sortTime': 'By time', 'ds.sortWorkspace': 'By workspace', 'ds.workspace': 'Workspace', 'ds.workspaceUnknown': 'No workspace', 'ds.wbOrderSaved': 'Order saved on this device',
         'ds.insights': 'Context & costs',
+        'ds.connRefresh': 'Click to refresh connection and data',
         'ds.insightsContext': 'Context analysis',
         'ds.insightsCost': 'Cost & quotas',
         'ds.files': 'Files', 'ds.plugins': 'Plugins', 'ds.settings': 'Settings', 'ds.stats': 'Stats', 'ds.menu': 'Menu',
+        'slash.suggestions': 'Commands and skills', 'slash.command': 'Command', 'slash.skill': 'Skill',
+        'ds.addFile': 'Add file', 'ds.fileSlashUnsupported': 'Slash commands cannot include files', 'ds.fileUploadFailed': 'File upload failed: {msg}', 'ds.compressingImage': 'Compressing image. Please wait.',
         'ds.send': 'Send', 'ds.composerPlaceholder': 'Type a message, Enter to send…', 'ds.composerRunning': 'Running…', 'ds.presets': 'Presets', 'ds.sessionRename': 'Rename session', 'ds.sessionRenameTitle': 'Rename session', 'ds.sessionRenamePlaceholder': 'Enter a new session name', 'ds.sessionRenameConfirm': 'Save', 'ds.sessionRenameFailed': 'Rename failed', 'ds.sessionRenameEmpty': 'Session name cannot be empty', 'ds.sessionRenamed': 'Session name updated', 'ds.sessionArchive': 'Archive', 'ds.sessionArchiveConfirm': 'Archive this session? You can open it from “Show archived”.', 'ds.sessionArchived': 'Session archived', 'ds.sessionStop': 'Stop turn', 'ds.sessionStopConfirm': 'Stop the current turn? Queued messages will be kept.', 'ds.sessionStopFailed': 'Stop failed', 'ds.sessionStopRequested': 'Stop requested', 'ds.sessionRecovering': 'Restoring session…', 'ds.sessionReady': 'Session ready', 'ds.sessionRecoveryFailed': 'Session restore failed',
         'ds.commands': 'Commands',
         'ds.cmdCompact': '/compact Compress conversation history', 'ds.cmdExport': '/export Export session log ZIP', 'ds.commandTimedOut': 'Command timed out and was not sent as a chat message', 'ds.exportStarted': 'Session log download started; check your browser downloads', 'ds.exportFailed': 'Could not export session log: {msg}', 'ds.compacting': 'Compressing conversation · {elapsed} elapsed', 'ds.compactComplete': 'Conversation compression complete', 'ds.compactFailed': 'Conversation compression did not finish: {msg}', 'ds.commandRunning': 'Running /{command} · {elapsed} elapsed', 'ds.commandComplete': '/{command} complete', 'ds.commandFailed': '/{command} did not finish: {msg}',
@@ -732,19 +747,19 @@
         'ds.back': '‹ Back', 'ds.emptyGroup': 'No settings here',
         'ds.serversTitle': 'Servers (groups)', 'ds.speedTest': 'Test', 'ds.currentGroup': 'Current group',
         'ds.addGroup': '+ Group', 'ds.addServer': 'Add', 'ds.saveToken': 'Save and connect', 'ds.tokenTitle': 'Access token', 'ds.copyToken': 'Copy',
-        'ds.themeTitle': 'Theme', 'ds.themeDesc': 'Deep Space / Sunset / Elbphilharmonie / Prairie Tower / Monochrome / Blue Fat Fish', 'ds.langTitle': 'Language',
+        'ds.themeTitle': 'Theme', 'ds.themeDesc': 'Deep Space / Sunset / Elbphilharmonie / Prairie Tower / Monochrome / Blue Fat Fish / Penguin Admin Day / Penguin Admin Night / Bocchi / Nijika / Ryo / Kita / Penguin Logistics / Hatsune Miku', 'ds.langTitle': 'Language',
         'ds.feedbackTitle': 'Feedback', 'ds.feedbackDesc': 'GitHub / Gitee / Bilibili: report bugs, suggest features, or just chat',
         'ds.feedback': 'Feedback', 'ds.feedbackGithubDesc': 'Report bugs · suggest features', 'ds.feedbackGiteeDesc': 'Mirror in China, no proxy needed',
         'ds.feedbackDoctor': 'AI diagnosis', 'ds.feedbackDoctorDesc': 'Read-only diagnosis with your own DSH and model',
         'ds.feedbackBiliDesc': 'Chat on the UP\'s Bilibili page', 'ds.feedbackCopyLink': 'Copy project link', 'ds.feedbackCopyDesc': 'Share it manually',
         'ds.feedbackCopied': 'Project link copied', 'ds.feedbackCopyFailed': 'Copy failed, copy manually',
         'ds.contributors': 'Contributors', 'ds.contributorsThanks': 'Thank you to everyone who helps make DSH Remote better.', 'ds.contributorsAll': 'View all contributions ↗',
-        'ds.feedbackWrite': 'Write feedback', 'ds.feedbackWriteDesc': 'Submit from the app', 'ds.feedbackModalTitle': 'Write feedback', 'ds.feedbackIncludeDiagnostics': 'Include compatibility diagnostics (optional)', 'ds.feedbackDiagnosticsPrivacy': 'Uploads only gateway/protocol versions, interface failure summaries, and realtime status; no token, cookie, conversation content, or file path.', 'ds.feedbackIncludeCrashes': 'Include crash summary (optional)', 'ds.feedbackCrashPrivacy': 'Recorded locally by default. Opt in to upload up to 3 recent exit, restart and error-location records. No conversations, credentials or full paths.', 'ds.feedbackCrashPreview': 'Preview the log summary to upload', 'ds.feedbackCrashLoading': 'Reading local logs…', 'ds.feedbackCrashUnavailable': 'Logs are unavailable. Update the gateway or try again later.',
+        'ds.feedbackWrite': 'Write feedback', 'ds.feedbackWriteDesc': 'Submit from the app', 'ds.feedbackModalTitle': 'Write feedback', 'ds.feedbackIncludeDiagnostics': 'Include client and gateway diagnostics (optional)', 'ds.feedbackDiagnosticsPrivacy': 'Uploads operation stages, error locations, storage sizes, versions and gateway status. No credentials, conversation bodies, answers or full paths. Preview below.', 'ds.feedbackIncludeCrashes': 'Include crash summary (optional)', 'ds.feedbackCrashPrivacy': 'Recorded locally by default. Opt in to upload up to 3 recent exit, restart and error-location records. No conversations, credentials or full paths.', 'ds.feedbackCrashPreview': 'Preview the log summary to upload', 'ds.feedbackCrashLoading': 'Reading local logs…', 'ds.feedbackCrashUnavailable': 'Logs are unavailable. Update the gateway or try again later.',
         'ds.feedbackTypeBug': 'Bug', 'ds.feedbackTypeSuggestion': 'Suggestion', 'ds.feedbackTypeOther': 'Other',
-        'ds.feedbackMessagePlaceholder': 'Describe the bug or suggestion (required, ≤2000 chars)',
+        'ds.feedbackMessagePlaceholder': 'Describe the bug or suggestion (required, up to 20000 characters)',
         'ds.feedbackContactPlaceholder': 'Contact (optional): email / WeChat / Bilibili ID',
         'ds.feedbackCancel': 'Cancel', 'ds.feedbackSubmit': 'Submit',
-        'ds.feedbackEmpty': 'Please fill in the description', 'ds.feedbackTooLong': 'Description must be ≤2000 characters',
+        'ds.feedbackEmpty': 'Please fill in the description', 'ds.feedbackTooLong': 'Description must be within 20000 characters; your text is preserved',
         'ds.feedbackSubmitted': 'Submitted — thanks!',
         'ds.feedbackRateLimited': 'Too frequent, try again in 5 minutes', 'ds.feedbackSubmitFailed': 'Submit failed: {msg}', 'ds.feedbackNetworkError': 'Network error',
         'ds.questionTitle': 'Answer question', 'ds.ignore': 'Ignore', 'ds.submit': 'Submit',
@@ -753,8 +768,9 @@
         'ds.connPollTitle': 'Realtime push is unavailable on this network; degraded to polling (a few seconds delay)',
         'ds.currentServer': '{group} · {url}', 'ds.origin': 'this page',
         'ds.toastSent': 'Sent', 'ds.toastCopied': 'Token copied', 'ds.toastAuth': 'Invalid token',
+        'ds.sendUnconfirmedSwitched': 'The connection changed (previous host: {host}). The last operation is unconfirmed and may have been applied. Check the conversation or open “Check receipts” on Home.',
         'ds.toastConnFailed': 'Connection failed', 'ds.toastOpFailed': 'Operation failed',
-        'ds.sessionsEmpty': 'No sessions', 'ds.loading': 'Loading…',
+        'ds.pinnedSession': 'Pinned', 'ds.searchSessions': 'Search chats', 'ds.manageWorkspaces': 'Manage workspaces', 'ds.workspaceRenamePrompt': 'Enter a new workspace name', 'ds.quoteSelection': 'Quote in composer', 'ds.quoteAdded': 'Added to pending quotes; review or remove before sending', 'ds.turnDiffTitle': 'Show deliverables and file changes', 'ds.turnDiffDesc': 'Show each turn’s deliverables, changed files and diffs on this client. Off by default; no diff is requested while off.', 'ds.sessionsEmpty': 'No sessions', 'ds.loading': 'Loading…',
         'ds.historyRenderFailed': 'Some records could not be displayed. Retry.',
         'ds.historyCached': 'Local cache', 'ds.historySyncing': 'Local cache · Syncing', 'ds.historySynced': 'Latest history synced', 'ds.historySaved': 'Latest history · Cached', 'ds.historyOffline': 'Local history · Offline', 'ds.historyEarlier': 'Load earlier history', 'ds.historyLoadingEarlier': 'Loading earlier history…', 'ds.historyLatest': 'Jump to latest', 'ds.historyCacheFailed': 'Synced · Cache could not be saved', 'ds.historyLoading': 'Loading history…', 'ds.historyEmpty': 'No messages yet', 'ds.historyRetry': 'Retry',
         'ds.allow': 'Allow', 'ds.reject': 'Reject',
@@ -788,7 +804,7 @@
         'ds.groupsConfirmDelete': 'Delete group "{group}"? Its servers move to the default group.', 'ds.groupsDeleted': 'Group deleted',
         'ds.groupsDrawerOpen': 'Switch server group', 'ds.groupsDrawerClose': 'Close group list', 'ds.groupsDrawerEyebrow': 'QUICK SWITCH', 'ds.groupsDrawerTitle': 'Switch server group', 'ds.groupsDrawerCurrent': 'Current connection group',
         'ds.groupsDrawerManage': 'Manage servers and groups', 'ds.groupsDrawerManageDesc': 'Edit, test, and organize groups', 'ds.groupsServerCount': '{count} servers',
-        'ds.theme.default': 'Deep Space', 'ds.theme.dark': 'Sunset', 'ds.theme.light': 'Elbphilharmonie', 'ds.theme.neutral': 'Prairie Tower', 'ds.theme.mono': 'Monochrome', 'ds.theme.fish': 'Blue Fat Fish',
+        'ds.theme.default': 'Deep Space', 'ds.theme.dark': 'Sunset', 'ds.theme.light': 'Elbphilharmonie', 'ds.theme.neutral': 'Prairie Tower', 'ds.theme.mono': 'Monochrome', 'ds.theme.fish': 'Blue Fat Fish', 'ds.theme.penguin': 'Penguin Admin Day', 'ds.theme.penguin-night': 'Penguin Admin Night', 'ds.theme.bocchi': 'Bocchi', 'ds.theme.nijika': 'Nijika', 'ds.theme.ryo': 'Ryo', 'ds.theme.kita': 'Kita', 'ds.theme.penguin-logistics': 'Penguin Logistics', 'ds.theme.miku': 'Hatsune Miku',
         'ds.role.me': 'Me', 'ds.role.dsh': 'DSH', 'ds.toolDefault': 'tool',
         'ds.eventSystemReminder': 'System reminder',
         'ds.questionOptions': 'Options', 'ds.questionCustom': 'Custom answer',
@@ -810,6 +826,7 @@
         'session.migrationRequired': 'Open the source session in DSH to complete migration, then refresh.',
         'subagent.title': 'Subagents', 'subagent.count': 'Subagents · {n}', 'subagent.expand': 'Expand subagents', 'subagent.collapse': 'Collapse subagents', 'subagent.diagnostic': 'Diagnostic', 'subagent.running': '· running', 'subagent.interrupt': 'Interrupt',
         'subagent.confirmInterrupt': 'Interrupt this subagent\'s current turn?', 'subagent.interruptFailed': 'Interrupt failed', 'subagent.interruptSubmitted': 'Interrupt requested',
+        'hostSchedule.title': 'Automations',
         'queue.title': 'Queued messages', 'queue.steer': 'Interject', 'queue.steerUnavailable': 'Only available while running', 'queue.steerSubmitted': 'Interjection requested', 'queue.steerFailed': 'Interjection failed: {msg}', 'queue.image': 'Image message',
         'models.loading': 'Loading models…', 'models.loadFailed': 'Failed to load models: {msg}', 'models.unavailable': 'unavailable', 'models.none': 'No models available',
         'models.switchFailed': 'Model switch failed', 'models.switched': 'Switched model: {model}',
@@ -827,37 +844,64 @@
     </div>
     <div class="image-lightbox-hint" data-image-lightbox-hint>双击放大 · 点空白处关闭</div>
   </div>
-  <script src="i18n.js"></script>
-  <link rel="stylesheet" href="../genui.css">
-  <script src="../genui.js"></script>
-  <script src="../chat-files.js"></script>
-  <script src="../md.js"></script>
-  <script src="../vendor/gsap/gsap.min.js"></script>
-  <script src="../motion.js"></script>
-  <script type="module" src="../morphicons-init.js"></script>
-  <script src="../plugin-center.js"></script>
-  <script src="../skills.js"></script>
-  <script src="../insights.js"></script>
-  <script src="../teams.js"></script>
-  <script src="../task-board.js"></script>
-  <script src="../extensions.js"></script>
-  <script src="../sha256.js"></script>
-  <script src="../diagnostics.js"></script>
-  <script src="../doctor.js"></script>
-  <script src="../history.js"></script>
-  <script src="../activity.js"></script>
-  <script src="../turn-results.js"></script>
-  <script src="../image-preview.js"></script>
-  <script src="../link-check.js"></script>
-  <script src="../network.js"></script>
-  <script src="../operations.js"></script>
-  <script src="../workflow.js"></script>
-  <script src="../relay-settings.js"></script>
-  <script src="../subagents.js"></script>
-  <script src="../session-presets.js"></script>
-  <script src="../permission-presets.js"></script>
-  <script src="../approval-records.js"></script>
-  <script src="../doctor-entry.js"></script>
-  <script src="desktop.js"></script>
+  <script src="i18n.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <link rel="stylesheet" href="../genui.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <script src="../genui.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../chat-files.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../md.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../vendor/gsap/gsap.min.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../motion.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script type="module" src="../morphicons-init.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../plugin-center.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../skills.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../insights.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../teams.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../task-board.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../extensions.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../sha256.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../diagnostics.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../doctor.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../history.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../session-cache.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../activity.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../turn-results.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../image-cache.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../chat-copy.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../image-preview.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../link-check.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../network.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../operations.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../host-queue.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../host-schedule.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../workflow.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../sponsor-entry.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../e2ee-config.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../relay-devices.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../relay-settings.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../subagents.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../session-presets.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../permission-presets.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../approval-records.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../approval-summary.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../doctor-entry.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <link rel="stylesheet" href="../file-inbox.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <script src="../file-inbox.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <link rel="stylesheet" href="../session-deck.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <script src="../session-deck.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <link rel="stylesheet" href="../composer-tools.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../session-search.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../session-management.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../plan-review.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../turn-diff.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <link rel="stylesheet" href="../bc-integration.css?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e">
+  <script src="../composer-tools.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../session-search.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../session-management.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../plan-review.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../turn-diff.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../theme.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../cache-upgrade.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="../slash-suggestions.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
+  <script src="desktop.js?dsr-build=b1e39dd250d4929d62f2b9ed8baa488b05a53747390cfa850b002fa46f23593e"></script>
 </body>
 </html>

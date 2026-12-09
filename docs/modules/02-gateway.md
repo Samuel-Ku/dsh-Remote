@@ -18,6 +18,7 @@
 | --- | --- |
 | `gateway.js` 顶部配置 | 端口、上游、token、CORS、WS 超时、文件根和公告源 |
 | token/device 区域 | 共享 token、独立设备密钥、设备识别和踢下线 |
+| `lib/lan-pairing.cjs` → 内嵌 LAN factory | 主动开放的 UDP 发现、双向配对码握手、一次性加密设备凭据兑换；`scripts/embed-lan.mjs` 生成，仍为单文件网关 |
 | DSH control 区域 | 服务状态、启动/重启异步操作和证据 |
 | event collector 区域 | mux/host 上游 WS、内存事件缓冲、广播和轮询 |
 | static/API/admin 区域 | 静态资源、DSH RPC、管理、健康、反馈和公告 |
@@ -48,7 +49,11 @@
 
 所有请求会记录设备类型、client ID、IP、最后活跃时间和通道；设备密钥状态持久化到 `device-keys.json`，轮换/退出会主动断开受影响连接。
 
+0.8.2-rc.1 提供默认关闭的限时局域网配对。管理页须先启用独立设备密钥，再主动开放 10 分钟发现；不持久化配对码或开放状态。管理接口 `/admin/api/lan` 只认主令牌，手机兑换接口 `/api/lan-pair` 只认一次性挑战证明，并限制真实私网来源、Origin、报文大小、次数与有效期。配对仅交付可撤销的设备密钥，主令牌轮换或关闭设备密钥模式同时关闭窗口。UDP 8788 只回复带随机 nonce 的有界查询；不修改防火墙。完整字段与加密域分隔见 [局域网配对 v1](01-contracts.md)。`DSH_REMOTE_DISCOVERY_PORT` 仅用于隔离测试；当前 Android 搜索固定 UDP 8788。
+
 ### 实时事件
+
+0.8.2-rc.2 的 host 运行状态与错误帧携带网关生成的 `remoteEventId`，与 collector epoch/序号绑定；WS 广播与 poll 缓冲使用同一份值，用于 Android 前后台去重。上游相同 rpcId 的不同事件仍有不同投递身份，详见 [跨模块契约](01-contracts.md)。
 
 `startEventCollector('mux'|'host')` 在网关启动时连接 DSH。连接阶段的 `error`、`close`、超时和构造异常通过幂等收口统一安排退避重连，避免旧连接事件影响新连接。
 
@@ -67,6 +72,10 @@ Windows CLI 中的插件会将经过 profile 检查的 Node 路径、原始启�
 为避免插件升级删除旧目录，开启时保存独立网关与静态资源副本及可信启动配置到 `~/.dsh-remote/autostart/`；新网关启动时只刷新已登记的自启。PowerShell 隐藏运行 `--supervise`，从私有 JSON 恢复端口、上游、认证及中转等配置，过滤 IPC/监督状态与 `NODE_OPTIONS`。Electron 运行时使用 `ELECTRON_RUN_AS_NODE`。登录只启动网关；需完成用户登录、配置中转和有效 DSH 启动信息后，才能通过公网启动 DSH。服务模式仍要求对应服务存在且网关用户有控制权限，可通过 `DSH_REMOTE_WINDOWS_SC` 指定 `sc.exe` 路径。
 
 `pushEvent()` 写入带 `seq` 的环形缓冲，同时更新重放基线、广播 WS 客户端并唤醒长轮询。`/health` 将 HTTP 上游探测与 `events.mux/host` 分开表达：网关活着不等于实时就绪。
+
+`/api/events.poll?pending=1` 从 `collectorReplay` 里筛出仍待处理的 `approval/requested` 与 `question/requested`，作为独立 `pending` 数组随正常响应下发：首次/重置的 baseline、有增量事件的即时响应，或长轮询超时。`approval/resolved`、`question/resolved` 在 `rememberCollectorReplay()` 中已删除对应条目，所以 resolved 不会复活。`pending` 不参与唤醒和立即返回判定，否则客户端会在空长轮询上用同一份快照忙轮询；非法取值返回 400 `bad-pending`，省略或 `pending=0` 时响应形状与旧版一致。
+
+事件缓冲按完整事件回收，默认每通道 1000 条/8 MiB 总量目标；`GATEWAY_EVENT_BUFFER_MAX_BYTES` 可设 64 KiB–64 MiB。始终保留最近一条完整事件，即使该单条超过目标；不再把部分字符串截为 16 KiB 或数组截为 200 项。RPC 请求体仍限 4 MiB，超限后停止保留数据并返回 413；公告响应 512 KiB 上限在流式读取时执行。普通反馈正文和请求体的跨层限制见[契约说明](01-contracts.md)。
 
 从 0.7.4-rc.1 起，上游与生命周期状态在后台约每 5 秒刷新，并合并并发探测。`/health` 和 `/admin/api/state` 使用快照，不等待 PowerShell；冷启动的普通健康请求最多等待 100ms，`/health?probe=live` 不等待上游且保留完整协议元数据。`upstreamCheckedAt` 标明上次完成时间，`upstreamChecking` 标明探测是否仍在进行。测速、首页网关存活判断和插件自愈使用存活探测；真正执行启动或重启前仍实时核验进程身份。Desktop 端口归属只计入目标本地地址和相关通配地址上的监听者，`disabled` 同时关闭 Desktop 后台崩溃事件探测；正常退出后未找到崩溃证据的日志探测最多持续两分钟。
 
@@ -150,6 +159,8 @@ Supervisor 互斥由系统 IPC 持有：Windows 使用命名管道，Linux 的 N
 
 ## 8. 测试与验收
 
+2026-11-01 开发变更：内嵌 `relay/host.cjs` 的状态公开月额度周期和文件传输限制，兼容旧每日档；云端 broker 的赞助管理读取受限月流量及在线状态。具体三端契约和启用边界见[赞助试运营](../relay-sponsorship-pilot.md)。网关仍通过 `scripts/embed-relay.mjs` 内嵌宿主代码，不引入运行时文件依赖。
+
 - `tests/gateway.test.js`：网关 HTTP、文件、公告、事件轮询、WS 活性和恢复。
 - `tests/device-keys.test.js`：设备密钥持久化与生命周期。
 - `tests/stats.test.js`：统计聚合、价格和幂等游标。
@@ -165,6 +176,8 @@ Supervisor 互斥由系统 IPC 持有：Windows 使用命名管道，Linux 的 N
 - 修改后是否同步 `gateway.cjs` 并检查 `cmp`？
 
 ## 10. 未决事项
+
+试验性端到端中转在新开通主机上默认提供能力；已有配置可通过本地主机管理页或 `DSH_REMOTE_RELAY_E2EE=1` 迁移。内置主机 TLS 身份和无额外监听端口的解密端点，原局域网入口保持不变。Android 新配对默认开启，用户按主机确认风险后可关闭内层加密，仍保留 HTTPS、路由鉴权、网关鉴权及套餐限制；失败不自动降级。2026-11-02 云端 broker 已部署支持，并在指定主机与 Android 模拟器上通过真实公网 HTTP、双 WebSocket 和设备撤销验证；其他主机没有强制迁移，物理手机切网/熄屏、鸿蒙及独立安全审计仍未验收。密钥、流量口径与验收边界见[接入说明](../relay-e2ee-integration.md)。
 
 - 统计价格表当前为 v1 固定代码，未来可配置化，但需单独设计迁移和费用口径。
 

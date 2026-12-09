@@ -4,11 +4,13 @@
   let config, sheet, connectionButton, attention, operationList
   let receiptIdentity=''
   let approvalRecordHome
+  let cacheSummary,cacheReading=false,cacheReadAt=0,cacheLanguage=''
   const $ = id => document.getElementById(id)
   const label = (zh,en) => root.I18N?.lang === 'en' ? en : zh
   function element(tag,cls,text) { const el=document.createElement(tag);if(cls)el.className=cls;if(text)el.textContent=text;return el }
   function icon(name) {
-    const paths={host:'M3 4h18v12H3zM8 21h8m-4-5v5',plugins:'M9 3h6v6h6v6h-6v6H9v-6H3V9h6z',
+    const paths={host:'M3 4h18v12H3zM8 21h8m-4-5v5',plugins:'M9 3h6v6h6v6h-6v6H9v-6H3V9h6z',schedule:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2',
+      relay:'M6 18a4 4 0 1 1 .4-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9H6Z',
       receipts:'M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6m-6 4h6',general:'M12 3v3m0 12v3M3 12h3m12 0h3M6 6l2 2m8 8 2 2M6 18l2-2M16 8l2-2M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
       model:'m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5',notify:'M6 9a6 6 0 0 1 12 0c0 7 3 7 3 8H3c0-1 3-1 3-8m4 12h4',about:'M12 11v6m0-10v.1M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0'}
     const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
@@ -49,7 +51,7 @@
     const content=element('div'),pending=element('section'),receipts=element('section'),records=element('section')
     pending.append(element('h3','',label('待审批与待回答','Approvals and questions')))
     receipts.append(element('h3','',label('操作回执','Operation receipts')),
-      element('p','workflow-muted',label('回执用于查询网络中断后尚未确认的操作结果。','Receipts track operation results after a connection interruption.')))
+      element('p','workflow-muted',label('回执用于查询网络中断后尚未确认的操作结果；切换连接后未确认的回执会继续显示，切回原连接后可查询。','Receipts track operation results after a connection interruption. Unconfirmed receipts stay listed after switching connections; switch back to query them.')))
     records.append(element('h3','',label('审批记录','Approval records')))
     const rows=element('div');receipts.append(rows);content.append(pending,records,receipts)
     openSheet(label('审批与操作回执','Approvals and receipts'),content);operationList=rows
@@ -71,17 +73,29 @@
     if(!rows.length)target.append(element('p','workflow-muted',label('没有待确认操作。','No unconfirmed operations.')))
     for(const row of rows){
       const item=element('div','workflow-receipt')
-      item.append(element('strong','',row.method),element('code','',row.id),element('span','workflow-muted',label('结果待确认，不会自动重复提交','Unconfirmed; never automatically submitted again')))
-      const check=button('查询结果','Check result',async()=>{
-        check.disabled=true
-        try {
-          const value=await root.DshOperations.check(row.id)
-          if(!sheet.open||target!==operationList)return
-          item.append(element('p','',value?label('当前状态：','Status: ')+value.phase:label('暂时无法确认，请核对会话。','Unable to confirm. Check the conversation.')))
-          if(value?.phase==='complete'){config.refresh();config.recover?.(row,value);check.remove()}
-        }catch{item.append(element('p','',label('网络不可达，可稍后查询。','Network unavailable. Check later.')))}
-        finally{check.disabled=false}
-      });item.append(check)
+      const remote=row.current===false
+      item.append(element('strong','',row.method),element('code','',row.id),
+        element('span','workflow-muted',remote
+          ? label('结果待确认（来自其他连接，切回后可查询）','Unconfirmed (from another connection; switch back to check)')
+          : row.receiptMissing
+            ? label('网关找不到回执。请核对会话后结束跟踪。','The gateway has no receipt. Check the conversation before ending tracking.')
+            : label('结果待确认，不会自动重复提交','Unconfirmed; never automatically submitted again')))
+      if(remote&&row.origin)item.append(element('p','workflow-muted',row.origin))
+      if(!remote){
+        const check=button('查询结果','Check result',async()=>{
+          check.disabled=true
+          try {
+            const value=await root.DshOperations.check(row.id)
+            if(!sheet.open||target!==operationList)return
+            const status = value?.receiptMissing
+              ? label('网关找不到回执，请核对会话。','The gateway has no receipt. Check the conversation.')
+              : value ? label('当前状态：','Status: ')+value.phase : label('暂时无法确认，请核对会话。','Unable to confirm. Check the conversation.')
+            item.append(element('p','',status))
+            if(value?.phase==='complete'){config.refresh();config.recover?.(row,value);check.remove()}
+          }catch{item.append(element('p','',label('网络不可达，可稍后查询。','Network unavailable. Check later.')))}
+          finally{check.disabled=false}
+        });item.append(check)
+      }
       if(row.phase==='unknown')item.append(button('核对后结束跟踪','Finish tracking after checking',()=>{
         if(!root.confirm(label('请先核对主机会话记录。结束跟踪后，相同操作将作为新请求提交；如果原操作已执行，再次提交会重复。确定结束跟踪？','Check the conversation on the host first. After tracking ends, the same action will create a new request and may duplicate a completed action. Finish tracking?')))return
         if(root.DshOperations.dismiss(row.id))void refreshOperations()
@@ -112,43 +126,111 @@
   function connectionDetails() {
     const content=element('div','workflow-connection-content'),snapshot=config.snapshot()
     content.append(element('p','',snapshot.host||label('当前页面主机','Current host')))
-    content.append(element('p','workflow-muted',label('连接主机后，工作区与会话始终归属这台主机。','Workspaces and conversations belong to the selected host.')))
+    const issue=snapshot.connectionIssue
+    if(snapshot.address&&snapshot.address!==snapshot.host)content.append(element('p','workflow-muted workflow-connection-address',snapshot.address))
+    if(issue){
+      const guide=element('section','workflow-connection-guide'),steps=element('ol')
+      guide.append(element('h3','',issue===426
+        ?label('公网需要加密配对（426）','Public access requires encrypted pairing (426)')
+        :label('当前地址访问被拒绝（401）','Access denied at this address (401)')))
+      for(const step of [
+        label('在「主机与连接」核对当前域名或地址，确认它和电脑显示的公网入口一致。','In Hosts and connections, match the selected address to the public address shown on the host.'),
+        issue===426
+          ?label('切到可用的局域网地址，在「云中转 → 手机公网配对」完成验证，再切回公网。','Switch to a working LAN address. Verify pairing under Cloud relay → Pair this phone, then switch back to public access.')
+          :label('如果仅公网报错，先切回可用的局域网地址，再到「云中转」验证公网配对。如果局域网也报错，在电脑上核对当前地址对应的 Remote 访问令牌。','If only public access fails, switch to the working LAN address and verify pairing in Cloud relay. If LAN also fails, verify the Remote access token for that address on the host.'),
+        label('如果这个地址无法提交反馈，可以先复制或导出本地操作日志。','If feedback cannot be sent on this connection, copy or export the local operation log.')
+      ])steps.append(element('li','',step))
+      guide.append(steps);content.append(guide)
+    }else{
+      content.append(element('p','workflow-muted',label('连接主机后，工作区与会话始终归属这台主机。','Workspaces and conversations belong to the selected host.')))
+    }
     const links=$(config.desktop?'view-overview':'view-activity')
     if(links){
       const details=element('details','workflow-technical'),summary=element('summary','',label('连接与运行详情','Connection details'))
       details.append(summary);const clone=element('div','workflow-link-status')
-      for(const [key,name] of [['gateway','网关 / Gateway'],['dsh','DSH'],['mux','实时 / mux'],['hostEvents','主机事件 / host']]){
-        clone.append(element('p','',name+' · '+(snapshot[key]?label('在线','Online'):label('未就绪','Not ready'))))
+      const diagnostics = snapshot.connection?.links
+      if (diagnostics) {
+        const english = root.I18N?.lang === 'en'
+        for (const [key, name] of [
+          ['gateway', label('网关', 'Gateway')], ['auth', label('认证', 'Authentication')], ['dsh', 'DSH'],
+          ['mux', 'mux'], ['host', 'host'], ['sync', label('会话同步', 'Session sync')]
+        ]) {
+          const link = diagnostics[key]
+          if (!link) continue
+          const facts = [name, root.DshNetwork.linkLabel(link.state, english)]
+          if (link.transport) facts.push(root.DshNetwork.linkLabel(link.transport, english))
+          if (link.code) facts.push(link.code)
+          if (link.httpStatus) facts.push('HTTP ' + link.httpStatus)
+          if (link.closeCode) facts.push('WS ' + link.closeCode)
+          if (Number.isFinite(link.elapsedMs)) facts.push(link.elapsedMs + ' ms')
+          if (link.at) facts.push(new Date(link.at).toLocaleTimeString())
+          clone.append(element('p', '', facts.join(' · ')))
+        }
+      } else {
+        for (const [key, name] of [['gateway', '网关 / Gateway'], ['dsh', 'DSH'], ['mux', 'mux'], ['hostEvents', 'host']]) {
+          clone.append(element('p', '', name + ' · ' + (snapshot[key] ? label('在线', 'Online') : label('未就绪', 'Not ready'))))
+        }
       }
       details.append(clone);content.append(details)
     }
-    content.append(button('重新检查','Check connection',()=>{config.retry();close()}),button('主机与连接','Hosts and connections',()=>{close();config.settings('servers')}))
-    if(snapshot.gateway)content.append(button('打开管理控制台','Open management console',()=>config.admin()))
-    openSheet(label('当前主机','Current host'),content);translate()
+    const actions=issue?element('div','workflow-connection-actions'):content
+    actions.append(button('重新检查','Check connection',()=>{config.retry();close()}),button('主机与连接','Hosts and connections',()=>{close();config.settings('servers')}))
+    if(issue){
+      actions.append(button('本地操作日志','Local operation log',()=>{close();root.DshDiagnostics?.show()}),
+        button('写反馈','Write feedback',()=>{close();config.feedback?.({preserveDraft:true})}))
+      content.append(actions)
+    }else{
+      if (!config.desktop && config.doctor) content.append(button('AI 排查问题', 'AI diagnosis', () => { close(); config.doctor() }))
+      if(snapshot.gateway)content.append(button('打开管理控制台','Open management console',()=>config.admin()))
+    }
+    openSheet(issue?label('连接排查','Connection troubleshooting'):label('当前主机','Current host'),content);translate()
+  }
+  async function refreshCacheSummary(){
+    if(!cacheSummary||cacheReading)return
+    cacheReading=true;cacheReadAt=Date.now();cacheLanguage=root.I18N?.lang
+    try{
+      const [images,history]=await Promise.all([root.DshImageCache.stats(),root.DshHistory.cacheStats()])
+      const size=bytes=>bytes<1024*1024?(bytes/1024).toFixed(1)+' KB':(bytes/1024/1024).toFixed(1)+' MB'
+      cacheSummary.textContent=label('本机所有连接 · 图片：','All connections on this device · Images: ')+(images.available?images.count+label(' 张，',' images, ')+size(images.bytes)+' / 200 MB':label('持久缓存不可用','persistent cache unavailable'))+' · '+label('历史：','History: ')+(history.available?history.count+label(' 项，',' items, ')+size(history.bytes):label('无法完整读取','unable to read all storage'))
+    }catch{cacheSummary.textContent=label('暂时无法读取缓存占用，可点击刷新重试。','Unable to read cache usage. Refresh to retry.')}
+    finally{cacheReading=false}
+  }
+  function cacheButton(zh,en,kind){
+    const control=button(zh,en,async()=>{
+      control.disabled=true
+      try{await config.clear(kind)}finally{await refreshCacheSummary();control.disabled=false}
+    })
+    return control
   }
   function setupMore() {
     const home=$('settings-home');if(!home)return
-    const intro=element('div','workflow-page-head');const heading=element('h1');rename(heading,'更多','More');intro.append(heading);home.prepend(intro)
+    const intro=element('header',config.desktop?'workflow-page-head':'mobile-page-head');const heading=element('h1');rename(heading,'更多','More');intro.append(heading);home.prepend(intro)
     const plugins=button('主机插件','Host plugins',()=>config.plugins(),'workflow-setting-link')
     const receipts=button('审批与操作回执','Approvals and receipts',showOperations,'workflow-setting-link')
     const main=home.querySelector('.settings-group,.ds-settings');main?.prepend(plugins);main?.append(receipts)
-    const names={servers:['主机与连接','Hosts and connections'],general:['外观与输入','Appearance and input'],model:['模型与提供方','Models and providers'],notify:['通知与后台','Notifications and background'],about:['关于与维护','About and maintenance']}
-    const descriptions={servers:['连接地址、访问令牌与公网中转','Addresses, access tokens and cloud relay'],general:['主题、语言、输入与常用提示词','Theme, language, input and reusable prompts'],model:['提供方、访问凭据与模型目录','Providers, credentials and model catalog'],notify:['消息提醒与后台接收','Event notifications and background delivery'],about:['版本、公告、反馈与本地数据','Version, announcements, feedback and local data']}
+    const names={servers:['主机与连接','Hosts and connections'],'cloud-relay':['云中转','Cloud relay'],general:['外观与输入','Appearance and input'],model:['模型与提供方','Models and providers'],notify:['通知与后台','Notifications and background'],about:['关于与维护','About and maintenance']}
+    const descriptions={servers:config.desktop?['连接地址、访问令牌与公网中转','Addresses, access tokens and cloud relay']:['扫码、地址与令牌','Pairing, addresses and access tokens'],'cloud-relay':['公网接入、登记与续费','Remote access, registration and renewal'],general:['主题、语言、输入与常用提示词','Theme, language, input and reusable prompts'],model:['提供方、访问凭据与模型目录','Providers, credentials and model catalog'],notify:['消息提醒与后台接收','Event notifications and background delivery'],about:['版本、公告、反馈与本地数据','Version, announcements, feedback and local data']}
     for(const [key,nameset] of Object.entries(names)){
       const row=home.querySelector(`[data-settings-group="${key}"]`)
       rename(row?.querySelector('.setting-name,.ds-setting-name'),...nameset)
       rename(row?.querySelector('.setting-desc,.ds-setting-desc'),...descriptions[key])
       const page=$('settings-page-'+key)
       rename(page?.querySelector('[data-settings-back] .setting-name,[data-settings-back] .ds-setting-name'),...nameset)
-      if(row){const mark=element('span','workflow-setting-icon');mark.append(icon(key==='servers'?'host':key));row.prepend(mark)}
+      if(row){const mark=element('span','workflow-setting-icon');mark.append(icon(key==='servers'?'host':key==='cloud-relay'?'relay':key));row.prepend(mark)}
     }
-    for(const [target,name] of [[plugins,'plugins'],[receipts,'receipts']]){const mark=element('span','workflow-setting-icon');mark.append(icon(name));target.prepend(mark)}
+    const workLinks = [[plugins, 'plugins'], [receipts, 'receipts']]
+    const schedule = $('btn-host-schedule')
+    if (schedule) workLinks.push([schedule, 'schedule'])
+    for(const [target,name] of workLinks){const mark=element('span','workflow-setting-icon');mark.append(icon(name));target.prepend(mark)}
     const work=element('section','workflow-more-group'),preferences=element('section','workflow-more-group')
     const workTitle=element('h2'),preferenceTitle=element('h2');rename(workTitle,'连接与工作','Connections and work');rename(preferenceTitle,'偏好与维护','Preferences and maintenance')
     const workList=element('div','workflow-settings-list'),preferenceList=element('div','workflow-settings-list')
     preferenceList.id='workflow-more-preferences'
-    const host=home.querySelector('[data-settings-group="servers"]');if(host)workList.append(host)
-    workList.append(plugins,receipts);work.append(workTitle,workList)
+    for (const name of ['servers', 'cloud-relay']) {
+      const row = home.querySelector(`[data-settings-group="${name}"]`)
+      if (row) workList.append(row)
+    }
+    workList.append(...workLinks.map(([target]) => target));work.append(workTitle,workList)
     for(const name of ['general','model','notify','about']){const row=home.querySelector(`[data-settings-group="${name}"]`);if(row)preferenceList.append(row)}
     preferences.append(preferenceTitle,preferenceList);home.append(work,preferences)
     home.querySelector('[data-settings-group="tests"]')?.remove()
@@ -169,22 +251,32 @@
     const language=$('btn-lang')?.closest('.setting-row,.ds-setting-row')
     if(language&&home.contains(language))general?.append(language)
     const about=$('settings-page-about'),servers=$('settings-page-servers')
-    if(about&&config.feedback)about.append(button('提交反馈','Send feedback',config.feedback))
+    if(about&&config.feedback){const feedback=button('提交反馈','Send feedback',config.feedback);feedback.id='btn-feedback-open';about.append(feedback)}
+    if(about&&config.doctor){const doctor=button('AI 医生','AI Doctor',config.doctor);doctor.id='btn-doctor-open';about.append(doctor)}
     if(about&&root.DshDiagnostics)about.append(button('本地操作日志','Local operation logs',()=>root.DshDiagnostics.show()))
     for(const id of ['btn-dsh-start','btn-host-describe']){const row=$(id)?.closest('.setting-row,.ds-setting-row');if(row&&about?.contains(row))servers?.append(row)}
     const support=home.querySelector('.feedback-card');if(support)about?.append(support)
     home.querySelector('p.about')?.remove()
     const data=element('section','workflow-data-settings');data.append(element('h3','',label('本地数据','Local data')))
-    data.append(button('清除历史缓存','Clear history cache',()=>config.clear('history')),button('移除当前连接','Remove current connection',()=>config.clear('connection')),button('清除全部本地配置','Clear all local settings',()=>config.clear('all'),'workflow-button workflow-danger'))
+    cacheSummary=element('p','workflow-muted',label('正在读取缓存占用…','Reading cache usage…'));cacheSummary.setAttribute('aria-live','polite')
+    const policy=element('p','workflow-muted');rename(policy,'图片缓存上限 200 MB，最多 500 张；30 天未使用自动淘汰。清理缓存保留主机原始记录。','Images: up to 200 MB / 500 items; unused images expire after 30 days. Clearing caches keeps original host records.')
+    data.append(cacheSummary,policy,
+      button('刷新缓存占用','Refresh cache usage',refreshCacheSummary),cacheButton('清除图片缓存','Clear image cache','images'),cacheButton('清除历史缓存','Clear history cache','history'),cacheButton('清除全部缓存','Clear all caches','caches'),button('移除当前连接','Remove current connection',()=>config.clear('connection')),button('清除全部本地配置','Clear all local settings',()=>config.clear('all'),'workflow-button workflow-danger'))
     about?.append(data)
+    void refreshCacheSummary()
     const reset=$('btn-reset')?.closest('.setting-row,.ds-setting-row');if(reset)reset.hidden=true
     for(const group of home.querySelectorAll('.settings-group,.ds-settings')){
       if(!group.children.length)group.remove()
       else if([...group.children].every(child=>child.hidden||child.classList.contains('hidden')))group.hidden=true
     }
     const wb=$(config.desktop?'workbench-box':'workbench-bar')
-    if(wb&&servers){const details=element('details','workflow-technical'),summary=element('summary','',label('高级目录组织（原工作台）','Advanced folder organization'))
-      details.append(summary,wb,button('发现并登记子目录','Discover subfolders',()=>config.discover()));servers.append(details)}
+    if (wb && servers) {
+      const folders = element(config.desktop ? 'details' : 'div', 'workflow-technical')
+      const heading = element(config.desktop ? 'summary' : 'h3')
+      rename(heading, '高级目录组织', 'Advanced folder organization')
+      folders.append(heading, wb, button('发现并登记子目录','Discover subfolders',()=>config.discover()))
+      servers.append(folders)
+    }
     if(servers)servers.append(button('打开管理控制台','Open management console',()=>config.admin()))
     const workspace=$('modal-workspace')?.querySelector('.modal-body,.ds-modal-body')
     if(workspace&&config.register)workspace.append(button('使用当前目录，不新建文件夹','Use current folder',()=>config.register()))
@@ -204,6 +296,8 @@
       content.hidden=true;document.body.append(content)
       const controls=element('div','workflow-composer-config')
       const models=button('模型','Model',()=>{content.hidden=false;openModels()});models.id='workflow-models';models.prepend(icon('model'));controls.append(models)
+      // The context ring belongs beside the model selector, not between the input and image button.
+      const contextRing=$('context-ring');if(contextRing)controls.append(contextRing)
       $('composer-wrap')?.querySelector('.composer')?.append(controls)
       rename($('btn-plus'),'指令','Commands')
     }
@@ -216,12 +310,15 @@
         button('导出会话','Export conversation',()=>{actions.close();void config.command('/export')}),
         button('压缩上下文','Compact context',()=>{actions.close();void config.command('/compact')}))
     }
-    for(const el of document.querySelectorAll('[data-cmd="/compact"],[data-cmd="/export"],[data-ds-cmd="/compact"],[data-ds-cmd="/export"]'))el.remove()
   }
   function setupSecondaryPages() {
+    const serverGroups = config.desktop
+      ? [['local','连接地址','Host addresses'],['access','访问令牌','Access token'],['relay','云服务器中转','Cloud relay'],['host','主机管理','Host management'],['advanced','高级选项','Advanced options']]
+      : [['current','当前连接','Current connection'],['pair','添加连接','Add a connection'],['local','已保存的地址与分组','Saved addresses and groups',true],['host','主机管理','Host management',true]]
     const definitions={
       general:{title:['外观与输入','Appearance and input'],intro:['按你的习惯调整显示、输入与常用提示词。','Adjust display, input and reusable prompts to suit your workflow.'],icon:'general',groups:[['input','对话与输入','Conversation and input'],['appearance','外观与语言','Appearance and language'],['presets','预设提示词','Reusable prompts']]},
-      servers:{title:['主机与连接','Hosts and connections'],intro:['管理连接地址、访问令牌与公网中转。','Manage host addresses, access tokens and relay connections.'],icon:'host',groups:[['local','连接地址','Host addresses'],['access','访问令牌','Access token'],['relay','云服务器中转','Cloud relay'],['host','主机管理','Host management'],['advanced','高级选项','Advanced options']]},
+      servers:{title:['主机与连接','Hosts and connections'],intro:config.desktop?['管理连接地址、访问令牌与公网中转。','Manage host addresses, access tokens and relay connections.']:null,icon:'host',groups:serverGroups},
+      'cloud-relay':{title:['云中转','Cloud relay'],icon:'relay',groups:[['main']]},
       model:{title:['模型与提供方','Models and providers'],intro:['配置当前主机的模型提供方与访问凭据。','Configure model providers and credentials on the current host.'],icon:'model',groups:[['main','提供方配置','Provider configuration']]},
       notify:{title:['通知与后台','Notifications and background'],intro:['选择需要提醒的事项，并管理后台接收方式。','Choose which events to hear about and how to receive them in the background.'],icon:'notify',groups:[['main','消息与提醒','Messages and reminders'],['advanced','后台与排障','Background and diagnostics']]},
       about:{title:['关于与维护','About and maintenance'],intro:['查看版本与公告，获取帮助或管理本地数据。','Find version information, announcements, help and local data controls.'],icon:'about',groups:[['main','版本与项目','Version and project'],['announcements','公告','Announcements'],['support','反馈与支持','Feedback and support'],['data','本地数据','Local data']]},
@@ -241,17 +338,43 @@
       }
       const header=element('header','workflow-subpage-head'),back=element('button','workflow-back'),backLabel=element('span')
       back.type='button';rename(backLabel,'返回更多','Back to More');back.dataset.settingsBack=''
-      back.append(element('span','workflow-back-arrow','‹'),backLabel)
+      const arrow = element('span', 'workflow-back-arrow', '‹')
+      arrow.setAttribute('aria-hidden', 'true')
+      if (!config.desktop) backLabel.classList.add('ext-sr-only')
+      back.append(arrow, backLabel)
       const title=element('h1');rename(title,...definition.title);title.id='workflow-title-'+key
-      const intro=element('p','workflow-subpage-intro');rename(intro,...definition.intro)
-      const mark=element('span','workflow-setting-icon');mark.append(icon(definition.icon))
-      const identity=element('div','workflow-subpage-identity'),copy=element('div');copy.append(title,intro);identity.append(mark,copy)
+      const identity=element('div','workflow-subpage-identity'),copy=element('div');copy.append(title)
+      if (config.desktop) {
+        const mark = element('span', 'workflow-setting-icon')
+        mark.append(icon(definition.icon))
+        identity.append(mark)
+      }
+      if (config.desktop && definition.intro) {
+        const intro = element('p', 'workflow-subpage-intro')
+        rename(intro, ...definition.intro)
+        copy.append(intro)
+      }
+      identity.append(copy)
       header.append(back,identity)
       const body=element('div','workflow-subpage-body'),cards=new Map()
-      for(const [id,zh,en] of definition.groups){
-        const section=element('section','workflow-settings-section'),heading=element('h2'),card=element('div','workflow-settings-card')
-        rename(heading,zh,en);heading.id='workflow-group-'+key+'-'+id;section.setAttribute('aria-labelledby',heading.id);card.dataset.workflowSettingsSlot=id
-        section.append(heading,card);cards.set(id,{section,card});body.append(section)
+      for (const [id, zh, en, collapsible] of definition.groups) {
+        const section = element(collapsible ? 'details' : 'section', 'workflow-settings-section')
+        if (collapsible) {
+          section.classList.add('workflow-settings-disclosure')
+          section.id = `workflow-settings-${key}-${id}`
+        }
+        if (zh) {
+          const heading = element(collapsible ? 'summary' : 'h2')
+          rename(heading, zh, en)
+          heading.id = 'workflow-group-' + key + '-' + id
+          section.setAttribute('aria-labelledby', heading.id)
+          section.append(heading)
+        }
+        const card = element('div', 'workflow-settings-card')
+        card.dataset.workflowSettingsSlot = id
+        section.append(card)
+        cards.set(id, { section, card })
+        body.append(section)
       }
       for(const node of parts){
         let group=definition.groups[0][0]
@@ -259,10 +382,17 @@
           if(includes(node,'#btn-theme,#btn-lang'))group='appearance'
           else if(includes(node,'#btn-preset-add,#btn-manage-presets,#preset-list'))group='presets'
         }else if(key==='servers'){
-          if(node.id==='relay-settings')group='relay'
-          else if(includes(node,'#token-desc,#desktop-token-input'))group='access'
-          else if(node.matches('.workflow-technical'))group='advanced'
-          else if(includes(node,'#btn-host-describe,#btn-dsh-start')||node.matches('.workflow-button'))group='host'
+          if (config.desktop) {
+            if (node.id === 'relay-settings') group = 'relay'
+            else if (includes(node, '#token-desc,#desktop-token-input')) group = 'access'
+            else if (node.matches('.workflow-technical')) group = 'advanced'
+            else if (includes(node, '#btn-host-describe,#btn-dsh-start') || node.matches('.workflow-button')) group = 'host'
+          } else {
+            if (includes(node, '#server-desc,#token-desc')) group = 'current'
+            else if (includes(node, '#btn-scan-camera,#server-input')) group = 'pair'
+            else if (includes(node, '#btn-host-describe,#btn-dsh-start') || node.matches('.workflow-technical,.workflow-button')) group = 'host'
+            else group = 'local'
+          }
         }else if(key==='notify'&&node.matches('.workflow-technical'))group='advanced'
         else if(key==='about'){
           if(node.matches('.workflow-data-settings'))group='data'
@@ -280,17 +410,18 @@
   }
   function setupStart() {
     const desktop=config.desktop,home=$(desktop?'view-sessions':'view-home');if(!home)return
-    const head=element('section','workflow-start')
-    const title=element('div','workflow-page-head'),heading=element('h1');rename(heading,desktop?'会话':'工作空间',desktop?'Conversations':'Workspace');title.append(heading)
+    const head = element(desktop ? 'section' : 'div', desktop ? 'workflow-start' : 'session-home-status')
     connectionButton=button('检查连接…','Checking connection…',connectionDetails,'workflow-connection');connectionButton.id='workflow-connection'
     connectionButton.removeAttribute('data-flow-zh');connectionButton.removeAttribute('data-flow-en')
-    title.append(connectionButton);head.append(title)
-    if(!desktop && $('home-doctor'))title.append($('home-doctor'))
-    if(!desktop){
-      const workspace=$('workspace-nav'),create=$('btn-new-session')
-      if(workspace)head.append(workspace)
-      if(create){create.classList.add('workflow-new-session');head.append(create)}
-      rename(home.querySelector('.section-head > span:first-child'),'最近会话','Recent conversations')
+    if (desktop) {
+      const title = element('div', 'workflow-page-head'), heading = element('h1')
+      rename(heading, '会话', 'Conversations')
+      title.append(heading, connectionButton)
+      head.append(title)
+    } else {
+      head.append(connectionButton)
+      const doctor = $('home-doctor')
+      if (doctor) head.append(doctor)
     }
     attention=element('section','workflow-attention');attention.id='workflow-attention'
     const attentionTitle=element('h2');rename(attentionTitle,'待处理','Needs attention');attention.append(attentionTitle)
@@ -298,7 +429,8 @@
     head.append(attention)
     const notice=element('div','workflow-notice');notice.id='workflow-unconfirmed';notice.hidden=true
     notice.append(element('span','',label('有操作结果待确认','Some operation results are unconfirmed')),button('查看回执','Check receipts',showOperations));head.append(notice)
-    home.prepend(head)
+    if (desktop) home.prepend(head)
+    else $('workspace-nav').after(head)
     const announcements=$('overview-announcement-board')
     if(announcements)$('settings-page-about')?.append(announcements)
     const stat=$('stat-strip');if(stat)stat.hidden=true
@@ -313,6 +445,7 @@
     $('workflow-models')?.setAttribute('aria-label',label('模型与思考深度','Model and reasoning'))
   }
   function update() {
+    if(Date.now()-cacheReadAt>30000||cacheLanguage!==root.I18N?.lang)void refreshCacheSummary()
     if(!config)return
     const snapshot=config.snapshot(),english=root.I18N?.lang==='en'
     if(snapshot.token&&config.operations&&root.DshOperations){
@@ -320,9 +453,20 @@
       if(identity!==receiptIdentity){receiptIdentity=identity;void root.DshOperations.restore(context).then(()=>{if(identity===receiptIdentity)update()}).catch(()=>{})}
     }
     if(connectionButton){
-      const status=!snapshot.token?label('连接主机','Connect host'):snapshot.gateway&&snapshot.dsh?label('已连接','Connected'):label('正在恢复连接','Reconnecting')
-      connectionButton.textContent=status+' · '+(snapshot.host||label('当前主机','Current host'))
-      connectionButton.classList.toggle('is-online',!!snapshot.gateway&&!!snapshot.dsh)
+      const primary = snapshot.connection?.primary
+      const online = primary ? ['online', 'partial', 'poll'].includes(primary) :
+        !snapshot.connectionIssue && !snapshot.offline && !!snapshot.gateway && !!snapshot.dsh
+      const status = primary ? root.DshNetwork.connectionLabel(primary, english)
+        : snapshot.connectionIssue===426 ? label('需配对', 'Pair device') : snapshot.connectionIssue ? label('鉴权失败', 'Access denied')
+        : !snapshot.token ? label('连接主机', 'Connect host') : snapshot.offline ? label('设备离线', 'Device offline')
+        : online ? label('已连接', 'Connected') : label('正在恢复连接', 'Reconnecting')
+      connectionButton.textContent = config.desktop ? status + ' · ' + (snapshot.host || label('当前主机', 'Current host')) : status
+      connectionButton.classList.toggle('is-online', online)
+      if (!config.desktop) {
+        connectionButton.hidden = online && snapshot.token
+        const doctor = $('home-doctor')
+        if (doctor) doctor.hidden = online || !snapshot.token || snapshot.offline
+      }
     }
     if(attention)attention.hidden=!snapshot.pending
     const alternate=$('workflow-steer');if(alternate){alternate.hidden=!snapshot.busy;alternate.disabled=!!snapshot.sending}
@@ -340,7 +484,23 @@
     sheet.addEventListener('close',()=>{if(!sheet.open){restoreAttention();operationList=null}})
     setupMore();setupStart();setupComposer();config.start?.()
     const relaySettings=$('relay-settings')
-    if(relaySettings){$('settings-page-servers')?.append(relaySettings);root.DshRelaySettings?.mount(relaySettings,{connection:config.relay||config.operations})}
+    if(relaySettings){
+      const cloudPage=$('settings-page-cloud-relay')
+      if(cloudPage)root.DshSponsor?.setInAppEntry(()=>config.settings('cloud-relay'))
+      const relay = root.DshRelaySettings?.mount(relaySettings,{connection:config.relay||config.operations,service:!!cloudPage,syncActivation:config.syncRelayActivation})
+      if (cloudPage && relay && typeof root.NativeBackground?.takeCloudRelayActivation === 'function') {
+        const receiveActivation = () => {
+          if (config.cloudRelayReady?.() === false) return
+          const raw = root.NativeBackground.takeCloudRelayActivation()
+          if (!raw) return
+          config.settings('cloud-relay')
+          relay.receiveActivation(raw)
+        }
+        root.addEventListener('dsh-relay-activation', receiveActivation)
+        receiveActivation()
+      }
+      root.DshE2eeTransport?.mount(relaySettings,{connection:config.relay||config.operations,onConnect:config.e2eeConnect,onModeChange:config.e2eeModeChange,onAutoPaired:config.e2eeAutoPaired,onScan:config.e2eeScan})
+    }
     setupSecondaryPages()
     const overview=$('view-activity');if(overview)overview.dataset.workflowLegacy='overview'
     if(!config.desktop){
@@ -349,13 +509,11 @@
       for(const el of document.querySelectorAll('.bottom-nav [data-view="view-activity"],.bottom-nav [data-view="view-plugins"],nav [data-view="view-activity"],nav [data-view="view-plugins"]'))el.remove()
       rename(document.querySelector('nav [data-view="view-settings"] [data-i18n]'),'更多','More')
       if(badge)document.querySelector('nav [data-view="view-home"]')?.append(badge)
-      for(const id of ['btn-donate','btn-feedback']){const el=$(id);if(el)el.hidden=true}
     }else{
       const sessions=document.querySelector('.ds-nav-item[data-view="view-overview"]')
       if(sessions){sessions.dataset.view='view-sessions';rename(sessions.querySelector('[data-i18n]'),'会话','Conversations')}
       for(const el of document.querySelectorAll('.ds-nav-item[data-view="view-plugins"]'))el.hidden=true
       rename(document.querySelector('[data-view="view-settings"] [data-i18n]'),'更多','More')
-      const feedback=$('btn-feedback');if(feedback)feedback.hidden=true
     }
     new MutationObserver(update).observe(document.documentElement,{attributes:true,attributeFilter:['lang']})
     root.addEventListener('dsh-operation-change',update)

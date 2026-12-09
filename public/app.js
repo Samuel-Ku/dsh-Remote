@@ -11,7 +11,7 @@ const DIRECT_POLL_FEEDBACK_URL = 'https://vm-0-2-ubuntu.tail1f6fc4.ts.net/submit
 /* ---------------- 状态 ---------------- */
 const LS = {
   get(k, d) { try { return localStorage.getItem(k) ?? d } catch { return d } },
-  set(k, v) { try { localStorage.setItem(k, v) } catch {} },
+  set(k, v) { try { localStorage.setItem(k, v); return true } catch(error) { try { globalThis.DshDiagnostics?.storageFailure(k,error) } catch {} return false } },
   del(k) { try { localStorage.removeItem(k) } catch {} }
 }
 const CLIENT_ID = (() => {
@@ -33,10 +33,40 @@ const CACHE = {
   get sessions() { return connectionCacheKey('sessions') },
   get history() { return connectionCacheKey('history') }
 }
-function connectionCacheKey(kind) {
+function connectionCacheKey(kind, server=state.server, token=state.token) {
+  const peer = verifiedCachePeer(server, token)
+  return cacheKeyFor(kind, peer ? ['relay', peer, token] : [server || location.origin, token])
+}
+function cacheKeyFor(kind, identity) {
   const hash = new SHA256()
-  hash.update(new TextEncoder().encode(JSON.stringify([state.server || location.origin, state.token])))
+  hash.update(new TextEncoder().encode(JSON.stringify(identity)))
   return kind + 'CacheV2:' + hash.hex()
+}
+function verifiedCachePeer(server, token) {
+  if (globalThis.DSH_REMOTE_E2EE_DISABLED === true) return ''
+  const entry = state.servers?.find(item => item.url === server && serverToken(item) === token && item.cacheRelayPin)
+  if (!entry) return ''
+  try {
+    const pair = JSON.parse(window.NativeE2ee.info(entry.cacheRelayOrigin))
+    if (pair.configured && pair.encrypted && !pair.error && pair.fingerprint === entry.cacheRelayPin) return entry.cacheRelayPin
+  } catch {}
+  return ''
+}
+function connectionCacheReadKeys(kind, server=state.server, token=state.token) {
+  const primary = connectionCacheKey(kind, server, token)
+  const peer = verifiedCachePeer(server, token)
+  if (!peer) return [primary]
+  const addresses = [server, ...state.servers.filter(item => serverToken(item) === token &&
+    verifiedCachePeer(item.url, token) === peer).map(item => item.url)]
+  return [primary, ...new Set(addresses.map(url => cacheKeyFor(kind, [url || location.origin, token])))]
+}
+function readCachedSessions() {
+  const keys = typeof connectionCacheReadKeys === 'function' ? connectionCacheReadKeys('sessions') : [CACHE.sessions]
+  for (const key of keys) {
+    const items = globalThis.DshSessionCache?.readKey ? globalThis.DshSessionCache.readKey(key) : cacheRead(key)
+    if (Array.isArray(items)) return items
+  }
+  return []
 }
 function cacheRead(key, d = null) {
   try { return JSON.parse(LS.get(key, '')) || d } catch { return d }
@@ -77,7 +107,6 @@ const state = {
   approvalRecordsServer: null,
   questions: [],           // 待处理提问
   queues: {},              // sessionId -> queue items
-  queueSteering: {},       // sessionId:itemId -> pending steer request
   compactionBootAt: Date.now(),
   compactions: {},         // sessionId -> {active, phase, startedAt, message, source}
   pendingCommands: {},     // sessionId -> command name; waits briefly before showing generic progress
@@ -88,11 +117,7 @@ const state = {
   sessionActivity: new Set(), // 已发送消息或已执行命令的会话
   pendingPrompts: new Set(),  // 正在提交消息的会话
   history: emptyHistory(),
-  errCount: 0,
-  streamInfo: {
-    mux: { status: 'idle', lastOpenAt: 0, lastCloseAt: 0, lastCloseCode: 0, lastCloseReason: '' },
-    host: { status: 'idle', lastOpenAt: 0, lastCloseAt: 0, lastCloseCode: 0, lastCloseReason: '' },
-  },
+  streamsOk: { mux: false, host: false },
   streamMode: 'ws', // 'ws' | 'poll'
   pollSeq: { mux: 0, host: 0 },
   refreshTimer: null,
@@ -104,6 +129,7 @@ const state = {
   wb: null,
   wbProjects: [],
   wbArchived: [],
+  wbPinned: [],
   wbOpen: false,
   wbOpenProjects: {},
   subagentSessions: {}
@@ -120,27 +146,39 @@ for (const key of ['server', 'token']) {
       if (next === value) return
       cancelHistoryLoad()
       value = next; connectionGeneration++
+      window.DshSlashSuggestions?.close()
+      window.DshImagePreview?.reset?.()
       clearTimeout(state.refreshTimer); state.refreshTimer = null
       state.sessions = []; state.byId.clear(); state.pendingProjections.clear(); state.runtimeErrors = new Map()
       state.hostInfo = null
-      if(typeof closeStream==='function'&&typeof streamMeta!=='undefined'){closeStream('mux');closeStream('host')}
+      resetRealtimeConnection()
+      if (typeof planReviewController !== 'undefined') planReviewController?.reset?.()
       state.current = null; state.history = emptyHistory(); state.subagentSessions = {}; window.DshSubagents?.reset()
+      state.composerFiles?.clear()
       state.models = { loaded: false, loading: false, groups: [], current: null, failures: [] }
       state.modelSettings = { status: 'idle', error: '', writable: false, hasDocument: false, providers: [], namespaces: [], credentials: {} }; state.modelEditor = null
       state.goalEdit = null; state.goalEditContext = null
       state.approvals = []; state.questions = []; state.questionModal = null
-      state.queues = {}; state.jobs = {}; state.queueSteering = {}; state.compactions = {}; state.compactionTerminals = {}; state.compactionSeqs = {}; state.compactionBootAt = Date.now(); state.pendingCommands = {}; state.sessionTurnTimes = {}
+      state.queues = {}; state.jobs = {}; state.compactions = {}; state.compactionTerminals = {}; state.compactionSeqs = {}; state.compactionBootAt = Date.now(); state.pendingCommands = {}; state.sessionTurnTimes = {}
       state.sessionActivity = new Set(); state.pendingPrompts = new Set()
       state.fs.path = null; state.fs.initial = null; state.fs.loaded = false; state.fs.roots = []; state.fs.rootIndex = 0
-      state.wb = null; state.wbProjects = []; state.wbArchived = []; state.workspaceFilter = ''; state.fs.workspaceId = ''; clearTimeout(scheduleHistoryCacheSave._t)
+      state.fs.preparing = null
+      state.wb = null; state.wbProjects = []; state.wbArchived = []; state.wbPinned = []; state.workspaceFilter = ''; state.fs.workspaceId = ''; clearTimeout(scheduleHistoryCacheSave._t)
       window.DshPluginCenter?.close()
       window.DshInsights?.close()
       window.DshExtensions?.close()
       window.DshExtensions?.invalidateCapabilities()
+      window.DshFileInbox?.reset()
+      window.DshSessionDeck?.reset()
+      window.DshApprovalSummary?.reset()
       if (typeof document !== 'undefined') document.getElementById('btn-insights')?.classList.add('hidden')
       if(typeof document!=='undefined') {
         const identityGeneration=connectionGeneration
-        queueMicrotask(()=>{if(identityGeneration===connectionGeneration&&typeof startOverviewDetection==='function')startOverviewDetection(true,true)})
+        queueMicrotask(() => {
+          if (identityGeneration !== connectionGeneration) return
+          if (typeof groupDrawerOpen === 'function' && groupDrawerOpen() && $('group-drawer').dataset.panel) closeGroupDrawer()
+          if (typeof startOverviewDetection === 'function') startOverviewDetection(true, true)
+        })
         document.getElementById('history')?.replaceChildren?.()
         const generation=connectionGeneration
         queueMicrotask(()=>{if(generation!==connectionGeneration)return;if(typeof conversationView!=='undefined')conversationView?.reset();if(!state.current&&document.body.classList.contains('in-session')){document.body.classList.remove('in-session');showView('view-home')};restoreCachedSessionList()})
@@ -181,6 +219,7 @@ function toast(text, kind = '') {
 /* ---------------- 应用内选择抽屉 ---------------- */
 const CUSTOM_SELECT_TITLES = {
   'session-workspace-filter': 'workspace.select',
+  'session-search-workspace': 'workspace.select',
   'session-sort': 'sessions.sortLabel',
   'fs-workspace': 'workspace.select',
   'mobile-enter-action': 'settings.mobileEnterTitle',
@@ -233,7 +272,6 @@ function customSelectOptionCopy(option) {
 function openCustomSelect(select) {
   const trigger = select?._customSelectTrigger
   if (!select || !trigger || select.disabled) return
-  closeFeedbackSheet()
   syncCustomSelect(select)
   customSelectCurrent = { select, trigger }
   const titleKey = CUSTOM_SELECT_TITLES[select.id]
@@ -306,17 +344,14 @@ function initCustomSelects() {
   $('custom-select-close').addEventListener('click', () => closeCustomSelect())
   $('custom-select-cancel').addEventListener('click', () => closeCustomSelect())
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && customSelectCurrent) closeCustomSelect()
+    if (event.key === 'Escape' && customSelectCurrent) {
+      event.preventDefault()
+      closeCustomSelect()
+    }
   })
 }
 
 /* ---------------- 反馈 ---------------- */
-const FEEDBACK_LINKS = {
-  githubIssues: 'https://github.com/Blank-not-black/dsh-Remote/issues',
-  giteeIssues: 'https://gitee.com/Blankneverfails/dsh-Remote/issues',
-  bili: 'https://space.bilibili.com/419009275/dynamic',
-  repo: 'https://github.com/Blank-not-black/dsh-Remote'
-}
 async function copyText(text) {
   try { await navigator.clipboard.writeText(text); return true } catch {}
   try {
@@ -326,21 +361,6 @@ async function copyText(text) {
     const ok = document.execCommand('copy')
     ta.remove(); return ok
   } catch { return false }
-}
-function openFeedbackSheet() {
-  $('feedback-backdrop').classList.remove('hidden')
-  $('feedback-sheet').classList.remove('hidden')
-  $('btn-feedback').setAttribute('aria-expanded', 'true')
-  const first = $('feedback-sheet').querySelector('[role="menuitem"]')
-  if (first) first.focus()
-}
-function closeFeedbackSheet() {
-  $('feedback-backdrop').classList.add('hidden')
-  $('feedback-sheet').classList.add('hidden')
-  $('btn-feedback').setAttribute('aria-expanded', 'false')
-}
-function toggleFeedbackSheet() {
-  $('feedback-sheet').classList.contains('hidden') ? openFeedbackSheet() : closeFeedbackSheet()
 }
 function doctorEnvironment() {
   let report = {}
@@ -359,7 +379,6 @@ function doctorEnvironment() {
   }
 }
 function openDoctor() {
-  closeFeedbackSheet()
   if (!window.DshDoctor) {
     toast(t('feedback.submitFailed', { msg: 'doctor unavailable' }), 'err')
     return
@@ -381,7 +400,7 @@ function openDoctor() {
   })
 }
 function openFeedbackModal(options = {}) {
-  if (!options.preserveDraft) {
+  if (!options.preserveDraft && !state.feedbackConnectionRejected) {
     state.feedbackType = 'bug'
     document.querySelectorAll('#fb-chips .fb-chip').forEach(b => b.classList.toggle('current', b.dataset.fbType === 'bug'))
     $('fb-msg').value = ''
@@ -390,6 +409,7 @@ function openFeedbackModal(options = {}) {
     $('fb-include-crashes').checked = false
     $('fb-crash-details').open = false
   }
+  updateFeedbackLength()
   void loadCrashPreview()
   $('modal-feedback').classList.remove('hidden')
   setTimeout(() => $('fb-msg').focus(), 50)
@@ -401,17 +421,25 @@ function openFeedbackSuccess() {
 }
 function closeFeedbackSuccess() {
   $('modal-feedback-success').classList.add('hidden')
-  $('btn-feedback')?.focus()
+  $('btn-feedback-open')?.focus()
 }
 async function loadCrashPreview() {
+  const generation=loadCrashPreview.generation=(loadCrashPreview.generation||0)+1
   const connection=captureConnection(),preview=$('fb-crash-preview')
   preview.textContent=t('feedback.crashLoading')
-  try {
-    const response=await fetch(updateBase()+'/crash-logs',{headers:{authorization:'Bearer '+connection.token},signal:AbortSignal.timeout(5000),cache:'no-store'})
-    if(!response.ok)throw new Error('unavailable')
-    const data=await response.json()
-    if(connection.valid())preview.textContent=JSON.stringify(data.upload,null,2)
-  }catch{if(connection.valid())preview.textContent=t('feedback.crashUnavailable')}
+  const selected=$('fb-include-diagnostics').checked,crashes=$('fb-include-crashes').checked
+  if(!selected&&!crashes){preview.textContent=I18N.lang==='en'?'Select a log option above to preview the attachment.':'勾选上方日志选项后，可在这里预览拟上传的附件。';return}
+  const read=async route=>{try{const response=await fetch(updateBase()+route,{headers:{authorization:'Bearer '+connection.token},signal:AbortSignal.timeout(5000),cache:'no-store'});if(!response.ok)throw Error();return await response.json()}catch{return {unavailable:true}}}
+  const evidence={}
+  if(selected){evidence.client=globalThis.DshDiagnostics?.report();evidence.gateway=await read('/diagnostics')}
+  if(crashes){const data=await read('/crash-logs');evidence.crashes=data.upload||data}
+  if(connection.valid()&&generation===loadCrashPreview.generation)preview.textContent=JSON.stringify(evidence,null,2)
+}
+function updateFeedbackLength() {
+  const length = $('fb-msg').value.trim().length, over = length > 20000
+  $('fb-length').textContent = I18N.lang === 'en' ? length + ' / 20000 characters' + (over ? ' — shorten before submitting; your text is preserved.' : '') : length + ' / 20000 字符' + (over ? '，请精简后提交；全文已保留。' : '')
+  $('fb-msg').setAttribute('aria-invalid', String(over))
+  $('fb-copy-draft').textContent = I18N.lang === 'en' ? 'Copy text' : '复制全文'
 }
 async function submitFeedback() {
   const type = state.feedbackType || 'bug'
@@ -419,8 +447,9 @@ async function submitFeedback() {
   const contact = $('fb-contact').value.trim()
   const includeDiagnostics = $('fb-include-diagnostics').checked
   const includeCrashLogs = $('fb-include-crashes').checked
+  const clientDiagnostics=includeDiagnostics?globalThis.DshDiagnostics?.report():null
   if (!message) { toast(t('feedback.empty'), 'err'); return }
-  if (message.length > 2000) { toast(t('feedback.tooLong'), 'err'); return }
+  if (message.length > 20000) { toast(t('feedback.tooLong'), 'err'); return }
   const btn = $('fb-submit')
   btn.disabled = true
   const diagnostic=globalThis.DshDiagnostics?.start('feedback.submit')
@@ -430,17 +459,31 @@ async function submitFeedback() {
     const res = await fetch(base + '/feedback', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + state.token },
-      body: JSON.stringify({ type, message, contact, appVersion: state.localVersion, includeDiagnostics, includeCrashLogs })
+      body: JSON.stringify({ type, message, contact, appVersion: state.localVersion, includeDiagnostics, includeCrashLogs,...(clientDiagnostics?{clientDiagnostics}:{}) })
     })
     diagnostic?.end({phase:res.ok?'complete':'failed',httpStatus:res.status})
     let json = {}
     try { json = await res.json() } catch {}
-    if (res.ok && json.ok) { closeFeedbackModal(); openFeedbackSuccess() }
+    if (res.ok && json.ok) { closeFeedbackModal(); openFeedbackSuccess()
+      state.feedbackConnectionRejected = false
+      const status=$('feedback-diagnostics-status'),saved=json.diagnostics?.saved===true&&json.diagnostics.reportId===clientDiagnostics?.reportId
+      status.textContent=clientDiagnostics?(saved?(I18N.lang==='en'?'Diagnostic report saved. ID: ':'诊断日志已保存，编号：')+clientDiagnostics.reportId:(I18N.lang==='en'?'Feedback received, but the server did not confirm the complete diagnostic report. Copy or export the local log to supplement it.':'反馈已收到，但服务器未确认完整诊断日志已保存。请复制或导出本地日志补充。')):''
+      status.classList.toggle('hidden',!clientDiagnostics)
+    }
     else if (res.status === 429) { toast(json.retryAfter ? t('feedback.rateLimitedAt', { n: json.retryAfter }) : t('feedback.rateLimited'), 'err') }
+    else if (json.error === 'message too long' && Number.isSafeInteger(json.max)) { toast(I18N.lang === 'en' ? 'This gateway limits feedback to ' + json.max + ' characters. Your full text is preserved; update the host gateway.' : '当前网关正文上限为 ' + json.max + ' 字符，全文已保留；请更新主机网关。', 'err') }
+    else if (json.error === 'collector-message-limit') { toast(I18N.lang === 'en' ? 'The collector still limits feedback to ' + json.max + ' characters. Your full text is preserved; copy it before updating the collector.' : '收集器仍只支持 ' + json.max + ' 字符，全文已保留；可先复制全文，待收集器升级后再提交。', 'err') }
+    else if (json.error === 'collector-body-limit') { toast(I18N.lang === 'en' ? 'The collector rejected the request size. Your full text is preserved; copy it before updating the collector.' : '收集器请求体超限，全文已保留；请先复制，待收集器升级后再提交。', 'err') }
+    else if (json.error === 'feedback_service_unavailable') { toast(I18N.lang === 'en' ? 'Delivery is unconfirmed; it may have been received. Your text is preserved. Check before resubmitting.' : '发送结果未确认，可能已收到。全文已保留，请先核对，勿重复提交。', 'err') }
+    else if (json.error === 'feedback-content-unconfirmed') { toast(I18N.lang === 'en' ? 'The content receipt did not match. It may have been received; check before resubmitting. Your text is preserved.' : '正文保存回执不一致，可能已收到；请先核对，勿重复提交。全文已保留。', 'err') }
+    else if (res.status === 401 || res.status === 426) {
+      state.feedbackConnectionRejected = true
+      toast(t('conn.feedbackBlocked'), 'err')
+    }
     else { toast(t('feedback.submitFailed', { msg: json.error || res.status }), 'err') }
   } catch(error) {
     diagnostic?.fail(error)
-    toast(t('feedback.submitFailed', { msg: t('feedback.networkError') }), 'err')
+    toast(I18N.lang === 'en' ? 'Delivery is unconfirmed; it may have been received. Your text is preserved. Check before resubmitting.' : '发送结果未确认，可能已收到。全文已保留，请先核对，勿重复提交。', 'err')
   } finally {
     btn.disabled = false
   }
@@ -491,6 +534,68 @@ function fmtFullTime(ts) {
 }
 
 /* ---------------- API ---------------- */
+function saveAutoPairedRelay(origin, connection) {
+  if (globalThis.DSH_REMOTE_E2EE_DISABLED === true || !connection.valid()) return
+  const token=connection.headers.authorization.slice(7)
+  let entry = state.servers.find(s=>s.url===origin&&serverToken(s)===token&&s.group===state.activeGroup)
+  const added = !entry
+  if (!entry) {
+    entry = {id:newServerId(),url:origin,note:I18N.lang==='en'?'Cloud relay':'公网中转',group:state.activeGroup,token}
+    state.servers.push(entry)
+  }
+  // A verified public address belongs to the same host group; keep one credential for the group.
+  syncGroupToken(entry.group || state.activeGroup, token)
+  // The pairing flow has already authenticated both addresses and checked the public certificate.
+  let linked = false
+  try {
+    const pair = JSON.parse(window.NativeE2ee.info(origin))
+    const lan = connection.url('/relay').slice(0, -'/relay'.length)
+    if (pair.configured && pair.encrypted && !pair.error && /^[a-f0-9]{64}$/.test(pair.fingerprint)) {
+      for (const address of state.servers) {
+        if ([lan, origin].includes(address.url) && serverToken(address) === token &&
+            (address.cacheRelayPin !== pair.fingerprint || address.cacheRelayOrigin !== origin)) {
+          address.cacheRelayOrigin = origin
+          address.cacheRelayPin = pair.fingerprint
+          linked = true
+        }
+      }
+    }
+  } catch {}
+  if (!added && !linked) return
+  saveServers();renderServers();syncBgConfig()
+  if (linked) restoreCachedSessionList()
+  if (added) toast(I18N.lang==='en'?'Public access verified. LAN remains connected.':'公网已验证，局域网连接保留。','ok')
+}
+let relaySetup = null
+function relaySetupFor(connection) {
+  if (relaySetup && relaySetup.token === connection.token && relaySetup.servers.includes(connection.server)) return relaySetup.id
+  return ''
+}
+function offerLocalRelayPairing(connection=captureConnection(), force=false, activationId='') {
+  if (globalThis.DSH_REMOTE_E2EE_DISABLED === true) return
+  if (!connection.token || !connection.valid()) return
+  return window.DshRelayAutoPair?.offer({
+    connection:()=>({valid:connection.valid,url:path=>connection.server+path,headers:{authorization:'Bearer '+connection.token},setupId:relaySetupFor(connection)}),
+    onPaired:saveAutoPairedRelay,force,activationId,
+    onStatus:(message,error)=>{if(force&&error&&connection.valid())toast(message,'err')},
+  })
+}
+let relayActivationSync = null
+function syncRelayActivation(activationId, force = false) {
+  if (globalThis.DSH_REMOTE_E2EE_DISABLED === true) return
+  if (!CAP?.isNativePlatform?.() || !/^[a-f0-9]{32}$/.test(activationId || '')) return
+  if (relayActivationSync?.id === activationId && relayActivationSync.connection.valid()) return relayActivationSync.task
+  const connection = captureConnection()
+  const job = { id: activationId, connection }
+  job.task = Promise.resolve(offerLocalRelayPairing(connection, force, activationId))
+    .catch(() => ({ ok: false }))
+    .then(result => {
+      if (!result?.ok && relayActivationSync === job) relayActivationSync = null
+      return result
+    })
+  relayActivationSync = job
+  return job.task
+}
 function apiUrl(path) {
   return (state.server || '') + path
 }
@@ -516,13 +621,13 @@ async function getWsTicket() {
           ...clientIdHeaders(),
         }
       })
-      if (!res.ok) throw Object.assign(new Error('ws ticket HTTP ' + res.status), { unsupported: [404, 405, 501].includes(res.status) })
+      if (!res.ok) throw Object.assign(new Error('ws ticket HTTP ' + res.status), { status: res.status, unsupported: [404, 405, 501].includes(res.status) })
       return res.json()
     }
     const data = await (globalThis.DshNetwork?.readWithDeadline
       ? globalThis.DshNetwork.readWithDeadline(read,8000)
       : read(AbortSignal.timeout(8000)))
-    if (!connection.valid()) throw new Error('stale ws ticket')
+    if (wsTicketPromise !== job || !connection.valid()) throw new Error('stale ws ticket')
     if (!data?.ticket || !Number(data.expiresAt)) throw new Error('invalid ws ticket')
     state.wsTicket = { token, server, value: data.ticket, expiresAt: Number(data.expiresAt) }
     return data.ticket
@@ -570,13 +675,13 @@ async function rpc(method, payload = {}, timeoutMs = 45000, cancellation = null)
   else if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
     opts.signal = AbortSignal.timeout(timeoutMs)
   }
-  const operation = window.DshOperations?.supports(method) && activeGatewayCapability('operations') === true
+  const operation = window.DshOperations?.supports(method) && (window.DshOperations.requiresReceipt?.(method) || activeGatewayCapability('operations') === true)
   const connection = operation ? captureConnection() : null
   const receipt = operation ? await window.DshOperations.execute({ method, payload, url: apiUrl, headers: opts.headers, valid: () => connection.valid() }) : null
   const res = receipt ? { status: 200, ok: true, json: async () => receipt } : await fetch(apiUrl('/api/' + method), opts)
   diagnostic?.end({phase:'response',httpStatus:res.status})
   if (res.status === 401) throw new Error('AUTH')
-  if (!res.ok) throw new Error('HTTP ' + res.status)
+  if (!res.ok) { const error = new Error('HTTP ' + res.status); error.status = res.status; throw error }
   const full = await res.json()
   if (!full?.result) throw new Error(t('err.badResponse'))
   if (!full.result.ok) {
@@ -606,13 +711,31 @@ async function respond(rpcId, value) {
   return receipt?.accepted === true
 }
 
+function operationPendingHost(connection) {
+  try {
+    const url = new URL(connection?.server || '', location.href)
+    return url.host || location.host
+  } catch { return location.host }
+}
+// A durable write may have been applied even if the connection identity changed
+// while its receipt was pending. Never drop that fact silently.
+function notifyPendingOperation(error, connection) {
+  if (connection?.valid()) toast(error.message, 'err')
+  else toast(t('send.unconfirmedSwitched', { host: operationPendingHost(connection) }), 'err')
+}
 async function safeRpc(method, payload, errText) {
   const connection = captureConnection()
-  try { const value = await rpc(method, payload); return connection.valid() ? value : null }
+  try {
+    const value = await rpc(method, payload)
+    if (!connection.valid()) return null
+    if (method === 'session.list' && activeConnectionIssue()) getConnectionMonitor().observeAuth(connection)
+    return value
+  }
   catch (e) {
+    if (e.operationPending) { notifyPendingOperation(e, connection); return null }
     if (!connection.valid()) return null
     if (e.message === 'AUTH') authFailure()
-    else if (e.operationPending) toast(e.message, 'err')
+    else if (e.status === 426) authFailure(426)
     else toast(errText ? `${errText}：${e.message}` : e.message, 'err')
     return null
   }
@@ -623,9 +746,13 @@ let hostDescribeConnection = null
 let hostDescribeRetryTimer = null
 let hostDescribeFailures = 0
 function hostDescriptionText(host) {
-  const detail = t('settings.hostDesc', { version: host.version || t('settings.unknown'), cwd: host.cwd || t('settings.unknown'), n: Number.isSafeInteger(host.attachedSessions) ? host.attachedSessions : t('settings.unknown') })
-  const health = activeGatewayHealth()
-  return health ? detail + ' · ' + t('settings.hostHealth', { status: t(health.upstreamOk ? 'conn.on' : 'conn.off'), http: health.upstreamStatus || '—', mux: health.events?.mux?.connected ? '✓' : '×', host: health.events?.host?.connected ? '✓' : '×', time: health.upstreamCheckedAt ? new Date(health.upstreamCheckedAt).toLocaleTimeString() : '—' }) : detail
+  const detail = t('settings.hostDesc', { version: host?.version || t('settings.unknown'), cwd: host?.cwd || t('settings.unknown'), n: Number.isSafeInteger(host?.attachedSessions) ? host.attachedSessions : t('settings.unknown') })
+  const { links } = connectionSnapshot()
+  const upstream = window.DshNetwork.linkLabel(links.dsh.state, I18N.lang === 'en')
+  const details = [...['mux', 'host'].map(kind => kind + ' ' + window.DshNetwork.linkLabel(links[kind].state, I18N.lang === 'en'))]
+  if (links.dsh.code) details.unshift(links.dsh.code)
+  if (links.dsh.at) details.push(new Date(links.dsh.at).toLocaleTimeString())
+  return [detail, upstream, ...details].join(' · ')
 }
 
 function scheduleHostDescribeRetry() {
@@ -645,13 +772,7 @@ async function refreshHostDescription({ notify = false } = {}) {
   hostDescribeConnection = connection
   const job = (async () => {
     try {
-      if (notify) {
-        const base = String(connection.server || location.origin).replace(/\/+$/, '')
-        const response = await fetch(base + '/health?probe=fresh', { cache: 'no-store', signal: AbortSignal.timeout(6500) })
-        const health = await response.json()
-        if (!connection.valid()) return null
-        if (response.ok && health?.service === 'dsh-remote') state.gatewayHealth[base] = health
-      }
+      if (notify) void refreshConnectionHealth()
       const host = await rpc('host.describe', {}, 5000)
       if (!connection.valid()) return null
       state.hostInfo = host
@@ -661,6 +782,7 @@ async function refreshHostDescription({ notify = false } = {}) {
       const desc = $('host-desc')
       if (desc && host) desc.textContent = hostDescriptionText(host)
       renderOverview()
+      void offerLocalRelayPairing(connection)
       return host
     } catch (error) {
       if (!connection.valid()) return null
@@ -677,12 +799,6 @@ async function refreshHostDescription({ notify = false } = {}) {
   })()
   hostDescribePromise = job
   return job
-}
-
-function authFailure() {
-  toast(t('err.accessDenied'), 'err')
-  showView('view-settings')
-  $('token-desc').textContent = t('token.invalid')
 }
 
 /* ---------------- 多服务器分组管理 + 自动选优 ---------------- */
@@ -714,6 +830,24 @@ function serverKey(server) {
   return serverIdentity(server?.url ?? server, server?.token)
 }
 function serverToken(server) { return normalizedServerToken(server?.token) }
+function groupToken(group = state.activeGroup) {
+  const tokens = [...new Set(groupServers(group).map(serverToken).filter(Boolean))]
+  return tokens.length === 1 ? tokens[0] : ''
+}
+function syncGroupToken(group, token) {
+  const value = normalizedServerToken(token)
+  if (!group || !value) return 0
+  let changed = 0
+  for (const server of groupServers(group)) {
+    if (serverToken(server) === value) continue
+    server.token = value
+    // A pairing/PIN link belongs to the old credential and must not survive a token change.
+    delete server.cacheRelayPin
+    delete server.cacheRelayOrigin
+    changed++
+  }
+  return changed
+}
 function currentServerEntry() {
   return state.servers.find(s => s.url === state.server && serverToken(s) === state.token)
     || state.servers.find(s => s.url === state.server)
@@ -723,7 +857,8 @@ function setCurrentAccessToken(value) {
   const token = normalizedServerToken(value)
   if (!token) return false
   const current = currentServerEntry()
-  if (current) current.token = token
+  // A group is one host/credential: changing the token must not leave siblings on the old one.
+  syncGroupToken(current?.group || state.activeGroup, token)
   state.token = token
   LS.set('token', token)
   saveServers()
@@ -766,7 +901,8 @@ function loadServers() {
   }
   const legacyToken = normalizedServerToken(state.token || LS.get('token', ''))
   state.servers = data.servers.filter(s => s && typeof s.url === 'string')
-    .map(s => ({ id: s.id || newServerId(), url: s.url.replace(/\/+$/, ''), note: s.note || '', group: s.group || '默认', token: s.token == null ? legacyToken : normalizedServerToken(s.token) }))
+    .map(s => ({ id: s.id || newServerId(), url: s.url.replace(/\/+$/, ''), note: s.note || '', group: s.group || '默认', token: s.token == null ? legacyToken : normalizedServerToken(s.token),
+      ...(typeof s.cacheRelayOrigin === 'string' && /^[a-f0-9]{64}$/.test(s.cacheRelayPin || '') ? { cacheRelayOrigin: s.cacheRelayOrigin, cacheRelayPin: s.cacheRelayPin } : {}) }))
   state.groups = Array.isArray(data.groups) && data.groups.length ? data.groups : ['默认']
   state.activeGroup = state.groups.includes(data.activeGroup) ? data.activeGroup : '默认'
   state.autoSelect = data.autoSelect || {}
@@ -805,44 +941,30 @@ function serverCandidates() {
   return list
 }
 
-async function pingServer(base) {
+function pingServer(base, token) {
   const u = String(base || '').replace(/\/+$/, '')
-  if (!u) return Infinity
-  const t0 = performance.now()
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), 3500)
-  try {
-    const res = await fetch(u + '/health?probe=live&t=' + Date.now(), { signal: ctrl.signal, cache: 'no-store' })
-    if (!res.ok) return Infinity
-    const health = await res.json().catch(() => null)
-    if (health && typeof health === 'object') {
+  return DshNetwork.probeGateway(u, {
+    headers: token === undefined ? undefined : { authorization: token ? 'Bearer ' + token : '', 'x-dsh-remote-client': CAP?.isNativePlatform?.() ? 'app' : 'web', ...clientIdHeaders() },
+    onHealth: health => {
       state.gatewayHealth[u] = health
       renderOverview()
-    }
-    return Math.round(performance.now() - t0)
-  } catch {
-    return Infinity
-  } finally {
-    clearTimeout(timer)
-  }
+    },
+  })
 }
 
 function activeGatewayCapability(name) {
-  const capabilities = activeGatewayHealth()?.capabilities
+  const capabilities = activeGatewayHealth({ allowStale: true })?.capabilities
   if (!capabilities || !Object.prototype.hasOwnProperty.call(capabilities, name)) return null
   return Number(capabilities[name]) > 0
 }
 
-function activeGatewayHealth() {
+function activeGatewayHealth({ allowStale = false } = {}) {
   const key = String(state.server || location.origin || '').replace(/\/+$/, '')
   return state.gatewayHealth[key] || null
 }
 
 function dshReachable() {
-  const health = activeGatewayHealth()
-  if (health && typeof health.upstreamOk === 'boolean') return health.upstreamOk
-  if (health && typeof health.upstreamReachable === 'boolean') return health.upstreamReachable
-  return !!state.hostInfo && state.hostInfo.metadataOnly !== true
+  return connectionSnapshot().links.dsh.state === 'ok'
 }
 
 async function selectFastestServer({ silent = false, reconnect = true } = {}) {
@@ -860,7 +982,7 @@ async function selectFastestServer({ silent = false, reconnect = true } = {}) {
     let ms = Infinity
 
     if (state.autoSelect[state.activeGroup] !== false) {
-      const measured = await Promise.all(candidates.map(async (server) => [server, await pingServer(server.url)]))
+      const measured = await Promise.all(candidates.map(async server => [server, await pingServer(server.url, server.token)]))
       if (!valid()) return null
       for (const [server, latency] of measured) state.serverLatency[serverKey(server)] = latency
       best = candidates
@@ -883,7 +1005,6 @@ async function selectFastestServer({ silent = false, reconnect = true } = {}) {
     }
 
     if (!valid()) return null
-    if (typeof window !== 'undefined') window.DshNetwork?.observeLatency(ms)
     renderServers()
     if (chosen !== state.server || chosenToken !== state.token) {
       state.hostInfo = null
@@ -949,20 +1070,51 @@ function closeGroupMenu() {
 }
 
 let groupDrawerReturnFocus = null
+let groupDrawerRoute = null
 
 function groupDrawerOpen() {
-  return !$('group-drawer')?.classList.contains('hidden')
+  return $('group-drawer')?.classList.contains('hidden') === false
+}
+
+async function updateGroupDrawerRoute() {
+  const status = $('group-drawer-connection')
+  if (!status || !groupDrawerOpen()) return
+  if (groupDrawerRoute?.connection.valid()) {
+    status.textContent = t('groups.drawerRoute.' + groupDrawerRoute.category)
+    return
+  }
+  const connection = captureConnection()
+  const base = updateBase()
+  const route = { connection, category: connection.token && base ? 'checking' : 'disconnected' }
+  groupDrawerRoute = route
+  status.textContent = t('groups.drawerRoute.' + route.category)
+  if (route.category === 'disconnected') return
+
+  try {
+    const response = await fetch(adminApiUrl('/admin/api/relay'), {
+      headers: { authorization: 'Bearer ' + connection.token },
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    })
+    const data = response.ok ? await response.json() : null
+    route.category = window.DshRelaySettings?.connectionCategory?.(data, base) || 'unknown'
+  } catch {
+    route.category = 'unknown'
+  }
+  if (groupDrawerRoute === route && connection.valid()) {
+    status.textContent = t('groups.drawerRoute.' + route.category)
+  }
 }
 
 function renderGroupDrawer() {
   const trigger = $('group-drawer-trigger')
   const brandGroup = $('brand-group-name')
-  const current = $('group-drawer-current')
   const list = $('group-drawer-list')
   if (brandGroup) brandGroup.textContent = state.activeGroup
-  if (trigger) trigger.setAttribute('aria-label', t('groups.drawerOpen') + '：' + state.activeGroup)
-  if (current) current.textContent = state.activeGroup
-  if (!list) return
+  if (trigger) trigger.setAttribute('aria-label', t('groups.drawerOpenFor', { group: state.activeGroup }))
+  if (!list || $('group-drawer-groups-panel').hidden || !groupDrawerOpen()) return
+  void updateGroupDrawerRoute()
   list.innerHTML = state.groups.map(group => {
     const servers = groupServers(group)
     const selected = group === state.activeGroup
@@ -974,18 +1126,253 @@ function renderGroupDrawer() {
   }).join('')
 }
 
+function renderGroupDrawerSessions() {
+  const list = $('group-drawer-sessions')
+  if (!list || $('group-drawer-recent').hidden || !groupDrawerOpen()) return
+  const archived = new Set(state.wbArchived || [])
+  const sessions = state.sessions.filter(session => isVisibleSession(session) && !archived.has(session.sessionId))
+    .sort((a, b) => sessionSortTime(b) - sessionSortTime(a)).slice(0, 5)
+  $('group-drawer-recent-empty').hidden = sessions.length > 0
+  const rows = sessions.map(session => {
+    const id = session.sessionId
+    const title = esc(sessionLabelOf(session))
+    const current = id === state.current && !$('view-session').classList.contains('hidden')
+    return `<button type="button" class="group-drawer-session${current ? ' current' : ''}" data-drawer-session="${esc(id)}"${current ? ' aria-current="true"' : ''}>
+      <span class="group-drawer-session-title" title="${title}">${title}</span>
+      <span class="group-drawer-session-meta">${esc(sessionWorkspaceName(session))}</span>
+    </button>`
+  }).join('')
+  if (list.innerHTML === rows) return
+  const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.drawerSession : null
+  list.innerHTML = rows
+  if (focusedId) {
+    const focus = [...list.children].find(row => row.dataset.drawerSession === focusedId) || $('group-drawer-panel-title')
+    focus.focus({ preventScroll: true })
+  }
+}
+
+const GROUP_DRAWER_SHORTCUT_PREFS = 'groupDrawerHiddenShortcutsV1'
+
+function readGroupDrawerHiddenShortcuts() {
+  const stored = cacheRead(GROUP_DRAWER_SHORTCUT_PREFS)
+  return new Set(Array.isArray(stored) ? stored.filter(key => typeof key === 'string') : [])
+}
+
+function applyGroupDrawerShortcuts(hidden) {
+  for (const shortcut of $('group-drawer').querySelectorAll('[data-drawer-shortcut]')) {
+    shortcut.hidden = hidden.has(shortcut.dataset.drawerShortcut)
+  }
+}
+
+function saveGroupDrawerShortcuts(hidden) {
+  if (!LS.set(GROUP_DRAWER_SHORTCUT_PREFS, JSON.stringify([...hidden]))) {
+    toast(t('groups.drawerSaveFailed'), 'err')
+    return false
+  }
+  applyGroupDrawerShortcuts(hidden)
+  return true
+}
+
+function renderGroupDrawerEditor() {
+  const options = $('group-drawer-shortcut-options')
+  const rows = [...$('group-drawer').querySelectorAll('[data-drawer-shortcut]')].map(shortcut => {
+    const row = document.createElement('label')
+    const name = document.createElement('span')
+    const checkbox = document.createElement('input')
+    row.className = 'group-drawer-toggle'
+    name.textContent = t(shortcut.dataset.i18nAria)
+    checkbox.type = 'checkbox'
+    checkbox.checked = !shortcut.hidden
+    checkbox.dataset.drawerShortcutSetting = shortcut.dataset.drawerShortcut
+    row.append(shortcut.querySelector('svg').cloneNode(true), name, checkbox)
+    return row
+  })
+  options.replaceChildren(...rows)
+}
+
+const GROUP_DRAWER_PREVIEW_LIMIT = 6
+let groupDrawerPreviewRead = null
+
+function isGroupDrawerPanel(name) {
+  return groupDrawerOpen() && $('group-drawer').dataset.panel === name
+}
+
+async function renderGroupDrawerNewSession() {
+  const connection = captureConnection()
+  const preview = new AbortController()
+  groupDrawerPreviewRead = preview
+  const current = () => isGroupDrawerPanel('new') && connection.valid() && groupDrawerPreviewRead === preview
+  const form = $('group-drawer-new-form')
+  const status = $('group-drawer-new-status')
+  form.hidden = true
+  status.hidden = false
+  $('group-drawer-new-connect').hidden = !!connection.token
+  status.textContent = t(connection.token ? 'session.loading' : 'groups.drawerConnectFirst')
+  if (!connection.token) return
+  form.append($('new-session-card'))
+  try {
+    if (!await prepareNewSessionForm('', current)) return
+    status.hidden = true
+    form.hidden = false
+  } catch {
+    if (current()) status.textContent = t('groups.drawerPreviewFailed')
+  }
+}
+
+function groupDrawerPreviewRow(title, meta, icon = '') {
+  return `<div class="group-drawer-preview-row">${icon}<div class="group-drawer-option-copy">
+    <span class="group-drawer-option-name" title="${esc(title)}">${esc(title)}</span>
+    <span class="group-drawer-option-meta">${esc(meta)}</span>
+  </div></div>`
+}
+
+async function readGroupDrawerPreview(name, url, headers, render) {
+  const status = $('group-drawer-' + name + '-status')
+  const list = $('group-drawer-' + name + '-list')
+  const connection = captureConnection()
+  list.replaceChildren()
+  status.textContent = t(connection.token ? 'session.loading' : 'groups.drawerConnectFirst')
+  if (!connection.token) return
+  const controller = new AbortController()
+  groupDrawerPreviewRead = controller
+  const current = () => groupDrawerPreviewRead === controller && !controller.signal.aborted && connection.valid() && isGroupDrawerPanel(name)
+  try {
+    const response = await fetch(url, { headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
+    if (!response.ok) throw Error('preview request failed')
+    const data = await response.json()
+    if (current()) render(data, list, status)
+  } catch {
+    if (current()) status.textContent = t('groups.drawerPreviewFailed')
+  }
+}
+
+function renderGroupDrawerFiles() {
+  const path = $('group-drawer-files-path')
+  path.hidden = true
+  const workspace = workspaceById(state.fs.workspaceId)
+  const target = (state.fs.loaded && state.fs.path) || workspace?.path || ''
+  void readGroupDrawerPreview('files', fsApiUrl('/list', { path: target }), fsHeaders(), (data, list, status) => {
+    if (!Array.isArray(data.entries)) throw Error('invalid file list')
+    path.textContent = data.path || target
+    path.hidden = !path.textContent
+    status.textContent = t(data.entries.length ? 'groups.drawerFileCount' : 'fs.emptyDir', { n: data.entries.length })
+    list.innerHTML = data.entries.slice(0, GROUP_DRAWER_PREVIEW_LIMIT).map(entry => {
+      const isDir = entry.type === 'dir'
+      return groupDrawerPreviewRow(entry.name, isDir ? t('fs.dir') : fmtSize(entry.size), fsIconSvg(isDir))
+    }).join('')
+  })
+}
+
+function renderGroupDrawerPlugins() {
+  const config = optionalPluginConfig()
+  void readGroupDrawerPreview('plugins', config.url('/remote/api/plugins/state'), config.headers, (data, list, status) => {
+    if (data.ok !== true || !Array.isArray(data.items)) throw Error('invalid plugin state')
+    const plugins = data.items.filter(item => item?.name).sort((a, b) => Number(!!b.enabled) - Number(!!a.enabled))
+    status.textContent = t(plugins.length ? 'groups.drawerPluginCount' : 'groups.drawerNoPlugins', { n: plugins.length })
+    list.innerHTML = plugins.slice(0, GROUP_DRAWER_PREVIEW_LIMIT).map(item => {
+      const stateLabel = t(item.enabled ? 'groups.drawerPluginEnabled' : 'groups.drawerPluginDisabled')
+      const meta = item.version ? item.version + ' · ' + stateLabel : stateLabel
+      return groupDrawerPreviewRow(item.displayName || item.name, meta)
+    }).join('')
+  })
+}
+
+function renderGroupDrawerOperations() {
+  if (!isGroupDrawerPanel('operations')) return
+  const pending = [
+    ...state.approvals.map(item => ({ sessionId: item.sessionId, title: t('pending.approvalTitle', { tool: item.toolName || t('tool.default') }) })),
+    ...state.questions.map(item => ({ sessionId: item.sessionId, title: item.questions?.[0]?.question || t('notify.questionTitle') })),
+  ]
+  const receipts = window.DshOperations?.pending().length || 0
+  $('group-drawer-pending-summary').textContent = t(pending.length ? 'pending.count' : 'pending.empty', { n: pending.length })
+  $('group-drawer-receipts-summary').textContent = t(receipts ? 'groups.drawerReceipts' : 'groups.drawerNoReceipts', { n: receipts })
+  $('group-drawer-pending-list').innerHTML = pending.slice(0, GROUP_DRAWER_PREVIEW_LIMIT)
+    .map(item => groupDrawerPreviewRow(item.title, titleOf(state.byId.get(item.sessionId)))).join('')
+}
+
+function renderGroupDrawerSettings() {
+  const rows = [...$('settings-home').querySelectorAll('[data-settings-group], #btn-host-schedule')].filter(row => !row.hidden)
+  $('group-drawer-settings-list').innerHTML = rows.map(row => {
+    const target = row.dataset.settingsGroup
+    const title = row.querySelector('.setting-name')?.textContent || row.textContent.trim()
+    const description = row.querySelector('.setting-desc')?.textContent || ''
+    return `<button type="button" class="group-drawer-preview-row" ${target ? `data-drawer-setting="${esc(target)}"` : 'data-drawer-view="view-schedule"'}>
+      <span class="group-drawer-option-copy"><span class="group-drawer-option-name">${esc(title)}</span>
+      ${description ? `<span class="group-drawer-option-meta">${esc(description)}</span>` : ''}</span>
+      <span aria-hidden="true">›</span></button>`
+  }).join('')
+}
+
+function renderGroupDrawerVersion() {
+  const version = activeGatewayHealth()?.version
+  $('group-drawer-gateway-version').textContent = version ? 'v' + version : '—'
+}
+
+function setGroupDrawerPanel(name, moveFocus = true) {
+  const drawer = $('group-drawer')
+  const previous = drawer.dataset.panel || ''
+  if (previous !== name) {
+    groupDrawerPreviewRead?.abort()
+    groupDrawerPreviewRead = null
+    if (['new', 'search'].includes(previous) && customSelectCurrent?.select.closest('[data-drawer-panel]')?.dataset.drawerPanel === previous) {
+      closeCustomSelect({ restoreFocus: false })
+    }
+    if (previous === 'new') $('modal-new-session').append($('new-session-card'))
+  }
+  let active
+  let previousTrigger
+  for (const button of drawer.querySelectorAll('[data-drawer-open-panel]')) {
+    const key = button.dataset.drawerOpenPanel
+    button.setAttribute('aria-expanded', String(key === name))
+    if (key === name) active = button
+    if (key === previous) previousTrigger = button
+  }
+  drawer.dataset.panel = active ? name : ''
+  $('group-drawer-panel').hidden = !active
+  for (const section of drawer.querySelectorAll('[data-drawer-panel]')) {
+    section.hidden = section.dataset.drawerPanel !== drawer.dataset.panel
+  }
+  if (!active) {
+    if (moveFocus) previousTrigger?.focus({ preventScroll: true })
+    return
+  }
+  const title = $('group-drawer-panel-title')
+  title.textContent = t(active.dataset.i18nAria)
+  drawer.querySelector('.group-drawer-body').scrollTop = 0
+  if (name === 'recent') renderGroupDrawerSessions()
+  if (name === 'groups') renderGroupDrawer()
+  if (name === 'edit') renderGroupDrawerEditor()
+  if (name === 'search') refreshDrawerSearch()
+  if (name === 'new') void renderGroupDrawerNewSession()
+  if (name === 'files') renderGroupDrawerFiles()
+  if (name === 'operations') renderGroupDrawerOperations()
+  if (name === 'plugins') renderGroupDrawerPlugins()
+  if (name === 'settings') renderGroupDrawerSettings()
+  if (name === 'version') renderGroupDrawerVersion()
+  if (moveFocus) title.focus({ preventScroll: true })
+}
+
+function backGroupDrawer() {
+  if ($('group-drawer').dataset.panel) setGroupDrawerPanel('')
+  else closeGroupDrawer()
+}
+
 function openGroupDrawer() {
   const drawer = $('group-drawer')
   const backdrop = $('group-drawer-backdrop')
   const trigger = $('group-drawer-trigger')
   if (!drawer || !backdrop || !trigger) return
-  renderGroupDrawer()
-  groupDrawerReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : trigger
+  groupDrawerReturnFocus = document.activeElement === $('btn-session-more') ? document.activeElement : trigger
   drawer.classList.remove('hidden')
   backdrop.classList.remove('hidden')
   document.body.classList.add('group-drawer-open')
   trigger.setAttribute('aria-expanded', 'true')
-  requestAnimationFrame(() => (drawer.querySelector('[data-quick-group].current') || drawer.querySelector('[data-quick-group]') || drawer).focus({ preventScroll: true }))
+  applyGroupDrawerShortcuts(readGroupDrawerHiddenShortcuts())
+  setGroupDrawerPanel('', false)
+  drawer.querySelector('.group-drawer-icons').scrollTop = 0
+  requestAnimationFrame(() => {
+    if (groupDrawerOpen()) $('group-drawer-close')?.focus({ preventScroll: true })
+  })
 }
 
 function closeGroupDrawer({ restoreFocus = true } = {}) {
@@ -993,24 +1380,27 @@ function closeGroupDrawer({ restoreFocus = true } = {}) {
   const backdrop = $('group-drawer-backdrop')
   const trigger = $('group-drawer-trigger')
   if (!drawer || !backdrop || drawer.classList.contains('hidden')) return
+  setGroupDrawerPanel('', false)
   drawer.classList.add('hidden')
   backdrop.classList.add('hidden')
   document.body.classList.remove('group-drawer-open')
   trigger?.setAttribute('aria-expanded', 'false')
   if (restoreFocus) (groupDrawerReturnFocus || trigger)?.focus({ preventScroll: true })
   groupDrawerReturnFocus = null
+  groupDrawerRoute = null
 }
 
 function keepGroupDrawerFocus(event) {
-  if (!groupDrawerOpen()) return
+  if (!groupDrawerOpen() || customSelectCurrent) return
   if (event.key === 'Escape') {
     event.preventDefault()
-    closeGroupDrawer()
+    backGroupDrawer()
     return
   }
   if (event.key !== 'Tab') return
   const drawer = $('group-drawer')
-  const targets = [...drawer.querySelectorAll('button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])')]
+  const targets = [...drawer.querySelectorAll('button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])')]
+    .filter(element => element.getClientRects().length)
   if (!targets.length) return
   const first = targets[0]
   const last = targets[targets.length - 1]
@@ -1027,9 +1417,12 @@ function renderServers() {
     const list = groupServers(g)
     const auto = state.autoSelect[g] !== false
     const activeManual = state.groupActive[g] || ''
+    const tokens = new Set(list.map(serverToken).filter(Boolean))
+    const mixedToken = tokens.size > 1
     return `<div class="srv-group" data-group="${esc(g)}">
       <div class="srv-group-head">
         <button class="srv-group-name" data-group-name="${esc(g)}"><span class="srv-group-label">${g === state.activeGroup ? '▾' : '▸'} ${esc(g)}</span><span class="srv-group-count">${list.length}</span></button>
+        ${mixedToken ? `<button class="srv-group-sync mini-btn" data-sync-group="${esc(g)}" title="${I18N.lang === 'en' ? 'This group has mixed tokens; use the current connection token for all addresses' : '本组地址令牌不一致，点击用当前连接令牌统一'}">${I18N.lang === 'en' ? 'Sync token' : '统一令牌'}</button>` : ''}
         <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" title="${t('groups.speedTest')}">⚡</button>
         <label class="switch small" title="${t('groups.autoSelect')}">
           <input type="checkbox" data-auto-group="${esc(g)}" ${auto ? 'checked' : ''}>
@@ -1068,6 +1461,20 @@ function renderServers() {
     b.addEventListener('dblclick', () => renameGroup(b.dataset.groupName))
   })
   box.querySelectorAll('[data-speed-group]').forEach(b => b.addEventListener('click', () => { state.activeGroup = b.dataset.speedGroup; saveServers(); selectFastestServer({ silent: false }) }))
+  box.querySelectorAll('[data-sync-group]').forEach(b => b.addEventListener('click', () => {
+    const group = b.dataset.syncGroup
+    const token = normalizedServerToken(state.token)
+    if (!token) return toast(I18N.lang === 'en' ? 'No current token to sync.' : '当前没有可用的令牌。', 'err')
+    const count = groupServers(group).length
+    const message = I18N.lang === 'en'
+      ? `Use the current connection token for all ${count} addresses in group "${group}"?`
+      : `用当前连接令牌统一组「${group}」的 ${count} 个地址？`
+    if (!window.confirm(message)) return
+    const changed = syncGroupToken(group, token)
+    saveServers(); renderServers()
+    toast(I18N.lang === 'en' ? `Token synced for ${changed} address(es).` : `已同步 ${changed} 个地址的令牌。`, 'ok')
+    if (state.token) selectFastestServer({ silent: true })
+  }))
   box.querySelectorAll('[data-auto-group]').forEach(chk => chk.addEventListener('change', (e) => {
     const g = e.target.dataset.autoGroup
     state.autoSelect[g] = e.target.checked
@@ -1123,10 +1530,17 @@ async function addServer() {
   } catch {
     return toast(t('servers.badProtocol'), 'err')
   }
-  const token = normalizedServerToken(state.token)
+  const group = state.activeGroup
+  const tokens = new Set(groupServers(group).map(serverToken).filter(Boolean))
+  if (tokens.size > 1) {
+    return toast(I18N.lang === 'en'
+      ? 'This group has mixed tokens. Unify them before adding another address.'
+      : '本组地址令牌不一致，请先点击「统一令牌」再添加地址。', 'err')
+  }
+  const token = tokens.size === 1 ? [...tokens][0] : normalizedServerToken(state.token)
   if (state.servers.some(s => serverIdentity(s.url, serverToken(s)) === serverIdentity(raw, token))) return toast(t('servers.duplicate'))
   let note = prompt(t('servers.promptNote'), '') || ''
-  state.servers.push({ id: newServerId(), url: raw, note: note.trim(), group: state.activeGroup, token })
+  state.servers.push({ id: newServerId(), url: raw, note: note.trim(), group, token })
   saveServers()
   if (input) input.value = ''
   renderServers()
@@ -1155,10 +1569,17 @@ function editServer(id) {
   if (group === null) return
   const wasActive = state.server === s.url && state.token === serverToken(s)
   const changedActiveUrl = wasActive && state.server !== raw
+  const previousToken = serverToken(s)
+  if (s.url !== raw || serverToken(s) !== token) {
+    delete s.cacheRelayOrigin
+    delete s.cacheRelayPin
+  }
   s.url = raw
   s.note = note.trim()
   s.group = ensureGroup(group.trim() || '默认')
   s.token = token
+  // Editing one address changes the credential for the whole group, not just this row.
+  if (previousToken !== token) syncGroupToken(s.group, token)
   if (wasActive) {
     if (changedActiveUrl) resetFsForServer()
     state.server = raw
@@ -1174,6 +1595,16 @@ function editServer(id) {
 function removeServer(id) {
   const s = state.servers.find(x => x.id === id)
   if (!s) return
+  const token = serverToken(s), peer = verifiedCachePeer(s.url, token)
+  const scopes = [cacheKeyFor('history', [s.url, token])]
+  if (peer && !state.servers.some(other => other.id !== id && serverToken(other) === token && verifiedCachePeer(other.url, token) === peer)) {
+    scopes.push(historyCacheScope(s.url, token))
+  }
+  for (const scope of scopes) {
+    void window.DshImageCache?.clear(scope)
+    void window.DshHistory.cacheClear(scope)
+    clearSessionCache(scope)
+  }
   state.servers = state.servers.filter(x => x.id !== id)
   const wasActive = state.server === s.url && state.token === serverToken(s)
   // 清理该组手动指定
@@ -1242,380 +1673,262 @@ function deleteGroup(name) {
 }
 
 /* ---------------- 事件流 (WebSocket + 轮询降级) ---------------- */
-const streams = {}
-state.streamsOk = { mux: false, host: false }
-const streamMeta = {
-  mux: { generation: 0, attempt: 0, failures: 0, retryTimer: null },
-  host: { generation: 0, attempt: 0, failures: 0, retryTimer: null },
-}
-let pollTimer = null
-let wsRetryTimer = null
-let connTickTimer = null
-let reconnectInfo = null
+var connectionHealthMonitor
+var realtimeStreams
+var recoveryPending
+var realtimeWasHidden = false
+var lastRealtimeRecovery = 0
 
-function clearStreamTimers(ws) {
-  if (!ws) return
-  if (ws._retryTimer) clearTimeout(ws._retryTimer)
-  ws._retryTimer = null
+function connectionHeaders(connection) {
+  return { authorization: 'Bearer ' + connection.token, 'x-dsh-remote-client': CAP?.isNativePlatform?.() ? 'app' : 'web', ...clientIdHeaders() }
 }
 
-function streamIsCurrent(kind, ws, generation) {
-  return streams[kind] === ws && streamMeta[kind].generation === generation
+function eventPollUrl(connection) {
+  return (connection.server || '') + '/api/events.poll'
 }
 
-function aggregateStreamFailures() {
-  state.errCount = Math.max(streamMeta.mux.failures, streamMeta.host.failures)
+function getConnectionMonitor() {
+  return connectionHealthMonitor ??= new window.DshNetwork.ConnectionMonitor({
+    capture: captureConnection, online: () => navigator.onLine !== false,
+    healthUrl: (connection, probe) => String(connection.server || location.origin).replace(/\/+$/, '') + '/health?probe=' + probe,
+    onHealth: (connection, health) => {
+      const key = String(connection.server || location.origin).replace(/\/+$/, '')
+      state.gatewayHealth[key] = health
+    },
+    pollUrl: eventPollUrl, headers: connectionHeaders, changed: updateConn,
+  })
 }
 
-function markStreamInfo(kind, patch) {
-  state.streamInfo[kind] = { ...state.streamInfo[kind], ...patch }
+function refreshConnectionHealth() {
+  return getConnectionMonitor().check()
 }
 
-function allStreamsOpen() {
-  return streams.mux?.readyState === WebSocket.OPEN && streams.host?.readyState === WebSocket.OPEN
+function connectionSnapshot() {
+  const monitor = getConnectionMonitor()
+  const sample = monitor.current()
+  const channels = {}
+  for (const kind of ['mux', 'host']) {
+    const channel = realtimeStreams?.channels[kind]
+    const link = channel?.link || { state: 'checking' }
+    const collector = monitor.recentHealth()?.events?.[kind]
+    channels[kind] = collector?.connected === false && (link.state === 'ws' || link.state === 'poll')
+      ? { ...link, transport: link.state, state: 'degraded', code: kind.toUpperCase() + '_COLLECTOR_DOWN', at: sample.gateway.at }
+      : link
+  }
+  const syncing = !state.current ? { state: 'idle' } : state.history.loading || state.history.source === 'syncing'
+    ? { state: 'checking' } : state.history.source === 'error'
+      ? { state: 'degraded', code: 'SESSION_SYNC_FAILED' }
+      : { state: state.sessionRecovery.status === 'cached' ? 'cached' : 'ok' }
+  return monitor.snapshot({
+    configured: !!state.token, online: navigator.onLine !== false,
+    recovering: !!recoveryPending || Object.values(channels).some(link => link.state === 'recovering'),
+    channels, syncing
+  })
 }
 
-function clearStreamRetry(kind) {
-  const meta = streamMeta[kind]
-  if (meta.retryTimer) clearTimeout(meta.retryTimer)
-  meta.retryTimer = null
+function activeConnectionIssue() {
+  return connectionHealthMonitor?.current().auth.httpStatus || null
 }
 
-function closeStream(kind) {
-  const meta = streamMeta[kind]
-  clearStreamRetry(kind)
-  meta.generation++
-  const ws = streams[kind]
-  streams[kind] = null
-  state.streamsOk[kind] = false
-  try { ws?.close() } catch {}
+function authFailure(status = 401) {
+  const previous = activeConnectionIssue()
+  getConnectionMonitor().observeAuth(captureConnection(), status)
+  if (!previous) toast(t(status === 426 ? 'conn.pairingNotice' : 'conn.authNotice'), 'err')
 }
 
-function clearConnTick() {
-  clearInterval(connTickTimer)
-  connTickTimer = null
-}
-
-function startConnTick() {
-  if (connTickTimer) return
-  connTickTimer = setInterval(() => {
-    updateConn()
-    if (!reconnectInfo || state.streamMode === 'poll' || !navigator.onLine ||
-        (streams.mux?.readyState === WebSocket.OPEN && streams.host?.readyState === WebSocket.OPEN)) {
-      clearConnTick()
+function getRealtimeStreams() {
+  return realtimeStreams ??= new window.DshNetwork.RealtimeStreams({
+    capture: captureConnection,
+    enabled: () => !!state.token && navigator.onLine !== false && !document.hidden && !realtimeWasHidden,
+    ticket: getWsTicket,
+    scope: () => ({ client: CAP?.isNativePlatform?.() ? 'app' : 'web', id: CLIENT_ID }),
+    headers: connectionHeaders,
+    pollUrl: eventPollUrl,
+    continuity: kind => {
+      const version = Number(activeGatewayHealth({ allowStale: true })?.capabilities?.streamContinuity)
+      return version >= 2 || (version >= 1 && kind === 'mux')
+    },
+    auth: (connection, status) => {
+      if (!connection.valid()) return
+      if (status === 401 || status === 426) authFailure(status)
+      else getConnectionMonitor().observeAuth(connection)
+    },
+    poll: pollKind,
+    pollStarted: kind => {
+      state.pollSeq[kind] = 0
+      delete state.pollSeq[kind + 'Epoch']
+      if (kind === 'mux') refreshAll()
+    },
+    changed: () => {
+      for (const kind of ['mux', 'host']) state.streamsOk[kind] = realtimeStreams.channels[kind].link.state === 'ws'
+      state.streamMode = Object.values(realtimeStreams.channels).some(channel => channel.poll) ? 'poll' : 'ws'
+      updateConn()
+    },
+    frame: (kind, frame) => kind === 'mux' ? onMuxFrame(frame) : onHostFrame(frame),
+    opened: (kind, restoring) => {
+      if (kind === 'mux') {
+        if (!restoring) { state.approvals = []; state.questions = []; renderPending() }
+        refreshAll()
+        resyncAfterStreamOpen()
+      } else if (state.streamsOk.mux) resyncAfterStreamOpen()
+      if (state.streamsOk.mux && state.streamsOk.host) void refreshHostDescription()
     }
-  }, 1000)
+  })
 }
 
-function setReconnect(delay) {
-  reconnectInfo = { at: Date.now() + delay }
-  startConnTick()
-  updateConn()
-}
-
-function clearReconnect() {
-  reconnectInfo = null
-  clearConnTick()
+function resetRealtimeConnection() {
+  if (recoveryPending) clearTimeout(recoveryPending)
+  recoveryPending = null
+  lastRealtimeRecovery = 0
+  realtimeStreams?.reset()
+  connectionHealthMonitor?.reset()
+  window.DshNetwork?.resetLatency()
+  state.streamsOk = { mux: false, host: false }
+  state.streamMode = 'ws'
+  state.pollSeq = { mux: 0, host: 0 }
 }
 
 function openStreams() {
-  if (!state.token) return
-  if (state.streamMode !== 'poll') state.streamMode = 'ws'
-  openStream('mux', onMuxFrame, true)
-  openStream('host', onHostFrame, false)
+  if (!state.token || navigator.onLine === false || document.hidden || realtimeWasHidden) return
+  void refreshConnectionHealth()
+  getRealtimeStreams().repair()
 }
 
-function openStream(kind, handler, refreshOnOpen, isRestore, ticket = null) {
-  if (!state.token) return
-  if (ticket === null) {
-    if (streams[kind] && [WebSocket.OPEN, WebSocket.CONNECTING].includes(streams[kind].readyState)) return
-    const connection=captureConnection(), generation=streamMeta[kind].generation
-    const valid=()=>connection.valid() && generation===streamMeta[kind].generation
-    void getWsTicket().then((value) => {
-      if (valid()) openStream(kind, handler, refreshOnOpen, isRestore, value)
-    }).catch((error) => {
-      // 兼容旧网关/插件副本: ticket 接口不可用时临时回退旧 token 握手。
-      if (!valid()) return
-      if (error.unsupported) openStream(kind, handler, refreshOnOpen, isRestore, '')
-      else {
-        clearStreamRetry(kind)
-        const meta = streamMeta[kind]
-        meta.failures++
-        aggregateStreamFailures()
-        if (state.streamMode !== 'poll' && meta.failures >= 3) { enterPollMode(); return }
-        const delay = Math.round(Math.min(1500 * 2 ** Math.min(meta.attempt++, 6), 60000) * (0.8 + Math.random() * 0.4))
-        meta.retryTimer = setTimeout(() => { meta.retryTimer = null; if (valid() && navigator.onLine) openStream(kind, handler, refreshOnOpen, isRestore) }, delay)
-        setReconnect(delay)
-      }
-    })
-    return
-  }
-  let base
-  if (state.server) {
-    base = state.server.replace(/^http/, 'ws')
-  } else {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    base = `${proto}//${location.host}`
-  }
-  const clientMark = CAP?.isNativePlatform?.() ? 'app' : 'web'
-  const auth = ticket ? `ticket=${encodeURIComponent(ticket)}` : `token=${encodeURIComponent(state.token)}`
-  const clientId = CLIENT_ID ? `&clientId=${encodeURIComponent(CLIENT_ID)}` : ''
-  const streamUrl = `${base}/api/events.${kind}?${auth}&client=${clientMark}${clientId}`
-  const current = streams[kind]
-  if (current?._streamUrl === streamUrl &&
-      (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) return
-  if (current && current._streamUrl !== streamUrl) {
-    streamMeta[kind].attempt = 0
-    streamMeta[kind].failures = 0
-    aggregateStreamFailures()
-  }
-  closeStream(kind)
-  const meta = streamMeta[kind]
-  const generation = meta.generation
-  const ws = new WebSocket(streamUrl)
-  streams[kind] = ws
-  ws._streamUrl = streamUrl
-  ws._generation = generation
-  ws._isRestore = !!isRestore
-  ws.onopen = () => {
-    if (!streamIsCurrent(kind, ws, generation)) return
-    globalThis.DshDiagnostics?.record('stream.state',{channel:kind,status:'open',attempt:meta.failures})
-    state.streamsOk[kind] = true
-    markStreamInfo(kind, { status: 'open', lastOpenAt: Date.now(), lastCloseCode: 0, lastCloseReason: '' })
-    meta.attempt = 0
-    meta.failures = 0
-    aggregateStreamFailures()
-    clearStreamTimers(ws)
-    // DSH mux/host 是只下行 WebSocket, 浏览器不能发送应用层 ping。
-    // 网关负责 RFC6455 Ping/Pong, 前端只监听业务帧和 close 事件。
-    if (state.streamMode === 'poll' && allStreamsOpen()) {
-      stopPolling()
-      state.streamMode = 'ws'
-    }
-    if (allStreamsOpen()) clearReconnect()
-    updateConn()
-    // mux 每次(重)连接都会重放“仍待处理”的审批/提问基线:
-    // 先清空旧列表, 避免“桌面已自定义回答, 手机漏收 question/resolved”后永久残留。
-    if (kind === 'mux') {
-      state.approvals = []
-      state.questions = []
-      renderPending()
-    }
-    if (refreshOnOpen) refreshAll()
-    if (allStreamsOpen()) {
-      resyncAfterStreamOpen()
-      void pingServer(state.server || location.origin)
-      void refreshHostDescription()
-    }
-  }
-  ws.onmessage = (msg) => {
-    if (!streamIsCurrent(kind, ws, generation)) return
-    state.streamsOk[kind] = true
-    updateConn()
-    try {
-      const full = JSON.parse(msg.data)
-      handler(full)
-    } catch {}
-  }
-  ws.onclose = (event) => {
-    clearStreamTimers(ws)
-    if (!streamIsCurrent(kind, ws, generation)) return
-    streams[kind] = null
-    state.streamsOk[kind] = false
-    markStreamInfo(kind, {
-      status: 'closed',
-      lastCloseAt: Date.now(),
-      lastCloseCode: Number(event.code) || 0,
-      lastCloseReason: String(event.reason || '').slice(0, 200),
-    })
-    globalThis.DshDiagnostics?.record('stream.state',{channel:kind,status:'closed',closeCode:Number(event.code)||0,attempt:meta.failures+1})
-    meta.failures++
-    aggregateStreamFailures()
-    updateConn()
-    if (!navigator.onLine) { clearReconnect(); return }
-    // 任一通道连续失败 3 次就降级轮询；另一个通道不会清零它的失败计数。
-    if (state.streamMode !== 'poll' && meta.failures >= 3) { enterPollMode(); return }
-    // 多服务器: 连续掉线若干次就重测速, 自动换到当前可达的最快地址
-    if (state.servers.length && meta.failures % 5 === 0) setTimeout(() => selectFastestServer({ silent: true }), 300)
-    // VPN/跨地域链路使用更宽松的指数退避: 1.5s 起步, 最大 60s, 带 20% 抖动。
-    const attempt = meta.attempt++
-    const baseDelay = Math.min(1500 * Math.pow(2, attempt), 60000)
-    const delay = Math.round(baseDelay * (0.8 + Math.random() * 0.4))
-    globalThis.DshDiagnostics?.record('stream.retry',{channel:kind,attempt:meta.attempt,delayMs:delay})
-    setReconnect(delay)
-    clearStreamRetry(kind)
-    meta.retryTimer = setTimeout(() => {
-      meta.retryTimer = null
-      if (state.token && navigator.onLine) openStream(kind, handler, refreshOnOpen, state.streamMode === 'poll')
-    }, delay)
-  }
-  ws.onerror = () => { try { ws.close() } catch {} }
+function markRealtimeBackgrounded() {
+  if (realtimeWasHidden) return
+  realtimeWasHidden = true
+  if (recoveryPending) clearTimeout(recoveryPending)
+  recoveryPending = null
+  realtimeStreams?.suspend()
+  connectionHealthMonitor?.suspend()
 }
 
-/* ---------------- 轮询降级模式 ---------------- */
-function enterPollMode() {
-  globalThis.DshDiagnostics?.record('poll.state',{status:'poll'})
-  if (state.streamMode === 'poll') return
-  state.streamMode = 'poll'
-  state.pollSeq = { mux: 0, host: 0 }
-  state.streamsOk = { mux: false, host: false }
-  closeStream('mux')
-  closeStream('host')
-  refreshAll()
-  startPolling()
+function recoverRealtime() {
+  if (document.hidden || !state.token || navigator.onLine === false || recoveryPending) return
+  if (!realtimeWasHidden && Date.now() - lastRealtimeRecovery < 750) return
+  recoveryPending = setTimeout(() => {
+    recoveryPending = null
+    if (document.hidden || navigator.onLine === false || !state.token) return
+    if (realtimeWasHidden) {
+      realtimeWasHidden = false
+      wsTicketPromise = null
+      wsTicketConnection = null
+      getRealtimeStreams().resume()
+    }
+    lastRealtimeRecovery = Date.now()
+    openStreams()
+    recoverSessionHistory()
+    updateConn()
+  }, 120)
   updateConn()
 }
 
-function stopPolling() {
-  pollInFlight?.stop()
-  pollInFlight = null
-  clearInterval(pollTimer); pollTimer = null
-  clearInterval(wsRetryTimer); wsRetryTimer = null
-}
-function startPolling() {
-  stopPolling()
-  pollTimer = setInterval(pollOnce, 4000)
-  wsRetryTimer = setInterval(tryRestoreWs, 30000)
-  void pollOnce()
-}
-let pollInFlight = null
-async function pollOnce() {
-  if (state.streamMode !== 'poll') return
-  if (!pollInFlight) pollInFlight = new window.DshNetwork.PollLoop({
-    active: () => state.streamMode === 'poll' && !!state.token,
-    capture: () => { const connection = captureConnection(), cursors = state.pollSeq; return { valid: () => connection.valid() && state.pollSeq === cursors } },
-    read: pollKind
-  })
-  return pollInFlight.tick()
-}
+window.addEventListener('offline', () => {
+  resetRealtimeConnection()
+  updateConn()
+})
+window.addEventListener('online', recoverRealtime)
+// Only an actual interface type change starts a new route. Effective type is
+// a latency estimate and can change without the phone changing networks.
+let networkConnectionType = navigator.connection?.type
+navigator.connection?.addEventListener?.('change', () => {
+  const type = navigator.connection.type
+  if (!type || type === networkConnectionType) return
+  networkConnectionType = type
+  resetRealtimeConnection()
+  if (document.hidden || !state.token) return
+  recoverRealtime()
+  if (state.servers.length) void selectFastestServer({ silent: true })
+})
+
+setInterval(() => {
+  if (!document.hidden && state.token && navigator.onLine !== false) {
+    openStreams()
+    sessionSyncTick()
+  }
+}, window.DshNetwork.CHECK_INTERVAL_MS)
 
 async function pollKind(kind, cancellation) {
-  if (state.streamMode !== 'poll') return
+  if (!getRealtimeStreams().isPolling(kind)) return
   const connection = captureConnection(), cursors = state.pollSeq
-  const valid = () => connection.valid() && state.streamMode === 'poll' && state.pollSeq === cursors && !cancellation?.aborted
+  const valid = () => connection.valid() && getRealtimeStreams().isPolling(kind) && state.pollSeq === cursors && !cancellation?.aborted
   const since = state.pollSeq[kind] || 0
   let res, data
   try {
-    const timeoutMs = window.DshNetwork?.profile().pollTimeout || 30000
-    const headers = { authorization: 'Bearer ' + state.token, 'x-dsh-remote-client': CAP?.isNativePlatform?.() ? 'app' : 'web', ...clientIdHeaders() }
     const read = async signal => {
-      const response = await fetch(apiUrl(`/api/events.poll?kind=${kind}&since=${since}&wait=25000&epoch=${encodeURIComponent(cursors[kind + "Epoch"] || "")}`), { ...(signal ? { signal } : {}), headers })
-      return {res:response,data:response.ok ? await response.json() : null}
+      const query = new URLSearchParams({ kind, since: String(since), wait: '25000', epoch: cursors[kind + 'Epoch'] || '' })
+      const response = await fetch(eventPollUrl(connection) + '?' + query, { signal, headers: connectionHeaders(connection) })
+      return { res: response, data: response.ok ? await response.json() : null }
     }
-    let result
-    if(globalThis.DshNetwork?.readWithDeadline)result=await globalThis.DshNetwork.readWithDeadline(read,timeoutMs,cancellation)
-    else {
-      const timeout = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined
-      const signal = cancellation && timeout && typeof AbortSignal.any === 'function' ? AbortSignal.any([cancellation, timeout]) : timeout || cancellation
-      result=await read(signal)
-    }
-    res=result.res;data=result.data
-  } catch { return }
+    const result = await window.DshNetwork.readWithDeadline(read, window.DshNetwork.profile().pollTimeout, cancellation)
+    res = result.res
+    data = result.data
+  } catch (error) {
+    if (valid()) getRealtimeStreams().pollResult(kind, false, error.name === 'TimeoutError' ? 'POLL_TIMEOUT' : 'POLL_REQUEST_FAILED')
+    return
+  }
   if (!valid()) return
-  if (res.status === 401) { authFailure(); return }
-  if (!res.ok) return
-  if (!valid()) return
-  if (!data || !Array.isArray(data.events)) return
+  if (res.status === 401 || res.status === 426) authFailure(res.status)
+  const received = res.ok && Array.isArray(data?.events)
+  getRealtimeStreams().pollResult(kind, received, received ? '' : res.ok ? 'POLL_RESPONSE_INVALID' : 'POLL_HTTP_' + res.status)
+  if (!received) return
+  getConnectionMonitor().observeAuth(connection)
   // 网关重启或客户端离线过久后，游标可能落后于内存环形缓冲；
   // 从当前缓冲重新接收，并刷新权威会话列表，避免静默漏事件。
-  const reset = data.reset === true || (!!data.epoch && !!cursors[kind + 'Epoch'] && cursors[kind + 'Epoch'] !== data.epoch) || data.truncated === true || (typeof data.latestSeq === 'number' && data.latestSeq < since)
-  if (reset) {
-    state.pollSeq[kind] = 0
-    if (kind === 'mux') {
-      state.approvals = []
-      state.questions = []
-      renderPending()
-    }
-    scheduleRefresh()
-    if (state.current) void resyncCurrentSession()
-  }
-  if (data.epoch) cursors[kind + 'Epoch'] = data.epoch
-  for (const frame of data.baseline || []) { if (kind === 'mux') onMuxFrame(frame); else onHostFrame(frame) }
-  for (const item of data.events) {
-    if (item.seq > (state.pollSeq[kind] || 0)) {
-      state.pollSeq[kind] = item.seq
-      if (kind === 'mux') onMuxFrame(item.event)
-      else onHostFrame(item.event)
-    }
-  }
+  window.DshNetwork.replayPollPage(cursors, kind, data, {
+    onReset() {
+      if (kind === 'mux') {
+        state.approvals = []
+        state.questions = []
+        renderPending()
+      }
+      scheduleRefresh()
+      if (state.current) void resyncCurrentSession()
+    },
+    beforeReplay(events, effectiveSince) {
+      if (kind !== 'mux' || !window.NativeBackground?.handlePendingEvent) return
+      // Mark resolved requests before replaying the baseline to avoid duplicate notifications.
+      for (const item of events) {
+        const payload = item.event?.payload
+        if (item.seq > effectiveSince && ['approval/resolved', 'question/resolved'].includes(payload?.type)) {
+          window.NativeBackground.handlePendingEvent(bgBase(), state.token || '', JSON.stringify(item.event), false)
+        }
+      }
+    },
+    apply: frame => kind === 'mux' ? onMuxFrame(frame) : onHostFrame(frame),
+  })
   return data.waitSupported === true ? 100 : 4000
 }
 
-function tryRestoreWs() {
-  if (state.streamMode !== 'poll' || !state.token) return
-  // 轮询继续跑，等 WS 真正 onopen 后再切回，避免重连窗口丢事件
-  if (!streams.mux && !streamMeta.mux.retryTimer) openStream('mux', onMuxFrame, true, true)
-  if (!streams.host && !streamMeta.host.retryTimer) openStream('host', onHostFrame, false, true)
-}
-
-/* 回前台恢复: 强制重排修复 MIUI WebView 后台切回时 sticky 顶栏不绘制的问题 */
+/* Restore the mobile layout when Android's WebView becomes visible. */
 function onResume() {
-  if (document.visibilityState !== 'visible') return
+  if (document.hidden) return
   applyNativeInsets()
-  // 视图状态与 body class 兜底同步(会话页顶栏按设计隐藏, 主页必须恢复显示)
   document.body.classList.toggle('in-session', !$('view-session').classList.contains('hidden'))
   const bar = document.querySelector('.topbar')
   if (bar) {
     bar.style.display = 'none'
-    void bar.offsetHeight // 强制回流
+    void bar.offsetHeight
     bar.style.display = ''
   }
   window.scrollTo(0, 0)
-  updateConn()
   void openPendingNavigation()
-  recoverSessionHistory()
-  if(state.token)openStreams()
+  recoverRealtime()
 }
 
-/* 回前台 / 定时兜底: 任何流不在 OPEN 就重连; 多服务器时顺便重测速 */
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') {
-    onResume()
-    if (window.NativeBackground?.getPendingNavigation?.()) return
-    if (state.servers.length) selectFastestServer({ silent: true })
-    else if (state.token) repairMissingStreams()
-  }
+  if (document.hidden) markRealtimeBackgrounded()
+  else onResume()
 })
 window.addEventListener('pageshow', onResume)
 setInterval(() => {
-  if (document.visibilityState === 'visible' && state.token) {
-    repairMissingStreams()
-    sessionSyncTick()
-  }
-}, 15000)
-// 多服务器: 每 5 分钟重测一次延迟, 网络环境变化(离开 Wi-Fi / 挂上 Tailscale)时自动换线
-setInterval(() => {
-  if (document.visibilityState === 'visible' && state.servers.length) selectFastestServer({ silent: true })
+  if (!document.hidden && state.servers.length) void selectFastestServer({ silent: true })
 }, 300000)
-
-/* 网络感知: 离线立刻关 WS + 显示离线, 在线立即重连 */
-window.addEventListener('offline', () => {
-  clearReconnect()
-  closeStream('mux')
-  closeStream('host')
-  if (state.streamMode === 'poll') stopPolling()
-  updateConn()
-})
-window.addEventListener('online', () => {
-  if (!state.token) { updateConn(); return }
-  state.errCount = 0
-  clearReconnect()
-  recoverSessionHistory()
-  openStreams()
-  updateConn()
-})
-// Connection metrics also emit change; only a network type change needs recovery.
-let networkConnectionType=navigator.connection?.type||navigator.connection?.effectiveType
-navigator.connection?.addEventListener?.('change',()=>{
-  const type=navigator.connection.type||navigator.connection.effectiveType
-  if(type===networkConnectionType)return
-  networkConnectionType=type
-  if(document.visibilityState==='visible'&&state.token){recoverSessionHistory();openStreams();if(state.servers.length)void selectFastestServer({silent:true})}
-})
 
 function onMuxFrame(full) {
   const f = full.payload
   if (!f) return
+  if (typeof planReviewController !== 'undefined') planReviewController?.handleFrame?.(full)
   if (f.type === 'session/reasoning') {
     if (f.sessionId === state.current) { applyReasoningBaseline(f.partialReasoning); scheduleReasoningRender() }
     return
@@ -1634,23 +1947,40 @@ function onMuxFrame(full) {
     state.questions = state.questions.filter(q => q.rpcId !== full.rpcId)
     state.questions.push({ ...f, rpcId: full.rpcId })
     notifyPendingRequest(full, t('notify.questionTitle'), f.questions?.map(q => q.question).join(' / ') || t('notify.questionBody'))
-    renderPending(); return
+    renderPending(); if (typeof refreshPlanReview === 'function') refreshPlanReview(); return
   }
   if (f.type === 'question/resolved') {
     clearPendingNotification(f)
     state.questions = state.questions.filter(q => q.rpcId !== f.questionRpcId)
     if (state.questionModal?.rpcId === f.questionRpcId) { $('modal-question').classList.add('hidden'); state.questionModal = null }
-    renderPending(); return
+    renderPending(); if (typeof refreshPlanReview === 'function') refreshPlanReview(); return
   }
-  if (f.type === 'session/queue') { state.queues[f.sessionId] = f.items || []; renderQueue(); return }
+  if (f.type === 'session/queue') {
+    if (hostQueue?.accept(f.sessionId, f.seq) !== false) setSessionQueue(f.sessionId, f.items || [])
+    renderQueue(); return
+  }
   if (f.type === 'session/jobs') { state.jobs[f.sessionId] = f.jobs || []; renderJobs(); return }
-  if (f.type === 'session/projection') { applyProjection(f.sessionId, f.key, f.value, f.seq); return }
+  if (f.type === 'session/projection') {
+    applyProjection(f.sessionId, f.key, f.value, f.seq)
+    if (f.key === 'plan' && f.sessionId === state.current && typeof refreshPlanReview === 'function') refreshPlanReview()
+    if (f.key === 'conversationContinuation' && f.sessionId === state.current) renderHistory()
+    if (f.key === 'agentTeam') window.DshSubagents?.updateTeam?.(f.sessionId, f.value, f.seq)
+    return
+  }
   if (f.type === 'stream/error') { toast(t('stream.error', { msg: f.error?.message || '' }), 'err') }
   if (f.type === 'session/stream-error' && f.sessionId === state.current) { setSessionRecovery('error', f.error?.code === 'session/migration-required' ? t('session.migrationRequired') : f.error?.message); toast(f.error?.code === 'session/migration-required' ? t('session.migrationRequired') : f.error?.message, 'err') }
 }
 function onHostFrame(full) {
   const f = full.payload
   if (!f) return
+  if (f.type === 'host/relay-activation') { void syncRelayActivation(f.activationId); return }
+  if (f.type === 'schedule/changed') { void hostSchedule?.refresh(true); return }
+  if (['host/session-status', 'host/agent-error'].includes(f.type) && typeof window !== 'undefined' && window.NativeBackground?.handleTaskEvent) window.NativeBackground.handleTaskEvent(bgBase(), state.token || '', JSON.stringify(full), f.replay === true)
+  if (f.type === 'host/pinned-sessions-changed') {
+    state.wbPinned = Array.isArray(f.pinnedSessionIds) ? f.pinnedSessionIds : []
+    renderSessions()
+    return
+  }
   if (['host/session-added', 'host/session-removed', 'host/workspace-changed', 'host/workspace-removed', 'host/workspace-order-changed', 'host/archived-sessions-changed'].includes(f.type)) return scheduleRefresh()
   if (f.type === 'host/session-activity') {
     const session = state.byId.get(f.sessionId)
@@ -1661,7 +1991,7 @@ function onHostFrame(full) {
   if (f.type === 'host/session-status') {
     if (f.running && state.runtimeErrors?.delete(f.sessionId) && state.current === f.sessionId) renderHistory()
     const s = state.byId.get(f.sessionId)
-    if (s) { s.running = f.running; if (f.running) s.error = false; if (state.current === f.sessionId) { renderSessionCards(); updateCancelBtn(); renderSessionSub(); updateSessionStatus() } }
+    if (s) { s.running = f.running; if (f.running) s.error = false; if (state.current === f.sessionId) { renderSessionCards(); updateCancelBtn(); renderSessionSub(); updateSessionStatus(); renderQueue() } }
     if (!f.running) scheduleSessionSync(f.sessionId)
     return
   }
@@ -1796,6 +2126,10 @@ function observeCompactionEvent(sessionId, event, meta = {}) {
 
 function onSessionEvent(sessionId, event, meta = {}) {
   if (!event) return
+  if (state.current === sessionId) state.composerFiles?.observe?.([event])
+  if (typeof planReviewController !== 'undefined') planReviewController?.handleEvent?.(sessionId, event)
+  if (typeof turnDiffController !== 'undefined') turnDiffController?.handleEvent?.(sessionId, event)
+  if (['agent/status', 'agent/error', 'turn/start', 'turn/end', 'goal/completed'].includes(event.type) && typeof window !== 'undefined' && window.NativeBackground?.handleTaskEvent) window.NativeBackground.handleTaskEvent(bgBase(), state.token || '', JSON.stringify({ payload: { sessionId, event } }), meta.replay === true)
   const s = state.byId.get(sessionId)
   observeCompactionEvent(sessionId, event, meta)
   if (event.type === 'turn/start' || event.type === 'turn/end') {
@@ -1819,6 +2153,7 @@ function onSessionEvent(sessionId, event, meta = {}) {
     if (state.current === sessionId) renderSessionTitle()
   }
   if (state.current === sessionId) insertLiveEvent(event)
+  if (['plan/mode', 'tool/call', 'tool/result'].includes(event.type) && typeof refreshPlanReview === 'function') refreshPlanReview()
   if (['goal/created', 'goal/updated', 'goal/completed', 'goal/cleared', 'todo/updated', 'plan/updated', 'checkpoint/created'].includes(event.type)) scheduleRefresh()
 }
 
@@ -1843,7 +2178,7 @@ async function refreshSessions() {
   if (!v) {
     // 网关不可达: 用上次成功的会话列表兜底, 用户仍能打开历史缓存
     if (!state.sessions.length) {
-      const cached = cacheRead(CACHE.sessions, [])
+      const cached = readCachedSessions()
       if (Array.isArray(cached) && cached.length) {
         state.sessions = cached
         state.byId = new Map(cached.map(s => [s.sessionId, s]))
@@ -1862,15 +2197,16 @@ async function refreshSessions() {
     state.subagentSessions[id] = merged
   }
   applyPendingProjections()
-  cacheWrite(CACHE.sessions, state.sessions.slice(0, 80))
+  writeSessionCache(state.sessions)
   if(typeof window!=='undefined')window.DshDoctorEntry?.consumeSessionLink(openSession,state.byId)
   renderSessions()
   refreshWorkbench()
+  if (typeof sessionManager !== 'undefined') sessionManager?.hydrate?.()
 }
 
 function removeLocalSessionRecord(sessionId) {
   if (!sessionId) return
-  void window.DshHistory.cacheRemove(historyCacheScope(),sessionId)
+  for (const scope of connectionCacheReadKeys('history')) void window.DshHistory.cacheRemove(scope,sessionId)
   state.sessions = state.sessions.filter(session => session?.sessionId !== sessionId)
   state.byId.delete(sessionId)
   state.pendingProjections.delete(sessionId)
@@ -1879,7 +2215,7 @@ function removeLocalSessionRecord(sessionId) {
   delete state.queues[sessionId]
   delete state.jobs[sessionId]
   LS.del(historyCacheScope()) // Also discard the obsolete monolithic cache.
-  cacheWrite(CACHE.sessions, state.sessions.slice(0, 80))
+  writeSessionCache(state.sessions)
 }
 
 function proj(s, key, d) { return s?.projections?.values?.[key] ?? d }
@@ -2002,9 +2338,11 @@ function rememberRuntimeError(sessionId, message) {
   if (sessionId === state.current) { renderHistory(); scheduleSessionSync(sessionId) }
 }
 function resyncAfterStreamOpen() {
+  if (typeof hostSchedule !== 'undefined') void hostSchedule?.refresh(true)
   if (!state.current || Date.now() - state.lastStreamResyncAt < 1200) return
   state.lastStreamResyncAt = Date.now()
-  void refreshAll().then(() => resyncCurrentSession())
+  if (typeof hostQueue !== 'undefined') hostQueue?.reconnect()
+  scheduleSessionSync(state.current, 0)
 }
 function sessionTitleValue(s) {
   const value = proj(s, 'title', '')
@@ -2057,8 +2395,12 @@ function setGoalCollapsed(sessionId, goal, collapsed) {
 
 function updatePendingBadge() {
   const pending = state.approvals.length + state.questions.length
-  $('nav-pending').classList.toggle('hidden', pending === 0)
-  if (pending) $('nav-pending').textContent = pending
+  for (const id of ['nav-pending', 'group-drawer-pending']) {
+    const badge = $(id)
+    if (!badge) continue
+    badge.classList.toggle('hidden', pending === 0)
+    badge.textContent = pending || ''
+  }
 }
 
 /* ---------------- 工作台与归档会话 ---------------- */
@@ -2126,7 +2468,10 @@ function orderedWorkspaceItems(items) {
 }
 function orderedWorkspaceSessions(workspaceId, items) {
   const { value } = workbenchOrderScopeValue()
-  return orderedItems(items, value.sessionIds?.[String(workspaceId)], item => item.sessionId)
+  const pinned = new Set(state.wbPinned || [])
+  const ordered = orderedItems(items, value.sessionIds?.[String(workspaceId)], item => item.sessionId)
+  // Host pinning outranks the client-side manual order in every grouped view.
+  return ordered.sort((a, b) => Number(pinned.has(b.sessionId)) - Number(pinned.has(a.sessionId)))
 }
 function saveWorkbenchOrder(mutator) {
   const { store, value } = workbenchOrderScopeValue()
@@ -2196,7 +2541,7 @@ function renderWorkspaceNavigation() {
   }
   const selectedWorkspace = workspaceById(state.workspaceFilter)
   const pathBox = $('session-workspace-path')
-  if (pathBox) pathBox.textContent = selectedWorkspace?.path || (state.workspaceFilter === WORKSPACE_UNGROUPED ? t('workspace.ungrouped') : t('workspace.allPath'))
+  if (pathBox) pathBox.textContent = selectedWorkspace?.path || ''
   const filesButton = $('session-workspace-files')
   if (filesButton) filesButton.disabled = !selectedWorkspace
 
@@ -2241,10 +2586,12 @@ async function refreshWorkbench({ discover = false } = {}) {
     if (!valid()) return
     if (value) state.wbProjects = Array.isArray(value.items) ? value.items : []
     if (value) state.wbArchived = Array.isArray(value.archivedSessionIds) ? value.archivedSessionIds : []
+    if (value) state.wbPinned = Array.isArray(value.pinnedSessionIds) ? value.pinnedSessionIds : []
   } catch {
     if (!valid()) return
     state.wbProjects = []
     state.wbArchived = []
+    state.wbPinned = []
   }
   // 以磁盘实际目录为准同步工作台项目：删除目录后不再残留，新增子目录自动收纳。
   if (discover && state.wb?.bound && state.wb.path) {
@@ -2280,6 +2627,7 @@ async function refreshWorkbench({ discover = false } = {}) {
   renderWorkspaceNavigation()
   renderWorkbench()
   renderSessions()
+  if (typeof sessionManager !== 'undefined') sessionManager?.hydrate?.()
 }
 function renderWorkbench() {
   const bar = $('workbench-bar')
@@ -2381,20 +2729,25 @@ function commitWorkspaceGroupOrder(order) {
 }
 function sortedSessions() {
   const items = topLevelSessions()
+  const pinned = new Set(state.wbPinned || [])
+  const pinRank = session => pinned.has(session.sessionId) ? 0 : 1
   if (state.sessionSort === 'workspace') {
     return items.sort((a, b) => {
+      const byPin = pinRank(a) - pinRank(b)
+      if (byPin) return byPin
       const aw = sessionCwd(a) || '\uffff'
       const bw = sessionCwd(b) || '\uffff'
       const byWorkspace = aw.localeCompare(bw, undefined, { numeric: true, sensitivity: 'base' })
       return byWorkspace || (sessionSortTime(b) - sessionSortTime(a))
     })
   }
-  return items.sort((a, b) => sessionSortTime(b) - sessionSortTime(a))
+  return items.sort((a, b) => pinRank(a) - pinRank(b) || sessionSortTime(b) - sessionSortTime(a))
 }
 function renderSessions() {
   const list = $('session-list')
   const allItems = sortedSessions()
   const archivedSet = new Set(state.wbArchived || [])
+  const pinnedSet = new Set(state.wbPinned || [])
   const visible = allItems.filter(s => {
     if (!state.workspaceFilter) return true
     if (state.workspaceFilter === WORKSPACE_UNGROUPED) return !workspaceForSession(s)
@@ -2407,6 +2760,7 @@ function renderSessions() {
       const workspace = sessionWorkspaceLabel(s)
       const workspaceTitle = sessionWorkspaceName(s)
       const title = sessionLabelOf(s)
+      const isPinned = pinnedSet.has(s.sessionId)
       const goal = goalOf(s)
       const pending = (state.approvals.some(a => a.sessionId === s.sessionId) || state.questions.some(q => q.sessionId === s.sessionId)) ? 'pending' : ''
       const queueN = (state.queues[s.sessionId] || []).filter(i => i.placement === 'queued').length
@@ -2415,18 +2769,22 @@ function renderSessions() {
       if (pending) dots.push('pending')
       const badge = goal ? `<span class="sc-badge ${goal.phase === 'active' ? 'goal-active' : ''}">${esc(t('sessions.goalBadge', { phase: goal.phase || '?' }))}</span>` : ''
       const queueBadge = queueN ? `<span class="sc-badge">${esc(t('sessions.queueBadge', { n: queueN }))}</span>` : ''
-      const archiveButton = archivedSet.has(s.sessionId) ? '' : `<button type="button" class="sc-archive-btn" data-archive-session="${esc(s.sessionId)}">${esc(t('session.archive'))}</button>`
+      const archiveButton = archivedSet.has(s.sessionId)
+        ? `<button type="button" class="sc-archive-btn" data-unarchive-session="${esc(s.sessionId)}">${esc(t('session.unarchive'))}</button>`
+        : `<button type="button" class="sc-archive-btn" data-archive-session="${esc(s.sessionId)}">${esc(t('session.archive'))}</button>`
       return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}" role="button" tabindex="0" aria-label="${esc(sessionLabelOf(s))}">
         <div class="session-card ${state.current === s.sessionId ? 'current' : ''}">
-        <div class="sc-title">${esc(title)}</div>
+        <div class="sc-title">${isPinned ? '<span class="sc-pin" aria-label="' + esc(t('sessions.pinned')) + '">📌</span> ' : ''}${esc(title)}</div>
         <div class="sc-meta">
-          <span class="sc-dot ${dots.join(' ')}"></span>
+          <span class="sc-workspace" title="${esc(workspace)}">${esc(workspaceTitle)}</span>
           <span>${fmtTime(sessionSortTime(s))}</span>
+        </div>
+        ${dots.length || badge || queueBadge ? `<div class="sc-status">
+          ${dots.length ? `<span class="sc-dot ${dots.join(' ')}"></span>` : ''}
           ${s.running ? '<span>' + t('sessions.running') + '</span>' : ''}
           ${badge}${queueBadge}
-        </div>
-        <div class="sc-workspace" title="${esc(workspace)}">⌂ ${esc(workspaceTitle)}</div>
-        <span class="sc-arrow">›</span>
+        </div>` : ''}
+        <span class="sc-arrow" aria-hidden="true">›</span>
         </div>
         ${archiveButton}
       </div>`
@@ -2476,6 +2834,7 @@ function renderSessions() {
     <div class="stat pending"><div class="v">${pending}</div><div class="k">${t('sessions.statPending')}</div></div>
     <div class="stat ctx"><div class="v">${visible.length}</div><div class="k">${t('sessions.statTotal')}</div></div>`
   updatePendingBadge()
+  renderGroupDrawerSessions()
 }
 
 /* ---------------- 会话详情 ---------------- */
@@ -2503,16 +2862,45 @@ async function archiveEmptySessionOnLeave(sessionId, leaving = false) {
   finally { emptySessionCleanup.delete(sessionId) }
 }
 
+const composerDrafts = new Map()
+function stashComposerDraft(sessionId = state.current) {
+  const input = $('composer-input')
+  if (!sessionId || !input) return
+  const text = input.value
+  if (text) composerDrafts.set(sessionId, text)
+  else composerDrafts.delete(sessionId)
+}
+function restoreComposerDraft(sessionId) {
+  const input = $('composer-input')
+  if (!input) return
+  const text = composerDrafts.get(sessionId) || ''
+  if (input.value === text) return
+  input.value = text
+  if (typeof autosize === 'function') autosize(input)
+}
+
 async function openSession(id) {
   globalThis.DshDiagnostics?.record('session.open',{phase:'start',sessionId:id,server:state.server})
-  if (state.current && state.current !== id) void archiveEmptySessionOnLeave(state.current,true)
+  if (state.current && state.current !== id) {
+    if (typeof stashComposerDraft === 'function') stashComposerDraft(state.current)
+    // Attachments belong to the conversation that added them, never to the next one.
+    if (typeof clearComposerImages === 'function') clearComposerImages()
+    state.composerFiles?.clear()
+    if (typeof hideComposerMenu === 'function') hideComposerMenu()
+    try { $('composer-image-menu')?.classList?.add('hidden') } catch {}
+    void archiveEmptySessionOnLeave(state.current,true)
+  }
   cancelHistoryLoad()
   state.current = id
+  if (typeof syncComposerToolsScope === 'function') syncComposerToolsScope()
+  if (typeof planReviewController !== 'undefined') planReviewController?.setSession?.(id)
   setSessionRecovery('loading')
   state.history = emptyHistory()
   const openingHistory=state.history, openingConnection=captureConnection()
   document.body.classList.add('in-session')
   showView('view-session')
+  if (typeof restoreComposerDraft === 'function') restoreComposerDraft(id)
+  if (typeof updateContextRing === 'function') updateContextRing()
   $('btn-rename-session').classList.remove('hidden')
   $('btn-archive-session').classList.toggle('hidden', (state.wbArchived || []).includes(id))
   $('session-cards').innerHTML = ''
@@ -2521,6 +2909,7 @@ async function openSession(id) {
   $('history').innerHTML = '<div class="empty">' + t('history.loading') + '</div>'
   renderQueue()
   renderSessionPending()
+  if (typeof hostQueue !== 'undefined') hostQueue?.reconnect()
   void refreshCompactionStatus(id)
   getConversationView().reset()
   try { const restored=await restoreCachedHistory();globalThis.DshDiagnostics?.record('history.cache',{phase:restored?'hit':'miss',sessionId:id}) } catch(error) {
@@ -2555,15 +2944,25 @@ function shouldDiscardEmptySession(sessionId) {
 async function closeSession() {
   globalThis.DshDiagnostics?.record('session.back',{phase:'start',sessionId:state.current,loading:state.history.loading,loaded:state.history.loaded,renderErrors:state.history.renderError?1:0})
   const sessionId = state.current
-  const parentId = state.byId.get(sessionId)?.parentSessionId
+  if (typeof stashComposerDraft === 'function') stashComposerDraft(sessionId)
+  const closing = state.byId.get(sessionId)
+  // Ordinary forks also carry parentSessionId; only a subagent record returns to its parent.
+  const parentId = closing?.origin === 'subagent' ? closing.parentSessionId : null
   if (parentId && parentId !== sessionId) {
     setComposerFullscreen(false);clearComposerImages();hideComposerMenu()
+    try { $('composer-image-menu')?.classList?.add('hidden') } catch {}
     return openSession(parentId)
   }
   const wasLoading = state.history.loading
   cancelHistoryLoad()
   const connection=captureConnection(),discard=!wasLoading&&shouldDiscardEmptySession(sessionId)
   state.current = null
+  state.composerFiles?.clear()
+  if (typeof updateContextRing === 'function') updateContextRing()
+  if (typeof syncComposerToolsScope === 'function') syncComposerToolsScope()
+  if (typeof planReviewController !== 'undefined') planReviewController?.setSession?.(null)
+  if (typeof turnDiffController !== 'undefined') turnDiffController?.setSession?.(null)
+  if (typeof planReviewHost !== 'undefined') planReviewHost?.classList.add('hidden')
   state.history = emptyHistory()
   document.body.classList.remove('in-session')
   showView('view-home')
@@ -2589,16 +2988,31 @@ async function closeSession() {
 function bindNativeBack() {
   if (!CAP?.isNativePlatform?.()) return
   try {
-    CAP.Plugins?.App?.addListener?.('appStateChange',({isActive})=>{if(isActive)onResume()})
+    CAP.Plugins?.App?.addListener?.('appStateChange', ({ isActive }) => {
+      if (isActive) onResume()
+      else markRealtimeBackgrounded()
+    })
     CAP.Plugins?.App?.addListener?.('backButton', () => {
+      if (typeof window !== 'undefined' && window.DshSlashSuggestions?.close()) return
       if ($('composer-wrap')?.classList.contains('fs')) { setComposerFullscreen(false); return }
       if (customSelectCurrent) { closeCustomSelect(); return }
-      if (groupDrawerOpen()) { closeGroupDrawer(); return }
+      if (groupDrawerOpen()) { backGroupDrawer(); return }
+      if (typeof window !== 'undefined' && window.DshImagePreview?.closeSaveMenu?.()) return
       if (typeof window !== 'undefined' && window.DshImagePreview?.isOpen?.()) { window.DshImagePreview.close(); return }
+      if (typeof window !== 'undefined' && window.DshExtensions?.closeShortcuts(true)) return
+      if (typeof window !== 'undefined' && window.DshFileInbox?.close()) return
+      // Plain popovers are not .modal or <dialog>; without this the Android back key
+      // skips them and closes the conversation (or the app) instead.
+      const imageMenu = $('composer-image-menu')
+      if (typeof imageMenu?.classList?.contains === 'function' && typeof imageMenu.classList.add === 'function' && !imageMenu.classList.contains('hidden')) { imageMenu.classList.add('hidden'); return }
+      const composerMenu = $('composer-menu')
+      const canHideComposerMenu = typeof hideComposerMenu === 'function' || typeof composerMenu?.classList?.add === 'function'
+      if (canHideComposerMenu && typeof composerMenu?.classList?.contains === 'function' && !composerMenu.classList.contains('hidden')) { if (typeof hideComposerMenu === 'function') hideComposerMenu(); else composerMenu.classList.add('hidden'); return }
+      if (typeof window !== 'undefined' && typeof document.querySelector === 'function' && document.querySelector('.doctor-overlay:not(.hidden)') && typeof window.DshDoctor?.close === 'function') { window.DshDoctor.close(); return }
       const dialog = document.querySelector('dialog[open]')
       if (dialog) { dialog.close(); return }
       const openModal = [...document.querySelectorAll('.modal')].find(m => !m.classList.contains('hidden'))
-      if (openModal) { if (openModal.id === 'modal-notes') closeNotesModal(); else if (openModal.id === 'modal-archive') closeArchiveConfirm(); else if (openModal.id === 'modal-rename') closeRenameSession(); else if (openModal.id === 'modal-app-version-warning') closeAppVersionWarning(false); else if (openModal.id === 'modal-scan-live') closeLiveScan(''); else openModal.classList.add('hidden'); return }   // 先关弹窗
+      if (openModal) { if (openModal.id === 'modal-notes') closeNotesModal(); else if (openModal.id === 'modal-archive') closeArchiveConfirm(); else if (openModal.id === 'modal-rename') closeRenameSession(); else if (openModal.id === 'modal-app-version-warning') closeAppVersionWarning(false); else if (openModal.id === 'modal-scan-live') closeLiveScan(''); else if (openModal.id === 'modal-announcement') { if (state.announcementItems.some(item => item.force)) return; closeAnnouncement(false); return } else openModal.classList.add('hidden'); return }   // 先关弹窗
       if (!$('view-settings').classList.contains('hidden')) {
         if ($('settings-home').classList.contains('hidden')) showSettingsHome()
         else showView('view-home')
@@ -2619,6 +3033,47 @@ function bindNativeBack() {
 function renderSessionTitle() {
   const s = state.byId.get(state.current)
   $('session-title').textContent = s ? titleOf(s) : t('session.unknown')
+  if (typeof updateContextRing === 'function') updateContextRing()
+}
+
+const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * 15
+function formatContextTokens(value) {
+  const n = Number(value) || 0
+  if (n >= 1e6) return (n / 1e6).toFixed(n % 1e6 === 0 ? 0 : 2) + 'M'
+  if (n >= 1e3) return (n / 1e3).toFixed(n % 1e3 === 0 ? 0 : 1) + 'K'
+  return String(Math.round(n))
+}
+// The host publishes contextPressure (dsh-context may also publish contextTimeline);
+// both are plain projections, so the ring works without any plugin installed.
+function contextUsage() {
+  const session = state.byId.get(state.current)
+  if (!session) return null
+  const pressure = proj(session, 'contextPressure')
+  let used = Number(pressure?.pressureTokens), total = Number(pressure?.contextWindow)
+  if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) {
+    const timeline = proj(session, 'contextTimeline')
+    used = Number(timeline?.current?.total)
+    total = Number(timeline?.contextWindow)
+  }
+  if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return null
+  used = Math.max(0, used)
+  return { used, total, ratio: Math.min(1, used / total) }
+}
+function updateContextRing() {
+  const ring = $('context-ring')
+  if (!ring) return
+  const usage = contextUsage()
+  if (!usage) { ring.classList.add('hidden'); return }
+  ring.classList.remove('hidden')
+  ring.dataset.level = usage.ratio >= 0.85 ? 'danger' : usage.ratio >= 0.6 ? 'warn' : 'normal'
+  const fill = $('context-ring-fill')
+  if (fill) fill.style.strokeDashoffset = String(CONTEXT_RING_CIRCUMFERENCE * (1 - usage.ratio))
+  const percent = Math.round(usage.ratio * 100)
+  const label = $('context-ring-label')
+  if (label) label.textContent = percent + '%'
+  const detail = t('context.usage', { used: formatContextTokens(usage.used), total: formatContextTokens(usage.total), percent })
+  ring.title = detail
+  ring.setAttribute('aria-label', detail)
 }
 
 function renderSessionSub() {
@@ -2755,13 +3210,63 @@ function partialReasoningHtml() {
 }
 
 
+function readSessionCache() {
+  if (typeof readCachedSessions === 'function') return readCachedSessions()
+  const scope = historyCacheScope()
+  if (globalThis.DshSessionCache?.read) return globalThis.DshSessionCache.read(scope)
+  const canonical = cacheRead(CACHE.sessions, null)
+  if (Array.isArray(canonical)) return canonical
+  try {
+    const legacy = JSON.parse(LS.get(scope + ':sessions', ''))
+    if (Array.isArray(legacy)) { cacheWrite(CACHE.sessions, legacy); return legacy }
+  } catch {}
+  return null
+}
+function writeSessionCache(list) {
+  const value = Array.isArray(list) ? list.slice(0, 80) : []
+  const keys = typeof connectionCacheReadKeys === 'function' ? connectionCacheReadKeys('sessions') : [CACHE.sessions]
+  let saved = false
+  for (const key of keys) {
+    if (globalThis.DshSessionCache?.writeKey) saved = globalThis.DshSessionCache.writeKey(key, value) || saved
+    else { cacheWrite(key, value); saved = true }
+  }
+  return saved
+}
+function clearSessionCache(scope = historyCacheScope()) {
+  if (globalThis.DshSessionCache?.clear) return globalThis.DshSessionCache.clear(scope)
+  try { LS.del(scope.replace(/^historyCacheV2:/, 'sessionsCacheV2:')) } catch {}
+  try { LS.del(scope + ':sessions') } catch {}
+}
+function clearAllSessionCaches() {
+  if (globalThis.DshSessionCache?.clearAll) return globalThis.DshSessionCache.clearAll()
+  try {
+    const storage = globalThis.localStorage
+    if (!storage) return false
+    for (const key of Object.keys(storage)) {
+      if (key.startsWith('sessionsCacheV2:') || (key.startsWith('historyCacheV2:') && key.endsWith(':sessions'))) storage.removeItem(key)
+    }
+    return true
+  } catch { return false }
+}
+
 function restoreCachedSessionList() {
-  if(state.sessions.length)return
-  try{const items=JSON.parse(LS.get(CACHE.sessions,''));if(!Array.isArray(items))return;state.sessions=items.filter(item=>typeof item?.sessionId==='string').slice(0,80);state.byId=new Map(state.sessions.map(item=>[item.sessionId,item]));renderSessions()}catch{}
+  if (state.sessions.length) return
+  try {
+    const items = readSessionCache()
+    state.sessions = Array.isArray(items) ? items.filter(item => typeof item?.sessionId === 'string').slice(0, 80) : []
+    state.byId = new Map(state.sessions.map(item => [item.sessionId, item]))
+    // Render even when no cache exists: an identity switch must clear the old
+    // connection's list instead of leaving its DOM behind.
+    renderSessions()
+  } catch {}
 }
 
 let conversationView = null
-function historyCacheScope() { return CACHE.history }
+function historyCacheScope(server=state.server,token=state.token) { return connectionCacheKey('history',server,token) }
+function captureChatImage() {
+  const connection=captureConnection(),sessionId=state.current
+  return {scope:historyCacheScope(),valid:()=>connection.valid()&&state.current===sessionId}
+}
 function historySource(value) {
   state.history.source=value
   const el=$('history-source')
@@ -2785,15 +3290,21 @@ function scheduleHistoryCacheSave() {
 }
 async function saveHistoryCache(scope=historyCacheScope(),id=state.current,history=state.history) {
   if(!id||!history.visible.length||history.tailEvicted)return
-  const saved=await window.DshHistory.cacheSave(scope,id,{title:titleOf(state.byId.get(id)),events:history.visible.slice(-250),minSeq:history.visible.slice(-250)[0]?.seq??history.minSeq,hasMore:history.hasMore||history.visible.length>250,partialReasoning:[...history.partialReasoning.values()]})
+  const saved=await window.DshHistory.cacheSave(scope,id,{title:titleOf(state.byId.get(id)),events:history.visible,minSeq:history.minSeq,hasMore:history.hasMore,partialReasoning:[...history.partialReasoning.values()]},250)
   if(!saved&&state.current===id&&state.history===history&&scope===historyCacheScope())historySource('saveFailed')
   if(saved&&state.current===id&&state.history===history&&scope===historyCacheScope()&&['synced','saveFailed'].includes(history.source))historySource('saved')
 }
 async function restoreCachedHistory() {
-  const connection=captureConnection(),id=state.current,history=state.history,scope=historyCacheScope()
+  const connection=captureConnection(),id=state.current,history=state.history
   if(!id)return false
-  const cached=await window.DshHistory.cacheLoad(scope,id,legacyId=>window.DshHistory.decodeLegacy(LS.get(scope,''),legacyId))
-  if(!connection.valid()||state.current!==id||state.history!==history||(history.loaded&&!history.cached)||!cached?.events?.length)return false
+  const valid = () => connection.valid() && state.current === id && state.history === history && (!history.loaded || history.cached)
+  let cached
+  for (const scope of connectionCacheReadKeys('history')) {
+    cached = await window.DshHistory.cacheLoad(scope,id,legacyId=>window.DshHistory.decodeLegacy(LS.get(scope,''),legacyId))
+    if (!valid()) return false
+    if (cached?.events?.length) break
+  }
+  if (!cached?.events?.length) return false
   history.visible=cached.events.slice(-250).filter(entry=>entry?.seq!=null&&shouldShowEvent(entry.event?.type,entry.event)).sort((a,b)=>a.seq-b.seq)
   history.seqs=new Set(history.visible.map(entry=>entry.seq));history.loaded=true;history.cached=true;history.hasMore=cached.events.length>250||cached.hasMore!==false;history.minSeq=cached.events.length>250?(history.visible[0]?.seq??Infinity):Number.isFinite(cached.minSeq)?cached.minSeq:history.visible[0]?.seq??Infinity
   if(cached.title&&!hasSessionTitle(state.byId.get(id)))hydrateSessionProjections(id,{values:{title:cached.title},asOfSeq:0})
@@ -2862,6 +3373,7 @@ async function loadHistory(reset = true) {
     liveReasoning=(history.reasoningVersion||0)!==reasoningVersion?new Map(history.partialReasoning):null
     hydrateSessionProjections(id,v.projections);history.loaded=true
     const incoming=v.events||[],prepared=[]
+    state.composerFiles?.observe?.(incoming)
     let approvalChanged=false
     for (const entry of incoming) {
       const ev=entry?.event
@@ -2885,7 +3397,7 @@ async function loadHistory(reset = true) {
       history.renderError=!!getConversationView().renderErrors
       historySource(history.renderError?'error':'synced');setSessionRecovery(history.renderError?'error':'ready')
       if(approvalChanged)renderApprovalRecords()
-      $('history-hint').textContent=t('history.count',{n:history.visible.filter(entry=>!['turn/start','turn/end'].includes(entry.event?.type)).length})
+      $('history-hint').textContent=t('history.count',{n:history.visible.filter(entry=>entry.event?.type==='user/message'||entry.event?.type==='assistant/message').length})
       diagnostic?.end({phase:history.renderError?'failed':'rendered',count:history.visible.length,renderedCount:getConversationView().end-getConversationView().start,renderErrors:getConversationView().renderErrors||0})
       if(!history.renderError)scheduleHistoryCacheSave()
     } catch(error) { failLoad(error,true) }
@@ -2914,20 +3426,7 @@ function insertLiveEvent(event) {
   scheduleHistoryCacheSave()
 }
 
-function isToolEvent(type) { return type === 'tool/call' || type === 'tool/result' }
-
-/** One collapsed row for a turn's tools and reasoning, matching the desktop conversation rhythm. */
-function activityGroupHtml(group, ctx) {
-  const items = group.items || []
-  if (!items.length) return ''
-  const tools = items.filter(item => item.kind === 'tool').map(item => item.entry)
-  const running = !!group.running
-  const failed = tools.some(entry => entry.view?.toolActivity?.error || entry.event?.data?.error)
-  const body = items.map(item => item.kind === 'reasoning'
-    ? window.DshActivity.reasoning({ text: item.text, key: item.key })
-    : eventHtml(item.entry, ctx)).join('')
-  return `<details class="chat-activity-group${failed ? ' is-error' : ''}${running ? ' is-running' : ''}" data-activity-key="activity-group:${items[0]?.seq ?? ''}"><summary><span class="activity-group-title">${esc(t('activity.group', { n: items.length }))}</span>${running ? `<span class="activity-group-live"><i aria-hidden="true"></i>${esc(t('activity.groupRunning'))}</span>` : ''}<span class="activity-chevron" aria-hidden="true"></span></summary><div class="activity-group-body">${body}</div></details>`
-}
+function isToolEvent(type) { return window.DshActivity?.isToolEvent?.(type) ?? (type === 'tool/call' || type === 'tool/result') }
 
 function filteredEntries() {
   const showTools = LS.get('showTools', '1') !== '0'
@@ -2941,6 +3440,10 @@ function canForkTurnResult() {
   return !!session && session.origin !== 'subagent' && session.formatStatus !== 'migration-required' && activeGatewayCapability('operations') === true
 }
 function bindTurnResultActions() {
+  window.DshChatCopy?.bind($('history'), {
+    capture: () => { const connection = captureConnection(), sessionId = state.current, history = state.history; return { history, valid: () => connection.valid() && state.current === sessionId && state.history === history } },
+    copy: copyText, notice: toast,
+  })
   window.DshTurnResults.bind($('history'), {
     capture: () => {
       const connection = captureConnection(), sessionId = state.current, history = state.history
@@ -2955,8 +3458,9 @@ function bindTurnResultActions() {
       // The fork already returned a confirmed ID. Do not wait for a catalog
       // read before opening it: a reconnecting host can leave that read pending.
       if (!state.byId.has(id)) {
-        const branch = { ...parent, projections: parent?.projections ? JSON.parse(JSON.stringify(parent.projections)) : undefined,
+        const branch = { ...parent, projections: parent?.projections ? { ...JSON.parse(JSON.stringify(parent.projections)), asOfSeq: 0 } : undefined,
           sessionId: id, parentSessionId: context.sessionId, origin: 'fork', running: false, blank: false }
+        if (branch.projections?.values) delete branch.projections.values.conversationContinuation
         state.byId.set(id, branch)
         state.sessions.unshift(branch)
         renderSessions()
@@ -2970,30 +3474,54 @@ function renderHistory(reset=false,mode='auto') {
   const filtered=filteredEntries(),toolNames=new Map()
   for(const entry of state.history.visible){const d=entry.event?.data;if(entry.event?.type==='tool/call'&&d?.callId&&d.name)toolNames.set(d.callId,d.name)}
   state.history.toolNames=toolNames
-  $('history-hint').textContent=t('history.count',{n:state.history.visible.filter(entry=>!['turn/start','turn/end'].includes(entry.event?.type)).length})
+  $('history-hint').textContent=t('history.count',{n:state.history.visible.filter(entry=>entry.event?.type==='user/message'||entry.event?.type==='assistant/message').length})
   let prepared=window.DshActivity?.prepare(filtered)||filtered
   // 弱网精简：尚未返回的调用在完成前不展示，只留已完成的消息与工具结果。
   if(weakStreamTrim())prepared=prepared.filter(entry=>entry.event?.type!=='tool/call'||entry.view?.toolActivity)
   // DSH 0.2.1 also embeds tool blocks in messages; the separated events own the grouped rows.
   state.history.suppressBlockTools = state.history.visible.some(entry => entry.event?.type === 'tool/call')
-  if(window.DshActivity?.group)prepared=window.DshActivity.group(prepared)
-  // Running is a property of the session's current turn, not of an unpaired call:
-  // a finished turn may keep an unmatched call after an interrupt, and the model may be
-  // thinking between tools while the last group is still the active one.
-  const sessionRunning = !!state.byId.get(state.current)?.running
-  const groups = prepared.filter(entry => entry.view?.activityGroup)
-  const activeGroup = groups.at(-1)
-  if (activeGroup) activeGroup.view.activityGroup.running = sessionRunning
+  const activity = window.DshActivity
+  const groupLive = activity?.group && !weakStreamTrim()
+  if(activity?.group)prepared=activity.group(prepared, {
+    liveReasoning: groupLive ? [...state.history.partialReasoning.values()] : [],
+    running: !!state.byId.get(state.current)?.running,
+    suppressBlockTools: state.history.suppressBlockTools,
+    showTools: LS.get('showTools', '1') !== '0',
+  })
   if (window.DshTurnResults) {
     prepared = window.DshTurnResults.decorate(prepared, state.history.visible, { sessionId: state.current, canFork: canForkTurnResult() })
     bindTurnResultActions()
+  }
+  if (typeof turnDiffController !== 'undefined' && turnDiffController) {
+    turnDiffController.setLayout('mobile')
+    turnDiffController.setSession(state.current)
+    if (typeof turnDiffHtmlFor === 'function') prepared = prepared.map(entry => ({ ...entry, view: { ...entry.view, turnDiffHtml: turnDiffHtmlFor(entry) } }))
+  }
+  if (activity?.withContinuation && activeGatewayCapability('sessionContinuation') === true) {
+    const sessionId = state.current, history = state.history, connection = captureConnection()
+    const session = state.byId.get(sessionId)
+    prepared = activity.withContinuation($('history'), prepared, {
+      history, ending: session && session.origin !== 'subagent' && session.formatStatus !== 'migration-required'
+        && !(state.wbArchived || []).includes(sessionId)
+        ? proj(session, 'conversationContinuation') : undefined,
+      valid: () => connection.valid() && state.current === sessionId && state.history === history,
+      render: () => renderHistory(),
+      submit: ending => rpc('session.continue', { sessionId, ending }),
+      failed: error => {
+        if (error.operationPending) notifyPendingOperation(error, connection)
+        else if (connection.valid() && state.current === sessionId && state.history === history) {
+          toast(error.message, 'err'); void resyncCurrentSession()
+        }
+      },
+    })
   }
   if(window.DshActivity?.groupFailures)prepared=window.DshActivity.groupFailures(prepared)
   const hostError = state.runtimeErrors?.get(state.current)
   const recordedError = state.history.visible.some(entry => window.DshActivity?.failure?.(entry.event)?.message === hostError)
   const runtimeHtml = hostError && !recordedError ? window.DshActivity?.failureHtml?.(hostError) || '' : ''
-  getConversationView().set(prepared,{reset,follow:mode==='bottom',live:partialReasoningHtml()+runtimeHtml,hasMore:state.history.hasMore,loading:state.history.loading,emptyLabel:t('history.empty')})
+  getConversationView().set(prepared,{reset,follow:mode==='bottom',live:(groupLive?'':partialReasoningHtml())+runtimeHtml,hasMore:state.history.hasMore,loading:state.history.loading,emptyLabel:t('history.empty')})
   window.DshImagePreview?.hydrate?.($('history'))
+  if (typeof refreshPlanReview === 'function') refreshPlanReview()
 }
 window.applyStreamPreference=()=>{if(state.current)renderHistory(false,'auto')}
 
@@ -3052,13 +3580,14 @@ function bindRail() {
 const INTERESTING_EVENTS = new Set([
   'turn/start', 'turn/end',
   'user/message', 'assistant/message', 'assistant/attempt',
-  'tool/call', 'tool/result',
+  'tool/call', 'tool/result', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
   'agent/status',
   'checkpoint/created', 'compaction/complete', 'compaction/summary',
   'goal/created', 'goal/updated', 'goal/completed', 'goal/cleared',
   'todo/updated', 'plan/updated',
   'question/asked', 'question/resolved',
-  'approval/asked', 'approval/resolved'
+  'approval/asked', 'approval/resolved',
+  'deliverables/presented', 'workspace/changes'
 ])
 function messageSource(data) {
   const source = data?.source ?? data?.message?.source
@@ -3092,12 +3621,15 @@ function eventHtml(entry, ctx = {}) {
   const ev = entry.event || {}
   const data = ev.data || {}
   const type = ev.type || 'event'
-  const failure = window.DshActivity?.failureHtml?.(window.DshActivity.failure(ev)) || ''
+  const failure = window.DshActivity?.failureHtml?.(window.DshActivity.failure(ev), false, entry.view?.continuation) || ''
   if (entry.view?.turnResult) return failure + window.DshTurnResults.html(entry.view.turnResult)
   // Successful boundaries stay quiet; failed turns keep their durable explanation.
-  if (type === 'turn/start' || type === 'turn/end') return failure
+  if (type === 'turn/start') return failure
+  if (type === 'turn/end') return failure + (entry.view?.turnDiffHtml || '')
+  if (type === 'deliverables/presented' || type === 'workspace/changes') return ''
   if (type === 'assistant/attempt') return window.DshActivity?.attemptHtml?.(ev) || ''
-  if (entry.view?.activityGroup) return activityGroupHtml(entry.view.activityGroup, ctx)
+  if (entry.view?.activityTurn) return window.DshActivity.turnHtml(entry.view.activityTurn)
+  if (entry.view?.activityGroup) return window.DshActivity.groupHtml(entry.view.activityGroup, item => eventHtml(item, ctx))
   if (!shouldShowEvent(type, ev)) return ''
   if (window.DshActivity && isToolEvent(type)) return window.DshActivity.toolEvent(entry)
   let inner = ''
@@ -3153,7 +3685,7 @@ function blockHtml(b,index=0,context={}) {
     if (b.type==='tool-call'||b.type==='tool-result') return window.DshActivity.tool({key,name:b.name||b.toolName,...(b.type==='tool-call'?{args:b.arguments??b.args??b.input}:{result:b.result??b.output??b.content??b,error:!!(b.error||b.ok===false||b.isError)})})
   }
   switch (b.type) {
-    case 'text': return `<div class="md">${window.mdToHtml ? window.mdToHtml(b.text ?? '', { fileLinks: true, imageLabel: t('block.image') }) : esc(b.text ?? '')}</div>`
+    case 'text': return window.DshActivity.hasVisibleText(b.text) ? `<div class="md">${window.mdToHtml ? window.mdToHtml(b.text ?? '', { fileLinks: true, imageLabel: t('block.image'), copyCode: true, copyScope: window.DshChatCopy?.scope(state.history), copyCodeLabel: window.I18N?.lang === 'en' ? 'Copy code' : '复制代码' }) : esc(b.text ?? '')}</div>` : ''
     case 'file': if (typeof window !== 'undefined' && window.DshChatFiles) return window.DshChatFiles.render(b); return `<div class="tool">📎 ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
     case 'image': {
       if (b.attachment && window.DshImagePreview) return window.DshImagePreview.attachmentHtml(b.attachment, t('block.image'), state.current)
@@ -3163,7 +3695,7 @@ function blockHtml(b,index=0,context={}) {
     case 'thinking':
     case 'reasoning':
       return `<details class="tool"><summary>${t('block.thinking')}</summary><div class="tool-text">${esc(truncate(String(b.text ?? b.content ?? safeJson(b)), 6000))}</div></details>`
-    case 'code': return `<pre>${esc(b.content ?? b.code ?? '')}</pre>`
+    case 'code': return window.DshChatCopy?.code(b.content ?? b.code ?? '', b.language || b.lang || '', { scope: window.DshChatCopy?.scope(state.history) }) || `<pre>${esc(b.content ?? b.code ?? '')}</pre>`
     case 'tool-call':
       return `<details class="tool"><summary>🔧 ${esc(b.name || b.toolName || t('block.toolCall'))}</summary><pre>${esc(truncate(safeJson(b.arguments ?? b), 4000))}</pre></details>`
     case 'tool-result':
@@ -3246,27 +3778,25 @@ async function renderSessionCards() {
 
   if (goal && !isGoalTerminal(goal)) {
     const collapsed = isGoalCollapsed(sessionId, goal)
-    html += `<div class="goal-disclosure${collapsed ? ' is-collapsed' : ''}">
+    html += `<div data-deck-kind="goal" class="goal-disclosure${collapsed ? ' is-collapsed' : ''}">
       <div id="goal-panel-mobile" class="card goal-card${collapsed ? ' hidden' : ''}">
-        <div class="goal-card-head"><div class="card-title">${t('goal.title')}</div>
+        <div class="goal-card-head"><div class="card-title">${esc(window.DshSessionDeck?.goalState(goal.phase) || goal.phase || t('goal.title'))}</div>
           <button type="button" class="goal-collapse-btn" data-goal-collapse="1" aria-expanded="true" aria-controls="goal-panel-mobile" title="${esc(t('goal.collapse'))}"><span aria-hidden="true">›</span>${t('goal.collapseShort')}</button>
         </div>
         <div class="goal-obj">${esc(goal.objective || '')}</div>
-        <div class="goal-phase">phase: ${esc(goal.phase || '?')} · revision ${goal.revision ?? '?'}</div>
         <div class="goal-actions">
           ${goal.phase === 'active' ? '<button class="mini-btn" data-goal="pause">' + t('goal.pause') + '</button>' : '<button class="mini-btn" data-goal="resume">' + t('goal.resume') + '</button>'}
           <button class="mini-btn" data-goal="complete">${t('goal.complete')}</button>
-          <button class="mini-btn" data-goal="edit">${t('goal.edit')}</button>
-          <button class="mini-btn" data-goal="clear">${t('goal.clear')}</button>
+          <details class="deck-more" data-deck-details="goal-${esc(goal.id || '')}"><summary>${I18N.lang === 'en' ? 'More' : '更多'}</summary><div class="deck-full-content">${esc(goal.objective || '')}<p>revision ${esc(goal.revision ?? '?')}</p></div><div class="goal-actions"><button class="mini-btn" data-goal="edit">${t('goal.edit')}</button><button class="mini-btn" data-goal="clear">${t('goal.clear')}</button></div></details>
         </div>
       </div>
       <button type="button" class="goal-side-tab${collapsed ? '' : ' hidden'}" data-goal-collapse="0" aria-expanded="false" aria-controls="goal-panel-mobile" aria-label="${esc(t('goal.expand'))}" title="${esc(t('goal.expand'))}"><span aria-hidden="true">‹</span><span>${t('goal.title')}</span><small>${t('goal.collapsedHint')}</small></button>
     </div>`
   }
   if (todos?.items?.length) {
-    html += `<div class="card"><div class="card-title">${t('todos.title')}</div>${todos.items.map(t =>
+    html += `<div data-deck-kind="todos" class="card">${window.DshSessionDeck?.taskHtml(todos.items) || `<div class="card-title">${t('todos.title')}</div>${todos.items.map(t =>
       `<div><span class="pill ${t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'active' : ''}">${esc(t.status || 'pending')}</span>${esc(t.content || '')}</div>`
-    ).join('')}</div>`
+    ).join('')}`}</div>`
   }
   box.innerHTML = html
   box.querySelectorAll('[data-goal]').forEach(btn =>
@@ -3330,7 +3860,7 @@ async function interruptSubagent(childId, parentId = state.current) {
   const result = await safeRpc('subagent.interrupt', { parentSessionId: parentId, childSessionId: childId, mode: 'continuable' }, t('subagent.interruptFailed'))
   if (result == null || !connection.valid() || state.current !== rootId) return
   toast(t('subagent.interruptSubmitted'), 'ok')
-  setTimeout(renderSessionCards, 600)
+  return true
 }
 
 /* ---------------- 发送 / 取消 / 快捷菜单 ---------------- */
@@ -3492,6 +4022,7 @@ function renderComposerImages() {
 }
 
 function clearComposerImages() {
+  state.composerImagePreparing = null
   state.composerImages.splice(0).forEach(item => { try { URL.revokeObjectURL(item.url) } catch {} })
   renderComposerImages()
 }
@@ -3505,20 +4036,34 @@ function removeComposerImage(id) {
   toast(t('composer.imageRemoved'), 'ok')
 }
 
-function addComposerImages(files) {
+async function addComposerImages(files) {
   const incoming = Array.from(files || []).filter(Boolean)
-  if (!incoming.length) return
+  if (!incoming.length || state.composerImagePreparing) return
   if (state.composerImages.length + incoming.length > 20) {
     toast(t('composer.imageLimit', { count: 20 }), 'err')
     return
   }
-  for (const file of incoming) {
-    if (!imageTypeOk(file.type)) { toast(t('composer.imageUnsupported'), 'err'); continue }
-    if (file.size > 3.5 * 1024 * 1024) { toast(t('composer.imageTooLarge', { size: '3.5 MB' }), 'err'); continue }
-    state.composerImages.push({ id: uuid(), file, url: URL.createObjectURL(file) })
+  const connection = captureConnection(), sessionId = state.current
+  const batch = state.composerImagePreparing = {}
+  let added = 0
+  try {
+    for (const original of incoming) {
+      if (!imageTypeOk(original.type)) { toast(t('composer.imageUnsupported'), 'err'); continue }
+      const limit = 3.5 * 1024 * 1024
+      const file = original.size > limit ? await window.DshChatFiles?.compressImage(original, limit) : original
+      if (state.composerImagePreparing !== batch || !connection.valid() || state.current !== sessionId) return
+      if (!file) { toast(t('composer.imageTooLarge', { size: '3.5 MB' }), 'err'); continue }
+      if (file !== original) toast(window.DshChatFiles.compressedLabel(original, file), 'ok')
+      state.composerImages.push({ id: uuid(), file, url: URL.createObjectURL(file) })
+      added++
+    }
+  } finally {
+    if (state.composerImagePreparing === batch) {
+      state.composerImagePreparing = null
+      renderComposerImages()
+    }
   }
-  renderComposerImages()
-  if (incoming.length) toast(t('composer.imageAdded'), 'ok')
+  if (added && incoming.every(file => file.size <= 3.5 * 1024 * 1024)) toast(t('composer.imageAdded'), 'ok')
 }
 
 function dataUrlToFile(dataUrl, name = 'photo.jpg') {
@@ -3566,9 +4111,19 @@ async function sendSessionText(text) {
 }
 
 let composerSending = false
+let composerTools = null
+let sessionSearchController = null
+let sessionSearchMount = null
+let sessionSearchConnection = null
+let sessionManager = null
+let workspaceAdminMount = null
+let planReviewController = null
+let planReviewHost = null
+let turnDiffController = null
+let turnDiffRoot = null
 const composerSendFeedback = new Map()
 const steeringInFlight = new Set()
-function composerContext() { return `${state.server}\0${state.current}` }
+function composerContext() { return `${connectionGeneration}\0${state.current}` }
 function steerSendingEnabled() { return LS.get('steerSendingEnabled', '0') === '1' }
 function composerIsBusy() {
   return !!state.byId.get(state.current)?.running || (state.queues[state.current] || []).some(item => item.placement === 'queued')
@@ -3607,7 +4162,29 @@ function setComposerSendFeedback(context, key, phase, message = '') {
   renderComposerSend()
 }
 // No preflight or automatic retry: an ambiguous timeout may already have delivered the message.
+async function sendPrompt(payload, context) {
+  const connection = captureConnection()
+  try {
+    const value = await rpc('session.prompt', payload)
+    return connection.valid() ? value : null
+  } catch (error) {
+    if (error.operationPending) {
+      // Keep the warning on screen instead of a 3-second toast while the
+      // connection is unchanged; otherwise attribute it to the old connection.
+      if (connection.valid() && composerContext() === context) {
+        setComposerSendFeedback(context, error.receiptMissing ? 'send.receiptMissing' : 'send.resultUnconfirmed', 'unknown')
+      }
+      else notifyPendingOperation(error, connection)
+      return null
+    }
+    if (!connection.valid()) return null
+    if (error.message === 'AUTH') authFailure()
+    else toast(t('send.failed') + '：' + error.message, 'err')
+    return null
+  }
+}
 async function submitSteer(method, payload, context) {
+  const connection = captureConnection()
   if (steeringInFlight.has(context)) {
     if (composerContext() === context) toast(t('send.steerPending'), 'err')
     return null
@@ -3626,6 +4203,7 @@ async function submitSteer(method, payload, context) {
     return result
   } catch (error) {
     setComposerSendFeedback(context, error.rpcRejected || error.message === 'AUTH' ? 'send.steerRejected' : 'send.steerUnconfirmed', error.rpcRejected ? 'error' : 'unknown', error.message)
+    if (error.operationPending && (!connection.valid() || composerContext() !== context)) notifyPendingOperation(error, connection)
     if (error.message === 'AUTH' && composerContext() === context) authFailure()
     return null
   } finally { clearTimeout(slow); steeringInFlight.delete(context) }
@@ -3671,10 +4249,10 @@ function bindComposerSend(button) {
   button.addEventListener('click', () => { if (Date.now() >= suppressClickUntil) void sendMessage() })
 }
 
-async function sendSessionContent(text, images, requestedMode = 'queue') {
+async function sendSessionContent(text, images, requestedMode = 'queue', files = []) {
   if (state.byId.get(state.current)?.origin === 'subagent') { toast('子代理记录为只读 / Subagent records are read only'); return false }
   const clean = String(text || '').trim()
-  if ((!clean && !images.length) || !state.current || composerSending) return false
+  if ((!clean && !images.length && !files.length) || !state.current || composerSending) return false
   const sessionId = state.current
   const context = composerContext()
   const onboardingContext = window.DshOnboarding ? { connection: connectionGeneration, session: sessionId } : null
@@ -3691,13 +4269,14 @@ async function sendSessionContent(text, images, requestedMode = 'queue') {
   try {
     if (mode === 'steer') setComposerSendFeedback(context, 'send.steerPending', 'pending')
     else { composerSendFeedback.delete(context); renderComposerSend() }
-    if (images.length === 0 && clean && await runSlashCommand(clean)) {
+    if (!images.length && !files.length && clean && await runSlashCommand(clean)) {
       sessionActivity.add(sessionId)
       return true
     }
-    const content = [...await encodeComposerImagesFor(images)]
+    const content = files.length ? await state.composerFiles.stage(files) : []
+    content.push(...await encodeComposerImagesFor(images))
     if (clean) content.push({ type: 'text', text: clean })
-    if (composerContext() !== context) {
+    if (composerContext() !== context || (files.length && !state.composerFiles.has(files))) {
       setComposerSendFeedback(context, 'send.contextChanged', 'error')
       return false
     }
@@ -3709,7 +4288,7 @@ async function sendSessionContent(text, images, requestedMode = 'queue') {
     }
     const v = mode === 'steer'
       ? await submitSteer('session.prompt', payload, context)
-      : await safeRpc('session.prompt', payload, t('send.failed'))
+      : await sendPrompt(payload, context)
     if (composerContext() !== context) return !!v?.accepted
     if (v?.accepted) {
       state.sessionActivity.add(sessionId)
@@ -3719,7 +4298,10 @@ async function sendSessionContent(text, images, requestedMode = 'queue') {
         setSessionRecovery('ready')
         noteSessionTurnTime(sessionId, Date.now())
         renderSessions()
-        if (mode !== 'steer') toast(images.length ? t('send.imageSent') : (clean.startsWith('/') ? t('send.commandSent') : t('send.sent')), 'ok')
+        if (files.length) {
+          state.composerFiles?.submitted?.(v.requestId)
+          scheduleSessionSync(sessionId)
+        } else if (mode !== 'steer') toast(images.length ? t('send.imageSent') : (clean.startsWith('/') ? t('send.commandSent') : t('send.sent')), 'ok')
       }
       return true
     }
@@ -3734,7 +4316,7 @@ async function sendSessionContent(text, images, requestedMode = 'queue') {
     if (mode === 'steer') setComposerSendFeedback(context, 'send.steerRejected', 'error', e?.message || String(e))
     if (composerContext() === context) {
       setSessionRecovery('error', e?.message)
-      toast(t('composer.imageReadFailed', { msg: e?.message || e }), 'err')
+      toast(t(files.length ? 'composer.fileUploadFailed' : 'composer.imageReadFailed', { msg: e?.message || e }), 'err')
     }
     return false
   } finally {
@@ -3753,23 +4335,517 @@ async function encodeComposerImagesFor(images) {
 }
 
 async function sendMessage(requestedMode) {
+  if (state.composerFiles?.isPreparing?.() || state.composerImagePreparing) {
+    toast(t('composer.compressingImage'), 'err')
+    return
+  }
   const input = $('composer-input')
+  if (typeof window !== 'undefined') window.DshSlashSuggestions?.close()
   const originalText = input.value
-  const text = originalText.trim()
+  const clean = originalText.trim()
+  // Quoted selections are composed into the same user message as Markdown
+  // blockquotes; the Host receives one ordinary prompt and sees no client-made
+  // approval/reference side channel. A slash command keeps its leading token.
+  const quoted = clean && !clean.startsWith('/') && typeof composerTools !== 'undefined' ? composerTools?.quotes() || [] : []
+  const quoteText = quoted.length ? window.DshComposerTools.formatQuotes(quoted) : ''
+  const text = [quoteText, clean].filter(Boolean).join('\n\n')
   const context = composerContext()
   const images = state.composerImages.slice()
-  if ((!text && !images.length) || !state.current) return
-  if (images.length && text.startsWith('/')) { toast(t('composer.imageSlashUnsupported'), 'err'); return }
+  const files = state.composerFiles?.items() || []
+  if ((!text && !images.length && !files.length) || !state.current) return
+  if (files.length && clean.startsWith('/')) { toast(t('composer.fileSlashUnsupported'), 'err'); return }
+  if (images.length && clean.startsWith('/')) { toast(t('composer.imageSlashUnsupported'), 'err'); return }
   const mode = typeof requestedMode === 'string' ? requestedMode : composerSendMode()
-  if (await sendSessionContent(text, images, mode) && composerContext() === context) {
+  if (await sendSessionContent(text, images, mode, files) && composerContext() === context) {
     if (input.value === originalText) { input.value = ''; autosize(input) }
+    if (typeof composerDrafts !== 'undefined' && composerDrafts.get(state.current) === originalText) composerDrafts.delete(state.current)
     if (state.composerImages.length === images.length && images.every((item, i) => item === state.composerImages[i])) clearComposerImages()
+    if (files.length) state.composerFiles?.discard(files)
+    if (quoted.length) composerTools?.clearQuotes(quoted.map(quote => quote.id))
   }
 }
 
 function hideComposerMenu() {
   $('composer-menu').classList.add('hidden')
   $('btn-plus').classList.remove('active')
+}
+
+/* ---------------- B/C 输入、搜索与管理 ---------------- */
+function bcEnglish() { return I18N.lang === 'en' }
+function bcText(zh, en) { return bcEnglish() ? en : zh }
+
+async function bcRpc(method, payload, options = {}) {
+  return rpc(method, payload, Number.isFinite(options.timeoutMs) ? options.timeoutMs : 45000, options.signal || null)
+}
+
+function composerToolsHost() {
+  return {
+    scope: () => ({ key: JSON.stringify([connectionGeneration, state.current]), sessionId: state.current || '', connection: captureConnection() }),
+    async listReferences(scope, query) {
+      const sessionId = scope?.sessionId || state.current
+      if (!sessionId) return null
+      const [files, sessions] = await Promise.allSettled([
+        bcRpc('fileReferences.list', { sessionId, query: String(query || '') }, { timeoutMs: 12000 }),
+        bcRpc('sessionReferenceResolver.candidates', { sessionId, query: String(query || '') }, { timeoutMs: 12000 }),
+      ])
+      if (files.status !== 'fulfilled' && sessions.status !== 'fulfilled') return null
+      const references = []
+      if (files.status === 'fulfilled' && Array.isArray(files.value)) {
+        for (const row of files.value) {
+          const insert = window.DshComposerTools.fileReferenceMention(row)
+          if (!insert) continue
+          references.push({
+            insert,
+            label: row?.kind === 'directory' ? String(row?.path || '') + '/' : String(row?.path || ''),
+            detail: row?.kind === 'directory' ? bcText('目录', 'Directory') : bcText('文件', 'File'),
+            kind: 'file',
+            allowed: true,
+          })
+        }
+      }
+      if (sessions.status === 'fulfilled' && Array.isArray(sessions.value)) {
+        for (const row of sessions.value) {
+          if (typeof row?.mention !== 'string' || !row.mention.startsWith('@')) continue
+          references.push({
+            insert: row.mention,
+            label: row.displayTitle || row.label || row.sessionId || '',
+            detail: row.cwd || '',
+            kind: 'session',
+            allowed: true,
+          })
+        }
+      }
+      return { supported: true, references }
+    },
+    notice: (text, kind) => toast(text, kind === 'err' ? 'err' : ''),
+  }
+}
+
+let quoteSelectionButton = null
+function selectedMessageQuote() {
+  const selection = window.getSelection?.()
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null
+  const range = selection.getRangeAt(0)
+  const history = $('history')
+  if (!history || !range.commonAncestorContainer) return null
+  const startNode = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer
+  const endNode = range.endContainer.nodeType === 3 ? range.endContainer.parentElement : range.endContainer
+  const startMessage = startNode?.closest?.('.msg')
+  const endMessage = endNode?.closest?.('.msg')
+  if (!startMessage || !endMessage || startMessage !== endMessage || !history.contains(startMessage)) return null
+  const text = selection.toString().replace(/\r\n?/g, '\n').trim()
+  if (!text) return null
+  const role = startMessage.classList.contains('user') ? 'user' : startMessage.classList.contains('assistant') ? 'assistant' : ''
+  const messageId = startMessage.dataset.seq || ''
+  const rect = range.getBoundingClientRect()
+  return { text, role, messageId, rect }
+}
+
+function hideQuoteSelectionButton() {
+  if (!quoteSelectionButton) return
+  quoteSelectionButton.hidden = true
+  quoteSelectionButton.classList.add('hidden')
+}
+
+function updateQuoteSelectionButton() {
+  if (!quoteSelectionButton || !composerTools) return
+  const selected = selectedMessageQuote()
+  if (!selected) { hideQuoteSelectionButton(); return }
+  const rect = selected.rect
+  const x = Math.max(8, Math.min(window.innerWidth - 150, rect.left + rect.width / 2 - 70))
+  const y = Math.max(8, Math.min(window.innerHeight - 56, rect.bottom + 8))
+  quoteSelectionButton.style.left = x + 'px'
+  quoteSelectionButton.style.top = y + 'px'
+  quoteSelectionButton.hidden = false
+  quoteSelectionButton.classList.remove('hidden')
+  quoteSelectionButton.dataset.ready = '1'
+}
+
+function initQuoteSelection() {
+  if (quoteSelectionButton) return
+  quoteSelectionButton = document.createElement('button')
+  quoteSelectionButton.type = 'button'
+  quoteSelectionButton.className = 'ct-quote-pick hidden'
+  quoteSelectionButton.hidden = true
+  quoteSelectionButton.textContent = t('composer.quoteSelection')
+  quoteSelectionButton.addEventListener('pointerdown', event => event.preventDefault())
+  quoteSelectionButton.addEventListener('click', event => {
+    event.preventDefault()
+    const selected = selectedMessageQuote()
+    hideQuoteSelectionButton()
+    if (!selected || !composerTools) return
+    composerTools.addQuote({ messageId: selected.messageId, role: selected.role, text: selected.text })
+    window.getSelection?.()?.removeAllRanges?.()
+    toast(t('composer.quoteAdded'), 'ok')
+  })
+  document.body.append(quoteSelectionButton)
+  document.addEventListener('selectionchange', () => {
+    if (document.activeElement === $('composer-input')) return
+    updateQuoteSelectionButton()
+  })
+  window.addEventListener('scroll', hideQuoteSelectionButton, { passive: true })
+  window.addEventListener('resize', hideQuoteSelectionButton)
+}
+
+function initComposerToolsUi() {
+  if (composerTools || !window.DshComposerTools) return
+  const input = $('composer-input')
+  const composer = input?.closest?.('.composer')
+  const wrap = $('composer-wrap')
+  if (!input || !composer || !wrap) return
+  const anchor = document.createElement('div')
+  anchor.className = 'ct-anchor'
+  const menu = document.createElement('div')
+  menu.id = 'composer-tools-menu'
+  menu.className = 'ct-menu hidden'
+  menu.hidden = true
+  anchor.append(menu)
+  const quotes = document.createElement('div')
+  quotes.id = 'composer-tools-quotes'
+  quotes.className = 'ct-quotes hidden'
+  quotes.hidden = true
+  const hint = document.createElement('p')
+  hint.id = 'composer-tools-hint'
+  hint.className = 'ct-hint hidden'
+  hint.hidden = true
+  composer.before(anchor)
+  composer.before(quotes)
+  composer.before(hint)
+  composerTools = window.DshComposerTools.create({
+    input,
+    menu,
+    hint,
+    quoteList: quotes,
+    host: composerToolsHost(),
+    commands: false,
+    onChange: () => autosize(input),
+  })
+  initQuoteSelection()
+}
+
+function syncComposerToolsScope() {
+  composerTools?.setScope?.({ key: JSON.stringify([connectionGeneration, state.current]), sessionId: state.current || '', connection: captureConnection() })
+}
+
+function sessionSearchAdapter() {
+  return {
+    rpc: bcRpc,
+    sessions: () => (state.sessions || []).filter(s => s && s.sessionId && s.origin !== 'subagent' && s.blank !== true),
+    workspaces: () => workspaceItems(),
+    archivedSessionIds: () => state.wbArchived || [],
+    pinnedSessionIds: () => state.wbPinned || [],
+    titleOf: session => titleOf(session),
+    historyRoot: () => $('history'),
+    openSession: async (sessionId) => {
+      closeGroupDrawer({ restoreFocus: false })
+      await openSession(sessionId)
+    },
+    notice: (message) => toast(message),
+  }
+}
+
+function initSessionSearchUi() {
+  if (!window.DshSessionSearch) return
+  $('group-drawer-search')?.classList.remove('hidden')
+}
+
+function refreshDrawerSearch() {
+  if (!sessionSearchConnection?.valid()) {
+    sessionSearchController?.cancelSearch()
+    sessionSearchMount?.destroy()
+    sessionSearchConnection = captureConnection()
+    sessionSearchController = window.DshSessionSearch.init(sessionSearchAdapter())
+    sessionSearchMount = window.DshSessionSearch.mount($('session-search-host'), sessionSearchController, {
+      enhanceWorkspaceSelect: enhanceCustomSelect,
+    })
+  }
+  sessionSearchController.syncCatalog()
+  sessionSearchMount?.refresh()
+}
+
+function workspaceRemovalConfirmation(request) {
+  const impact = request?.impact || {}
+  const lines = [
+    bcText(`移除工作区登记「${request?.displayTitle || impact.name || ''}」？`, `Remove the workspace registration "${request?.displayTitle || impact.name || ''}"?`),
+    bcText('只删除工作区登记，不删除磁盘目录、文件或会话历史。', 'Only the Workspace registration is removed; directories, files and conversation history stay on disk.'),
+    bcText(`该工作区关联 ${impact.total || 0} 个会话${impact.archivedCount ? `（${impact.archivedCount} 个已归档）` : ''}。移除后这些会话将不再按该工作区分组。`, `${impact.total || 0} conversation(s) are associated${impact.archivedCount ? `, ${impact.archivedCount} archived` : ''}. Their Workspace grouping disappears after removal.`),
+  ]
+  return window.confirm(lines.join('\n\n'))
+}
+
+function promptWorkspaceTitle({ workspace, current }) {
+  const value = window.prompt(t('workspace.renamePrompt'), current || workspace?.title || '')
+  return value == null ? null : String(value)
+}
+
+function initSessionManagementUi() {
+  if (sessionManager || !window.DshSessionManagement) return
+  sessionManager = window.DshSessionManagement.init({
+    rpc: bcRpc,
+    sessions: () => state.sessions,
+    workspaces: () => workspaceItems(),
+    archivedSessionIds: () => state.wbArchived || [],
+    pinnedSessionIds: () => state.wbPinned || [],
+    titleOf: session => titleOf(session),
+    refresh: async () => { await Promise.all([refreshWorkbench(), refreshSessions()]) },
+    confirm: workspaceRemovalConfirmation,
+    promptTitle: promptWorkspaceTitle,
+    toast,
+  })
+  const manageButton = document.createElement('button')
+  manageButton.id = 'btn-manage-workspaces'
+  manageButton.type = 'button'
+  manageButton.className = 'mini-btn'
+  manageButton.textContent = t('workspace.manage')
+  $('session-workspace-files')?.after(manageButton)
+  manageButton.addEventListener('click', openWorkspaceAdmin)
+  const dialog = $('session-actions')
+  if (dialog) {
+    const box = document.createElement('div')
+    box.id = 'session-admin-actions'
+    dialog.querySelector('#btn-archive-session')?.before(box)
+    window.DshSessionManagement.bindWorkspaceAdmin(box, sessionManager, {
+      onResult: result => { if (result?.ok) renderSessions() },
+    })
+  }
+  updateBcControlLabels()
+}
+
+function ensureWorkspaceAdminModal() {
+  let modal = $('modal-workspace-admin')
+  if (modal) return modal
+  modal = document.createElement('div')
+  modal.id = 'modal-workspace-admin'
+  modal.className = 'modal hidden'
+  modal.setAttribute('role', 'dialog')
+  modal.setAttribute('aria-modal', 'true')
+  modal.setAttribute('aria-labelledby', 'workspace-admin-title')
+  modal.innerHTML = `<div class="modal-card"><div id="workspace-admin-title" class="modal-title"></div><div class="modal-body" id="workspace-admin-host"></div><div class="modal-actions"><button type="button" class="btn subtle" data-workspace-admin-close></button></div></div>`
+  document.body.append(modal)
+  const close = () => modal.classList.add('hidden')
+  modal.addEventListener('click', event => {
+    if (event.target === modal || event.target.closest('[data-workspace-admin-close]')) close()
+  })
+  modal.querySelector('[data-workspace-admin-close]').textContent = t('modal.close')
+  modal.querySelector('#workspace-admin-title').textContent = t('workspace.manage')
+  return modal
+}
+
+function openWorkspaceAdmin() {
+  if (!sessionManager) return
+  const modal = ensureWorkspaceAdminModal()
+  sessionManager.hydrate()
+  if (!workspaceAdminMount) {
+    workspaceAdminMount = window.DshSessionManagement.mountWorkspaceAdmin($('workspace-admin-host'), sessionManager, {
+      promptTitle: promptWorkspaceTitle,
+      onResult: result => { if (result?.ok) { renderSessions(); workspaceAdminMount?.refresh() } },
+    })
+  } else workspaceAdminMount.refresh()
+  modal.querySelector('#workspace-admin-title').textContent = t('workspace.manage')
+  modal.querySelector('[data-workspace-admin-close]').textContent = t('modal.close')
+  modal.classList.remove('hidden')
+}
+
+function refreshSessionAdminActions() {
+  const box = $('session-admin-actions')
+  const session = state.byId.get(state.current)
+  if (!box || !sessionManager || !session) return
+  box.innerHTML = window.DshSessionManagement.renderSessionAdminActions(session, sessionManager.getState())
+}
+
+async function unarchiveSessionFromList(sessionId) {
+  if (!sessionManager) return
+  await sessionManager.unarchive(sessionId)
+  renderSessions()
+}
+
+function updateBcControlLabels() {
+  const manage = $('btn-manage-workspaces')
+  if (manage) manage.textContent = t('workspace.manage')
+  if (quoteSelectionButton) quoteSelectionButton.textContent = t('composer.quoteSelection')
+  const modal = $('modal-workspace-admin')
+  if (modal) {
+    modal.querySelector('#workspace-admin-title').textContent = t('workspace.manage')
+    modal.querySelector('[data-workspace-admin-close]').textContent = t('modal.close')
+  }
+}
+
+function initBcFeatures() {
+  initComposerToolsUi()
+  initSessionSearchUi()
+  initSessionManagementUi()
+  initReviewFeatures()
+  syncComposerToolsScope()
+}
+
+function isPlanReviewQuestion(question) {
+  return !!window.DshPlanReview?.planReviewOf?.(question?.questions)
+}
+
+function planReviewSnapshot(sessionId) {
+  const session = state.byId.get(sessionId)
+  const plan = session?.projections?.values?.plan
+  return {
+    plan,
+    questions: (state.questions || []).filter(frame => String(frame?.sessionId || '') === String(sessionId || '')),
+    connected: !!state.streamsOk?.mux,
+    readOnly: session?.origin === 'subagent',
+    capability: plan === undefined ? undefined : true,
+  }
+}
+
+function updatePlanReviewVisibility(view) {
+  if (!planReviewHost) return
+  planReviewHost.classList.toggle('hidden', !window.DshPlanReview.hasContent(view))
+}
+
+function refreshPlanReview() {
+  if (!planReviewController) return
+  let view = null
+  try { view = planReviewController.render() } catch {}
+  updatePlanReviewVisibility(view)
+  return view
+}
+
+function turnDiffEnabled() {
+  return LS.get('turnDiffEnabled', '0') === '1'
+}
+
+function turnDiffHtmlFor(entry) {
+  if (!turnDiffController || !turnDiffController.isEnabled()) return ''
+  if (entry?.event?.type !== 'turn/end') return ''
+  const turnNumber = Number(entry.event?.data?.turn)
+  if (!Number.isSafeInteger(turnNumber) || turnNumber < 1) return ''
+  const full = turnDiffController.view()
+  const turns = full.turns.filter(turn => turn.turn === turnNumber)
+  if (!turns.length) return ''
+  return `<div class="dr-diff-turn-slot" data-turn="${turnNumber}">${window.DshTurnDiff.viewHtml({ ...full, turns })}</div>`
+}
+
+async function fetchHostChangesJson(path, query) {
+  const url = new URL(apiUrl(path), location.href)
+  for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value))
+  const res = await fetch(url.href, {
+    headers: { authorization: 'Bearer ' + state.token, 'x-dsh-remote-client': CAP?.isNativePlatform?.() ? 'app' : 'web', ...clientIdHeaders() },
+    cache: 'no-store',
+    signal: AbortSignal.timeout(45000),
+  })
+  if (res.status === 401) authFailure()
+  let data = null
+  try { data = await res.json() } catch {}
+  return { ok: res.ok, status: res.status, data }
+}
+
+let turnDiffActionsBound = false
+function bindTurnDiffActions() {
+  if (turnDiffActionsBound || !turnDiffController) return
+  const container = $('history')
+  if (!container) return
+  turnDiffActionsBound = true
+  container.addEventListener('click', event => {
+    const button = event.target?.closest?.('[data-dr-diff-action]')
+    if (!button || button.disabled) return
+    const action = button.dataset?.drDiffAction || ''
+    const turn = Number(button.dataset?.drDiffTurn)
+    const index = Number(button.dataset?.drDiffFile)
+    const delivery = Number(button.dataset?.drDiffDelivery)
+    const run = {
+      toggle: () => turnDiffController.toggleTurn(turn),
+      file: () => turnDiffController.selectFile(turn, index),
+      delivery: () => { turnDiffController.openDelivery(turn, delivery); return true },
+      'retry-summary': () => turnDiffController.retrySummary(turn),
+      'retry-diff': () => turnDiffController.retryDiff(turn, index),
+    }[action]
+    if (!run) return
+    const finish = () => { if (state.current) renderHistory(false, 'keep') }
+    try {
+      const result = run()
+      if (result && typeof result.then === 'function') result.then(finish, finish)
+      else finish()
+    } catch { finish() }
+  })
+}
+
+function initReviewFeatures() {
+  if (window.DshPlanReview && !planReviewController) {
+    const anchor = $('session-cards')
+    if (anchor) {
+      planReviewHost = document.createElement('section')
+      planReviewHost.id = 'plan-review-host'
+      planReviewHost.className = 'plan-review-host hidden'
+      planReviewHost.setAttribute('aria-live', 'polite')
+      anchor.after(planReviewHost)
+      planReviewController = window.DshPlanReview.create({
+        command: async line => ({ executed: await runSlashCommand(line, true) }),
+        respond: (rpcId, value) => respond(rpcId, value),
+        state: {
+          sessionId: () => state.current,
+          connection: captureConnection,
+          snapshot: sessionId => planReviewSnapshot(sessionId),
+          entries: sessionId => state.current === sessionId ? state.history.visible : [],
+        },
+        dom: { root: planReviewHost, entry: $('btn-plan-enter') },
+        onOpenPlan: () => {},
+        notify: (message, kind) => { if (message) toast(message, kind === 'err' ? 'err' : '') },
+      })
+      updatePlanReviewVisibility(planReviewController.view())
+    }
+  }
+  if (window.DshTurnDiff && !turnDiffController) {
+    turnDiffRoot = document.createElement('div')
+    turnDiffRoot.hidden = true
+    turnDiffController = window.DshTurnDiff.create({
+      state: {
+        sessionId: () => state.current,
+        entries: sessionId => state.current === sessionId ? state.history.visible : [],
+      },
+      fetchJson: fetchHostChangesJson,
+      dom: { root: turnDiffRoot },
+      layout: 'mobile',
+      enabled: turnDiffEnabled,
+      onOpenFile: ({ path }) => {
+        const name = String(path || '').split(/[\\/]/).pop() || ''
+        if (path && name) openFsPreview(path, name)
+      },
+      notify: (message, kind) => { if (message) toast(message, kind === 'err' ? 'err' : '') },
+    })
+    turnDiffController.setEnabled(turnDiffEnabled())
+    bindTurnDiffActions()
+  }
+  initTurnDiffSetting()
+}
+
+function initTurnDiffSetting() {
+  const page = $('settings-page-general')
+  if (!page || $('opt-turn-diff')) return
+  // The optional Workflow shell restructures this page after boot; attach to
+  // its stable card when present, else to the static group/page for plain UI.
+  const group = page.querySelector('[data-workflow-settings-slot="input"]')
+    || page.querySelector('[data-workflow-settings-slot]')
+    || page.querySelector('.settings-group:last-child')
+    || page
+  const row = document.createElement('div')
+  row.className = 'setting-row'
+  row.innerHTML = `<div><div class="setting-name"></div><div class="setting-desc"></div></div><label class="switch"><input type="checkbox" id="opt-turn-diff"><span class="slider"></span></label>`
+  row.querySelector('.setting-name').textContent = t('settings.turnDiffTitle')
+  row.querySelector('.setting-desc').textContent = t('settings.turnDiffDesc')
+  group.append(row)
+  const checkbox = row.querySelector('#opt-turn-diff')
+  checkbox.checked = turnDiffEnabled()
+  checkbox.addEventListener('change', () => {
+    LS.set('turnDiffEnabled', checkbox.checked ? '1' : '0')
+    turnDiffController?.setEnabled(checkbox.checked)
+    if (state.current) renderHistory(false, 'keep')
+  })
+}
+
+function updateTurnDiffSettingLabel() {
+  const row = $('opt-turn-diff')?.closest('.setting-row')
+  if (!row) return
+  const name = row.querySelector('.setting-name')
+  const desc = row.querySelector('.setting-desc')
+  if (name) name.textContent = t('settings.turnDiffTitle')
+  if (desc) desc.textContent = t('settings.turnDiffDesc')
 }
 
 // 主机拥有权限模式（沙箱+审批捆绑）与可选目录；Remote 只按主机返回渲染，
@@ -3809,6 +4885,7 @@ function toggleComposerMenu() {
   menu.classList.toggle('hidden', !show)
   $('btn-plus').classList.toggle('active', show)
   if (show) refreshPermissionPresets()
+  if (show) void window.DshSlashSuggestions?.openPanel()
   if (show && !state.models.loaded && !state.models.loading) loadSessionModels()
 }
 
@@ -3970,7 +5047,7 @@ async function confirmRenameSession() {
   try {
     const value = await safeRpc('session.rename', { sessionId, title }, t('session.renameFailed'))
     if (value == null) { setSessionRecovery('error'); return }
-    if (value.title) applyProjection(sessionId, 'title', value.title, value.seq)
+    if (value != null) applyProjection(sessionId, 'title', value.title || title, value.seq)
     closeRenameSession()
     setSessionRecovery('ready')
     toast(t('session.renamed'), 'ok')
@@ -3985,11 +5062,16 @@ function loadSessionPresets(prefix) {
 }
 async function newSession(preferredWorkspace = '') {
   if (!state.token) { showView('view-settings'); return }
+  const connection = captureConnection()
+  if (await prepareNewSessionForm(preferredWorkspace, connection.valid)) $('modal-new-session').classList.remove('hidden')
+}
+async function prepareNewSessionForm(preferredWorkspace, current) {
   if (!workspaceItems().length) await refreshWorkbench()
+  if (!current()) return false
   const preferred = typeof preferredWorkspace === 'string' && preferredWorkspace || workspaceById(state.workspaceFilter)?.workspaceId || LS.get('lastNewSessionWorkspaceV1', '')
   renderNewSessionWorkspace(preferred)
   void loadSessionPresets('new-session')
-  $('modal-new-session').classList.remove('hidden')
+  return true
 }
 function renderNewSessionWorkspace(preferredId = '') {
   const items = workspaceItems()
@@ -4006,6 +5088,7 @@ function renderNewSessionWorkspace(preferredId = '') {
   $('new-session-create').disabled = !workspace
 }
 function closeNewSessionModal() {
+  if (isGroupDrawerPanel('new')) { setGroupDrawerPanel(''); return }
   $('modal-new-session').classList.add('hidden')
 }
 async function createSessionInWorkspace() {
@@ -4021,9 +5104,9 @@ async function createSessionInWorkspace() {
   try {
     const v = await safeRpc('session.create', { workspaceId: workspaceId, ...preset.payload }, t('home.createFailed'))
     if (!connection.valid() || !v?.sessionId) return
-    state.workspaceFilter = workspaceId
+    // Never repurpose the session-list filter for a newly created session: "sort by
+    // time" must keep showing every workspace. Remember it for the next create only.
     state.fs.workspaceId = workspaceId
-    LS.set('workspaceFilterV1', workspaceId)
     LS.set('fsWorkspaceIdV1', workspaceId)
     LS.set('lastNewSessionWorkspaceV1', workspaceId)
     closeNewSessionModal()
@@ -4123,39 +5206,26 @@ let overviewPulse = null
 function setOverviewText(id,value){const node=$(id);if(overviewPulse)overviewPulse.text(node,value);else if(node)node.textContent=value}
 let overviewStarting = true
 function overviewChecks() {
-  const confirmed=overviewDetector?.model.gateway===true,health=activeGatewayHealth()
+  const { links } = connectionSnapshot()
   return {
-    gateway: !!state.token && (!!state.server || /^https?:$/.test(location.protocol)) && confirmed,
-    dsh: dshReachable() && confirmed,
-    mux: !!state.streamsOk?.mux && confirmed && health?.events?.mux?.connected!==false,
-    host: !!state.streamsOk?.host && confirmed && health?.events?.host?.connected!==false
+    gateway: links.gateway.state === 'ok',
+    dsh: links.dsh.state === 'ok',
+    mux: links.mux.state === 'ws' || links.mux.state === 'poll',
+    host: links.host.state === 'ws' || links.host.state === 'poll'
   }
 }
+
 function repairMissingStreams() {
-  if(!state.token||!navigator.onLine||state.selectingServer||overviewStarting)return
-  if(state.streamMode==='poll'){tryRestoreWs();return}
-  for(const [kind,handler,refresh] of [['mux',onMuxFrame,true],['host',onHostFrame,false]]) {
-    const ws=streams[kind]
-    if((!ws||ws.readyState===WebSocket.CLOSED)&&!streamMeta[kind].retryTimer)openStream(kind,handler,refresh)
-  }
+  if (!state.selectingServer && !overviewStarting && !recoveryPending) getRealtimeStreams().repair()
 }
+
 async function probeOverviewLinks(signal) {
-  const connection=captureConnection(),base=String(connection.server||location.origin).replace(/\/+$/,'')
-  let timer
-  const controller=new AbortController(),cancel=()=>controller.abort()
-  signal.addEventListener('abort',cancel,{once:true});if(signal.aborted)controller.abort()
-  timer=setTimeout(cancel,6500)
-  const healthRequest=fetch(base+'/health?probe=fresh&t='+Date.now(),{signal:controller.signal,cache:'no-store'}).then(async response=>{
-    if(!response.ok)throw Error('health')
-    const health=await response.json();if(health?.ok!==true)throw Error('health')
-    return health
-  }).catch(()=>null).finally(()=>{clearTimeout(timer);signal.removeEventListener('abort',cancel)})
-  const [health,host]=await Promise.all([healthRequest,refreshHostDescription()])
-  if(!connection.valid()||signal.aborted)throw Error('stale check')
-  if(health){state.gatewayHealth[base]=health}
-  else delete state.gatewayHealth[base]
-  return {gateway:!!health}
+  const connection = captureConnection()
+  await refreshConnectionHealth()
+  if (!connection.valid() || signal.aborted) throw Error('stale check')
+  return { gateway: connectionSnapshot().links.gateway.state === 'ok' }
 }
+
 function startOverviewDetection(force=false,identityChanged=false) {
   if(identityChanged)overviewDetector?.pause()
   if(!window.DshLinkCheck)return
@@ -4256,7 +5326,8 @@ function renderOverview() {
   $('overview-dsh-version').textContent = state.hostInfo?.version || '—'
   $('overview-gateway-version').textContent = checks.gateway ? t('overview.online') : t('overview.offlineShort')
   $('overview-active-sessions').textContent = String(running)
-  $('overview-connection-mode').textContent = state.token ? t(state.streamMode === 'poll' ? 'overview.poll' : 'overview.ws') : '—'
+  const connectionMode = connectionSnapshot().primary
+  $('overview-connection-mode').textContent = window.DshNetwork.connectionLabel(connectionMode, I18N.lang === 'en')
   $('overview-active-count').textContent = running ? t('overview.activeCount', { n: running }) : ''
   $('overview-session-list').innerHTML = sessions.length ? sessions.map(s => `<button type="button" class="overview-session-item ${s.running ? 'running' : ''}" data-overview-session="${esc(s.sessionId)}">
     <span class="overview-item-mark">${s.running ? '●' : '○'}</span><span class="overview-item-copy"><span class="overview-item-title">${esc(sessionLabelOf(s))}</span><span class="overview-item-desc">${s.running ? esc(t('sessions.running')) + ' · ' : ''}${esc(fmtTime(sessionSortTime(s)))}</span></span><span class="overview-item-arrow">›</span>
@@ -4353,18 +5424,20 @@ function renderPending() {
     btn.addEventListener('click', () => openQuestionModal(state.questions.find(q => q.rpcId === btn.dataset.question))))
   renderSessionPending()
   updatePendingBadge()
+  renderGroupDrawerOperations()
   renderOverview()
 }
 
 function approvalDetail(a) {
   const lines = []
-  if (a?.reason) lines.push(String(a.reason))
+  if (a?.reason) lines.push(window.DshApprovalRecords?.displayReason(a.reason) || String(a.reason))
   if (a?.arguments !== undefined) lines.push(safeJson(a.arguments))
   if (a?.callId) lines.push(`callId: ${a.callId}`)
   return lines.join('\n') || t('pending.noReason')
 }
 
 function renderSessionPending() {
+  window.DshFileInbox?.render()
   const box = $('session-pending')
   if (!box) return
   const sessionId = state.current
@@ -4375,11 +5448,11 @@ function renderSessionPending() {
   box.classList.toggle('hidden', !sessionId || !items.length)
   if (!sessionId || !items.length) { box.innerHTML = ''; return }
   box.innerHTML = `<div class="session-pending-head"><span>${esc(t('overview.attention'))}</span><span>${esc(t('pending.count', { n: items.length }))}</span></div><div class="session-pending-list">${items.map(({ kind, item }) => {
-    if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">
+    if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, approvalDetail(item)) || `
       <div class="pc-title">${esc(item.toolName || t('tool.default'))}</div>
       <div class="pc-desc">${esc(approvalDetail(item))}</div>
       <div class="goal-actions"><button type="button" class="mini-btn" data-session-approve="1">${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
-    </article>`
+    `}</article>`
     return `<button type="button" class="pending-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
       <span class="question-card-head"><span class="pc-title">❓ ${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
       <span class="question-summary">${esc(questionSummary(item))}</span>
@@ -4396,19 +5469,36 @@ function renderSessionPending() {
 async function approveApproval(id, allow) {
   const connection = captureConnection()
   const a = state.approvals.find(x => x.approvalId === id)
-  if (!a) return
+  const inFlight = approveApproval.inFlight || (approveApproval.inFlight = new Set())
+  if (!a || inFlight.has(id)) return
+  inFlight.add(id)
+  // Remove the card immediately: a handled or stale approval must not linger, and
+  // a second tap must not submit the same decision twice.
+  state.approvals = state.approvals.filter(x => x.rpcId !== a.rpcId)
+  renderPending()
+  const restoreCard = () => {
+    if (!state.approvals.some(x => x.rpcId === a.rpcId)) state.approvals = [a, ...state.approvals]
+    renderPending()
+  }
   let ok
   try {
     ok = await respond(a.rpcId, { sessionId: a.sessionId, approvalId: a.approvalId, outcome: allow ? 'allowed-once' : 'rejected' })
   } catch (e) {
-    if (!connection.valid()) return
+    inFlight.delete(id)
+    if (!connection.valid()) { restoreCard(); return }
+    // Transport failure leaves the decision unknown: put the card back so the user
+    // can retry instead of silently losing the approval.
+    restoreCard()
     if (e.message === 'AUTH') authFailure()
     else toast(t('pending.submitFailed', { msg: e.message || t('fs.networkError') }), 'err')
     return
   }
-  if (!connection.valid()) return
-  toast(ok ? (allow ? t('pending.allowed') : t('pending.rejected')) : t('pending.stale'), ok ? 'ok' : 'err')
+  inFlight.delete(id)
+  if (!connection.valid()) { restoreCard(); return }
   if (ok) clearPendingNotification({ type: 'approval/resolved', approvalId: a.approvalId })
+  toast(ok ? (allow ? t('pending.allowed') : t('pending.rejected')) : t('pending.stale'), ok ? 'ok' : 'err')
+  // The host either accepted the answer or no longer has the request; either way
+  // the card is finished.
   state.approvals = state.approvals.filter(x => x.rpcId !== a.rpcId)
   renderPending()
 }
@@ -4433,6 +5523,11 @@ function fitQuestionViewport() {
 
 function openQuestionModal(q) {
   if (!q) return
+  if (typeof isPlanReviewQuestion === 'function' && isPlanReviewQuestion(q)) {
+    if (typeof refreshPlanReview === 'function') refreshPlanReview()
+    if (typeof planReviewHost !== 'undefined') planReviewHost?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    return
+  }
   state.questionModal = q
   $('question-body').innerHTML = q.questions.map((item, i) => `
     <div class="q-item">
@@ -4459,6 +5554,8 @@ async function submitQuestion() {
     return ans
   }).filter(Boolean)
   if (!answers.length) return toast(t('question.needAnswer'), 'err')
+  if (submitQuestion.busy) return
+  submitQuestion.busy = true
   let ok
   try {
     ok = await respond(q.rpcId, { sessionId: q.sessionId, answer: { answers } })
@@ -4467,62 +5564,59 @@ async function submitQuestion() {
     if (e.message === 'AUTH') authFailure()
     else toast(t('question.submitFailed', { msg: e.message || t('fs.networkError') }), 'err')
     return
+  } finally {
+    submitQuestion.busy = false
   }
   if (!connection.valid()) return
   if (ok) {
     clearPendingNotification({ type: 'question/resolved', questionRpcId: q.rpcId })
     toast(t('question.submitted'), 'ok')
-    if (state.questionModal === q) { $('modal-question').classList.add('hidden'); state.questionModal = null }
     state.questions = state.questions.filter(x => x.rpcId !== q.rpcId)
-    renderPending()
+  } else {
+    // The host no longer holds this question: leave the modal instead of trapping
+    // the user in a form whose answer can never be accepted.
+    toast(t('question.stale'), 'err')
+    state.questions = state.questions.filter(x => x.rpcId !== q.rpcId)
   }
-  else toast(t('question.stale'), 'err')
+  if (state.questionModal === q) { $('modal-question').classList.add('hidden'); state.questionModal = null }
+  renderPending()
 }
 
 /* ---------------- 后台任务 ---------------- */
-function queuePreview(item) {
-  const blocks = item?.message?.content || item?.content || []
-  const text = Array.isArray(blocks)
-    ? blocks.filter(block => block?.type === 'text').map(block => String(block.text || '')).join(' ').trim()
-    : ''
-  return text || (Array.isArray(blocks) && blocks.some(block => block?.type === 'image') ? t('queue.image') : '…')
+function setSessionQueue(sessionId, items) {
+  state.queues[sessionId] = items
 }
-async function steerQueueItem(itemId) {
-  const sessionId = state.current
-  const context = composerContext()
-  const key = `${sessionId}:${itemId}`
-  const s = state.byId.get(sessionId)
-  if (!sessionId || !s?.running || state.queueSteering[key]) return
-  state.queueSteering[key] = true
-  renderQueue()
-  try {
-    await submitSteer('session.updateQueue', { sessionId, itemId, action: { kind: 'steer' } }, context)
-  } finally {
-    delete state.queueSteering[key]
-    renderQueue()
-  }
-}
+
+const hostAccess = connection => window.DshHostQueue.readAccess(connection, apiUrl)
+const hostQueue = window.DshHostQueue?.create({ rpc, access: hostAccess, capture: captureConnection, box: () => $('queue-dock'),
+  session: () => state.current, items: () => state.queues[state.current], running: () => !!state.byId.get(state.current)?.running,
+  apply(sessionId, snapshot) {
+    setSessionQueue(sessionId, snapshot.items)
+    const session = state.byId.get(sessionId)
+    if (session) session.running = snapshot.running
+  },
+})
+const hostSchedule = window.DshHostSchedule?.create({ rpc, access: hostAccess, capture: captureConnection, box: () => $('view-schedule'),
+  workspaces: workspaceItems,
+  sessions: () => state.sessions.filter(row => row.origin !== 'subagent' && !(state.wbArchived || []).includes(row.sessionId)).map(row => ({ id: row.sessionId, label: titleOf(row) })),
+  async openSession(id) {
+    const connection = captureConnection()
+    await refreshSessions()
+    if (!connection.valid()) return
+    if (!state.byId.has(id)) return toast(t('session.unknown'), 'err')
+    await openSession(id)
+  },
+})
 function renderQueue() {
   renderComposerSend()
+  hostQueue?.render()
   const s = state.byId.get(state.current)
   if (!s) return
   const items = (state.queues[state.current] || []).filter(item => item?.placement === 'queued')
-  const box = $('queue-dock')
-  if (box) {
-    box.classList.toggle('hidden', !items.length)
-    box.innerHTML = items.length ? `<div class="queue-dock-head"><span>⌁</span><span>${esc(t('queue.title'))} · ${items.length}</span></div><div class="queue-dock-list">${items.map(item => {
-      const key = `${state.current}:${item.id}`
-      const busy = !!state.queueSteering[key]
-      return `<div class="queue-dock-item"><span class="queue-dock-preview" title="${esc(queuePreview(item))}">${esc(queuePreview(item))}</span><button type="button" class="mini-btn queue-dock-action" data-queue-steer="${esc(item.id)}" title="${esc(s.running ? t('queue.steer') : t('queue.steerUnavailable'))}" ${s.running && !busy ? '' : 'disabled'}>${busy ? '…' : esc(t('queue.steer'))}</button></div>`
-    }).join('')}</div>` : ''
-    box.querySelectorAll('[data-queue-steer]').forEach(button => {
-      button.addEventListener('click', () => steerQueueItem(button.dataset.queueSteer))
-    })
-  }
   updateCancelBtn()
   updateSessionStatus()
   // 队列数量在会话列表已显示; 详情页不重复大 UI
-  $('history-hint').textContent = items.length ? t('history.queueAndCount', { q: items.length, n: state.history.visible.filter(entry=>!['turn/start','turn/end'].includes(entry.event?.type)).length }) : t('history.countOnly', { n: state.history.visible.filter(entry=>!['turn/start','turn/end'].includes(entry.event?.type)).length })
+  $('history-hint').textContent = items.length ? t('history.queueAndCount', { q: items.length, n: state.history.visible.filter(entry=>entry.event?.type==='user/message'||entry.event?.type==='assistant/message').length }) : t('history.countOnly', { n: state.history.visible.filter(entry=>entry.event?.type==='user/message'||entry.event?.type==='assistant/message').length })
   renderSessions()
 }
 
@@ -4703,9 +5797,7 @@ async function createWorkspace() {
     const v = await safeRpc('session.create', { ...sessionPayload, ...preset.payload }, t('home.createFailed'))
     if (!connection.valid()) return
     if (workspace?.workspaceId) {
-      state.workspaceFilter = workspace.workspaceId
       state.fs.workspaceId = workspace.workspaceId
-      LS.set('workspaceFilterV1', workspace.workspaceId)
       LS.set('fsWorkspaceIdV1', workspace.workspaceId)
     }
     await refreshSessions()
@@ -4735,10 +5827,26 @@ function fsApiUrl(sub, params = {}) {
 }
 
 /** 对话里 Markdown 图片的本地路径：相对路径按当前会话工作区解析，读取走 /fs/file。 */
-async function chatImageAttachment(attachmentId, sessionId) {
+async function chatImageAttachment(attachment, sessionId) {
   const connection = captureConnection()
   if (!sessionId || sessionId !== state.current || !connection.valid()) throw new Error('stale image')
-  const result = await rpc('session.attachment', { sessionId, attachmentId })
+  const ref = typeof attachment === 'string' ? { attachmentId: attachment } : attachment
+  if (!ref || !/^(?:sha256:)?[a-f0-9]{64}$/.test(String(ref.attachmentId || ''))) throw new Error('invalid image attachment')
+  // DSH 现代 RPC 会校验整个附件引用（媒体类型/尺寸/字节数），只传 attachmentId 会被拒绝。
+  const payload = { sessionId, attachment: {
+    attachmentId: ref.attachmentId,
+    ...(ref.mediaType === undefined ? {} : { mediaType: ref.mediaType }),
+    ...(ref.bytes === undefined ? {} : { bytes: ref.bytes }),
+    ...(ref.width === undefined ? {} : { width: ref.width }),
+    ...(ref.height === undefined ? {} : { height: ref.height }),
+    ...(ref.name ? { name: ref.name } : {}),
+  } }
+  const session = state.byId?.get(sessionId)
+  if (session?.origin === 'subagent' && session.parentSessionId) {
+    payload.parentSessionId = session.parentSessionId
+    payload.subagentMode = session.subagentMode || 'unknown'
+  }
+  const result = await rpc('session.attachment', payload, 120000)
   if (!connection.valid() || state.current !== sessionId) throw new Error('stale image')
   return result
 }
@@ -4751,6 +5859,62 @@ function chatImageRequest(pathValue) {
     if (root) target = root.replace(/[\\/]+$/, '') + (root.includes('\\') ? '\\' : '/') + value.replace(/^\.?[\\/]+/, '')
   }
   return { url: fsApiUrl('/file', { path: target }), headers: fsHeaders() }
+}
+
+function chatImageFilename(ref) {
+  const safe = value => String(value || '').replace(/[\\/\x00-\x1f]/g, '_').slice(0, 200)
+  if (ref?.name) return safe(ref.name) || 'image'
+  const fromPath = ref?.kind === 'path' ? String(ref.path || '').split(/[\\/]/).pop() : ''
+  if (fromPath) return safe(fromPath) || 'image'
+  const id = String(ref?.attachmentId || '').replace(/^sha256:/, '')
+  const ext = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }[String(ref?.mediaType || '').toLowerCase()] || ''
+  return 'image-' + id.slice(0, 8) + (ext ? '.' + ext : '')
+}
+
+// Long-press save for chat images: path images reuse /fs/file, attachment images the
+// session-file endpoint the plugin now serves for image blocks. Both go through the
+// system DownloadManager on Android; browsers fall back to an anchor download.
+async function saveChatImage(ref) {
+  if (!ref || !state.token) return
+  const connection = captureConnection()
+  let url = ''
+  try {
+    if (ref.kind === 'attachment') {
+      if (!/^(?:sha256:)?[a-f0-9]{64}$/.test(String(ref.attachmentId || ''))) return
+      // Native shells serve the UI from https://localhost, so anchor the endpoint on
+      // the paired gateway origin instead of location.href (DownloadManager cannot
+      // reach the device-local WebView origin).
+      const target = new URL((connection.server || '') + '/remote/api/session-file', location.href)
+      target.searchParams.set('sessionId', ref.sessionId || state.current || '')
+      // The plugin validates bare 64-hex ids; some upstream refs carry a sha256: prefix.
+      target.searchParams.set('attachmentId', String(ref.attachmentId).replace(/^sha256:/, ''))
+      url = target.href
+    } else {
+      const request = chatImageRequest(ref.path)
+      if (!request?.url) return
+      url = request.url
+    }
+    if (!connection.valid()) return
+    const name = chatImageFilename(ref)
+    if (CAP?.isNativePlatform?.()) {
+      if (!window.NativeFile?.downloadToDownloads) { toast(t('fs.downloadUnsupported'), 'err'); return }
+      window.NativeFile.downloadToDownloads(url, name, state.token)
+      toast(t('fs.downloadStarted'), 'ok')
+      return
+    }
+    const anchor = document.createElement('a')
+    const target = new URL(url, location.href)
+    target.searchParams.set('token', state.token)
+    anchor.href = target.href
+    anchor.download = name
+    anchor.referrerPolicy = 'no-referrer'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    toast(t('fs.downloadStarted'), 'ok')
+  } catch (error) {
+    toast(t('fs.downloadFailed', { msg: error?.message || '' }), 'err')
+  }
 }
 
 function fsAuthError(status) {
@@ -4990,11 +6154,21 @@ async function hashFsRange(file, hasher, start, end, up) {
   }
 }
 
-function uploadFsFile(file) {
+async function uploadFsFile(file) {
   if (!file) return
   if (!state.token) { toast(t('fs.noTokenToast'), 'err'); showView('view-settings'); return }
-  if (file.size > 2 * 1024 * 1024 * 1024) { toast(t('fs.tooLarge'), 'err'); return }
-  if (state.fs.upload?.active) { toast(t('fs.uploadBusy'), 'err'); return }
+  if (state.fs.upload?.active || state.fs.preparing) { toast(t('fs.uploadBusy'), 'err'); return }
+  const limit = activeGatewayHealth({ allowStale: true })?.capabilities?.filePageUploadMaxBytes || 2 * 1024 * 1024 * 1024
+  if (file.size > limit) {
+    const connection = captureConnection(), path = state.fs.path
+    const batch = state.fs.preparing = {}
+    const original = file
+    try { file = await window.DshChatFiles?.compressImage(original, limit) }
+    finally { if (state.fs.preparing === batch) state.fs.preparing = null }
+    if (!connection.valid() || path !== state.fs.path || state.fs.upload?.active) return
+    if (!file) { toast(limit === 5_000_000 ? t('fs.basicUploadLimit') : t('fs.uploadSizeLimit', { size: fmtSize(limit) }), 'err'); return }
+    toast(window.DshChatFiles.compressedLabel(original, file), 'ok')
+  }
 
   const prev = state.fs.upload
   if (prev && prev.path === state.fs.path && prev.name === file.name && prev.size === file.size) {
@@ -5041,8 +6215,7 @@ async function runFsUpload(up) {
     xhr.setRequestHeader('authorization', 'Bearer ' + state.token)
     xhr.setRequestHeader('x-dsh-remote-client', CAP?.isNativePlatform?.() ? 'app' : 'web')
     if (CLIENT_ID) xhr.setRequestHeader('x-dsh-remote-client-id', CLIENT_ID)
-    if (params.offset != null) xhr.setRequestHeader('Upload-Offset', String(params.offset))
-    if (params.size != null) xhr.setRequestHeader('Upload-Length', String(params.size))
+    // Offset and size are already included in the URL for every resumable chunk.
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) {
         const loaded = up.offset + Math.min(e.loaded, e.total)
@@ -5220,7 +6393,8 @@ async function runFsUpload(up) {
     }
     up.paused = true
     setFsButtons(true, true)
-    toast(t('fs.uploadInterrupted', { msg: e.message }), 'err')
+    const notice = { BASIC_UPLOAD_TOO_LARGE: 'fs.basicUploadLimit', FILE_QUOTA_EXCEEDED: 'fs.fileQuotaReached' }[e.message]
+    toast(t('fs.uploadInterrupted', { msg: notice ? t(notice) : e.message }), 'err')
   } finally {
     up.active = false
   }
@@ -5359,12 +6533,18 @@ async function maybeWarnAppBehindGateway({ probe = false } = {}) {
 function closeAppVersionWarning(checkNow = false) {
   $('modal-app-version-warning').classList.add('hidden')
   if (checkNow) {
-    showView('view-settings')
-    showSettingsPage('about')
-    void checkUpdate(false)
+    openUpdateSettings()
   } else {
     scheduleStartupNotices(150)
   }
+}
+
+function openUpdateSettings() {
+  showView('view-settings')
+  showSettingsPage('about')
+  $('settings-update-row')?.scrollIntoView({ block: 'start' })
+  $('btn-check-update')?.focus({ preventScroll: true })
+  void checkUpdate(false)
 }
 
 function resetUpdateExpand() {
@@ -5386,11 +6566,35 @@ function toggleUpdateExpand() {
 }
 
 async function loadLocalVersion() {
-  try {
-    const res = await fetch('version.json?t=' + Date.now())
-    if (res.ok) state.localVersion = (await res.json())?.version || ''
-  } catch {}
-  $('update-desc').textContent = state.localVersion ? t('update.currentV', { version: state.localVersion }) : t('update.noVersion')
+  if (loadLocalVersion._promise) return loadLocalVersion._promise
+  const job = (async () => {
+    try {
+      const read = async signal => {
+        const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store', signal })
+        if (!res.ok) return ''
+        return String((await res.json())?.version || '')
+      }
+      let version = ''
+      if (globalThis.DshNetwork?.readWithDeadline) {
+        // Deadline covers the body read as well as the response headers.
+        version = await globalThis.DshNetwork.readWithDeadline(read, 1500)
+      } else {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        const timer = controller ? setTimeout(() => controller.abort(), 1500) : null
+        try { version = await read(controller?.signal) } finally { if (timer) clearTimeout(timer) }
+      }
+      if (version) state.localVersion = version
+    } catch {}
+    if (!state.localVersion && CAP?.isNativePlatform?.()) {
+      state.localVersion = (window.NativeUpdate?.getInstalledVersion?.() || '').replace(/\.rc\.(\d+)$/, '-rc.$1')
+    }
+    const drawerVersion = $('group-drawer-version')
+    if (drawerVersion) drawerVersion.textContent = state.localVersion ? 'v' + state.localVersion : '—'
+    $('update-desc').textContent = state.localVersion ? t('update.currentV', { version: state.localVersion }) : t('update.noVersion')
+    return state.localVersion
+  })()
+  loadLocalVersion._promise = job
+  try { return await job } finally { if (loadLocalVersion._promise === job) loadLocalVersion._promise = null }
 }
 
 /* ---------------- 远程公告 ----------------
@@ -5401,12 +6605,67 @@ const ANNOUNCEMENTS_KEY = 'seenAnnouncementsV1'
 const ANNOUNCEMENT_HISTORY_KEY = 'announcementHistoryV1'
 const ANNOUNCEMENT_VOTES_KEY = 'announcementVotesV1'
 const ANNOUNCEMENTS_POLL_MS = 30 * 1000
+const announcementDeferred = new Set()
+const announcementDeferralKey = item => updateBase() + ':' + item.id
 let announcementCheckPromise = null
 let announcementPollTimer = null
 let announcementPollingStarted = false
+// LS.set silently tolerates quota/security errors. Keep failed writes available to
+// the UI, and use sessionStorage so a page reload can retain the acknowledgement.
+const announcementStorageFallback = new Map()
+function clearAnnouncementFallback(key) {
+  announcementStorageFallback.delete(key)
+  try { sessionStorage.removeItem(key) } catch {}
+}
+function readAnnouncementStorage(key, fallback) {
+  const saved = LS.get(key, null)
+  let pending = announcementStorageFallback.get(key)
+  if (!pending) {
+    try { pending = JSON.parse(sessionStorage.getItem(key) || 'null') } catch {}
+    if (!pending || typeof pending.value !== 'string' || !(pending.previous === null || typeof pending.previous === 'string')) pending = null
+  }
+  if (pending) {
+    // Honor a newer persistent value written by another page, including recovery
+    // of our own failed write. A blocked read may still return null.
+    if (saved !== null && saved !== pending.previous) {
+      clearAnnouncementFallback(key)
+      return saved
+    }
+    announcementStorageFallback.set(key, pending)
+    return pending.value
+  }
+  return saved ?? fallback
+}
+function writeAnnouncementStorage(key, value) {
+  try { LS.set(key, value) } catch {}
+  const saved = LS.get(key, null)
+  if (saved === value) {
+    clearAnnouncementFallback(key)
+    return
+  }
+  const pending = { previous: saved, value }
+  const alreadyFailed = announcementStorageFallback.has(key)
+  announcementStorageFallback.set(key, pending)
+  let backend = 'memory'
+  try {
+    sessionStorage.setItem(key, JSON.stringify(pending))
+    backend = 'session'
+  } catch {}
+  if (!alreadyFailed) globalThis.DshDiagnostics?.record('announcement.storage', {
+    phase: 'failed', storageBackend: backend,
+    storageKey: key === ANNOUNCEMENTS_KEY ? 'seen' : key === ANNOUNCEMENT_HISTORY_KEY ? 'history' : 'votes'
+  })
+}
+function resetAnnouncementStorage() {
+  announcementDeferred.clear()
+  for (const key of [ANNOUNCEMENTS_KEY, ANNOUNCEMENT_HISTORY_KEY, ANNOUNCEMENT_VOTES_KEY]) {
+    LS.del(key)
+    clearAnnouncementFallback(key)
+  }
+}
 function readSeenAnnouncements() {
   try {
-    const value = JSON.parse(LS.get(ANNOUNCEMENTS_KEY, '{}'))
+    const value = JSON.parse(readAnnouncementStorage(ANNOUNCEMENTS_KEY, '{}'))
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   } catch { return {} }
 }
@@ -5421,13 +6680,13 @@ function markAnnouncementsSeen(items) {
     keys.sort((a, b) => Number(seen[a]) - Number(seen[b]))
     for (const key of keys.slice(0, keys.length - 100)) delete seen[key]
   }
-  LS.set(ANNOUNCEMENTS_KEY, JSON.stringify(seen))
+  writeAnnouncementStorage(ANNOUNCEMENTS_KEY, JSON.stringify(seen))
   renderAnnouncementBoard()
 }
 function markAnnouncementSeen(id) { markAnnouncementsSeen([id]) }
 function readAnnouncementVotes() {
   try {
-    const value = JSON.parse(LS.get(ANNOUNCEMENT_VOTES_KEY, '{}'))
+    const value = JSON.parse(readAnnouncementStorage(ANNOUNCEMENT_VOTES_KEY, '{}'))
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   } catch { return {} }
 }
@@ -5442,7 +6701,7 @@ function storeAnnouncementVote(announcementId, pollId, optionId) {
     keys.sort((a, b) => Number(votes[a]?.votedAt || 0) - Number(votes[b]?.votedAt || 0))
     for (const key of keys.slice(0, keys.length - 100)) delete votes[key]
   }
-  LS.set(ANNOUNCEMENT_VOTES_KEY, JSON.stringify(votes))
+  writeAnnouncementStorage(ANNOUNCEMENT_VOTES_KEY, JSON.stringify(votes))
   renderAnnouncementBoard()
 }
 function announcementVote(item) {
@@ -5457,7 +6716,7 @@ function announcementVote(item) {
 }
 function readAnnouncementHistory() {
   try {
-    const value = JSON.parse(LS.get(ANNOUNCEMENT_HISTORY_KEY, '[]'))
+    const value = JSON.parse(readAnnouncementStorage(ANNOUNCEMENT_HISTORY_KEY, '[]'))
     return Array.isArray(value) ? value.filter(item => item && typeof item.id === 'string') : []
   } catch { return [] }
 }
@@ -5465,7 +6724,7 @@ function storeAnnouncementHistory(items) {
   const merged = new Map(readAnnouncementHistory().map(item => [item.id, item]))
   for (const item of items) if (item?.id) merged.set(item.id, item)
   const list = [...merged.values()].sort((a, b) => Number(b.publishedAt || 0) - Number(a.publishedAt || 0)).slice(0, 50)
-  LS.set(ANNOUNCEMENT_HISTORY_KEY, JSON.stringify(list))
+  writeAnnouncementStorage(ANNOUNCEMENT_HISTORY_KEY, JSON.stringify(list))
   return list
 }
 function announcementBoardItems() {
@@ -5493,7 +6752,7 @@ function renderAnnouncementBoard() {
     return `<button class="overview-announcement-card ${poll ? 'poll' : 'notice'}" type="button" data-home-announcement="${esc(item.id)}">
       <span class="overview-announcement-meta"><span class="overview-announcement-badge">${esc(t(poll ? 'overview.communityPoll' : 'overview.communityNotice'))}</span><span class="overview-announcement-new">${esc(t('overview.communityNew'))}</span><span class="overview-announcement-date">${esc(date)}</span></span>
       <span class="overview-announcement-title">${esc(item.title)}</span>
-      <span class="overview-announcement-copy">${esc(item.content)}</span>
+      <span class="overview-announcement-copy">${esc(item.summary || item.content)}</span>
       <span class="overview-announcement-footer"><span>${esc(action)}</span><span aria-hidden="true">›</span></span>
     </button>`
   }).join('')
@@ -5513,7 +6772,7 @@ function renderAnnouncementHistory() {
     const pollAction = item.poll ? (vote
       ? `<div class="announcement-poll-status">${esc(t('announcement.voteThanks', { option: vote.option.label }))}</div>`
       : `<button class="mini-btn" type="button" data-announcement-poll="${esc(item.id)}">${esc(t('announcement.voteFromHistory'))}</button>`) : ''
-    return `<details class="announcement-history-item"><summary><span>${esc(item.title)}</span><small>${esc(date)}</small></summary><div class="announcement-history-content">${esc(item.content).replace(/\r?\n/g, '<br>')}${action}${pollAction}</div></details>`
+    return `<details class="announcement-history-item"><summary><span>${esc(item.title)}</span><small>${esc(date)}</small></summary><div class="announcement-history-content">${announcementBodyHtml(item)}${action}${pollAction}</div></details>`
   }).join('')
 }
 function openAnnouncementHistory() {
@@ -5530,6 +6789,30 @@ function announcementVersionMatch(item) {
   if (min && cmpVersion(state.localVersion, min) < 0) return false
   if (max && cmpVersion(state.localVersion, max) > 0) return false
   return true
+}
+function normalizeAnnouncementPresentation(item) {
+  if (typeof item?.summary !== 'string' || !Array.isArray(item.sections) || !item.sections.length || item.sections.length > 8) return {}
+  const summary = item.summary.trim()
+  if (!summary || summary.length > 2000) return {}
+  let length = summary.length
+  const sections = []
+  for (const row of item.sections) {
+    if (!row || typeof row.title !== 'string' || typeof row.content !== 'string') return {}
+    const title = row.title.trim(), content = row.content.trim()
+    if (!title || title.length > 160 || !content || content.length > 10000) return {}
+    length += title.length + content.length
+    if (length > 20000) return {}
+    sections.push({ title, content, expanded: row.expanded === true })
+  }
+  return { summary, sections }
+}
+function announcementBodyHtml(item) {
+  const text = value => esc(String(value ?? '').replace(/\r\n?/g, '\n')).replace(/\n/g, '<br>')
+  const presentation = normalizeAnnouncementPresentation(item)
+  if (!presentation.sections) return text(item?.content)
+  return `<div class="announcement-summary">${text(presentation.summary)}</div><div class="announcement-sections">` + presentation.sections.map(section =>
+    `<details class="announcement-section"${section.expanded ? ' open' : ''}><summary><span class="announcement-section-title">${esc(section.title)}</span><span class="announcement-section-expand">${esc(t('announcement.expand'))}</span><span class="announcement-section-collapse">${esc(t('announcement.collapse'))}</span></summary><div class="announcement-section-body">${text(section.content)}</div></details>`
+  ).join('') + '</div>'
 }
 function normalizeAnnouncementPoll(value, announcementId) {
   if (window.DshAnnouncementForms) return window.DshAnnouncementForms.normalize(value, announcementId)
@@ -5569,6 +6852,7 @@ function normalizeAnnouncement(item, base) {
   }
   return {
     id, title, content, actionUrl,
+    ...normalizeAnnouncementPresentation(item),
     actionText: String(item.actionText || '').trim().slice(0, 80),
     publishedAt: Number.isFinite(startsAt) ? startsAt : 0,
     force: item.force === true,
@@ -5612,7 +6896,7 @@ function renderAnnouncementModal() {
   if (!item) return
   state.announcement = item
   $('announcement-title').textContent = item.title
-  $('announcement-content').innerHTML = esc(item.content).replace(/\r?\n/g, '<br>')
+  $('announcement-content').innerHTML = announcementBodyHtml(item)
   renderAnnouncementPoll(item)
   const action = $('announcement-action')
   if (item.actionUrl) {
@@ -5635,6 +6919,7 @@ function openAnnouncementModal(items, index = 0) {
   state.announcementIndex = Math.max(0, Math.min(Number(index) || 0, list.length - 1))
   renderAnnouncementModal()
   $('modal-announcement').classList.remove('hidden')
+  globalThis.DshDiagnostics?.record('announcement.show',{phase:'shown',announcementId:state.announcement?.id,count:list.length})
 }
 function showAnnouncementAt(index) {
   if (!state.announcementItems.length) return
@@ -5656,6 +6941,7 @@ async function submitAnnouncementVote() {
   const message = forms ? forms.encode(item.id, poll.id, answer) : `Poll ${poll.id}: ${option.id}`
   if (!message) return toast(I18N.lang === 'en' ? 'Answers are too long. Please shorten them.' : '回答总长度过长，请适当精简。', 'err')
   const button = $('announcement-poll-submit')
+  const diagnostic=globalThis.DshDiagnostics?.start('announcement.vote',{announcementId:item.id,count:poll.questions?.length||1})
   button.disabled = true
   const connection = captureConnection(), valid = () => connection.valid() && state.announcement === item
   state.announcementSubmitting = true
@@ -5688,21 +6974,25 @@ async function submitAnnouncementVote() {
       })
       data = await res.json().catch(() => ({}))
     }
-    if (!connection.valid()) return
+    if (!connection.valid()) { diagnostic?.end({phase:'skipped',reason:'unavailable'}); return }
     if (res?.ok && data.ok) {
       storeAnnouncementVote(item.id, poll.id, answer.optionId || '')
       markAnnouncementSeen(item.id)
+      diagnostic?.end({phase:'complete',httpStatus:res.status})
       if (valid()) renderAnnouncementPoll(item)
       renderAnnouncementHistory()
       toast(poll.legacy === false ? (I18N.lang === 'en' ? 'Submitted successfully' : '已成功提交') : t('announcement.voteThanks', { option: option.label }), 'ok')
     } else if (res?.status === 429) {
+      diagnostic?.end({phase:'failed',httpStatus:res.status})
       toast(t('announcement.voteAgainLater'), 'err')
       button.disabled = false
     } else {
+      diagnostic?.end({phase:'failed',httpStatus:res?.status||0})
       toast(t('announcement.voteFailed', { msg: data.error || res?.status || t('announcement.voteNetworkError') }), 'err')
       button.disabled = false
     }
   } catch (e) {
+    diagnostic?.fail(e)
     if (valid()) toast(t('announcement.voteFailed', { msg: e.message || t('announcement.voteNetworkError') }), 'err')
     button.disabled = false
   } finally {
@@ -5715,6 +7005,12 @@ async function submitAnnouncementVote() {
 }
 function closeAnnouncement(markSeen) {
   if (markSeen) markAnnouncementsSeen(state.announcementItems)
+  else {
+    for (const item of state.announcementItems) if (!item.force) announcementDeferred.add(announcementDeferralKey(item))
+    // Deferral is session-only and bounded; unread/history state is unchanged.
+    while (announcementDeferred.size > 200) announcementDeferred.delete(announcementDeferred.values().next().value)
+  }
+  globalThis.DshDiagnostics?.record('announcement.close',{phase:markSeen?'acknowledged':'dismissed',announcementId:state.announcement?.id,count:state.announcementItems.length})
   state.announcement = null
   state.announcementItems = []
   state.announcementIndex = 0
@@ -5723,13 +7019,14 @@ function closeAnnouncement(markSeen) {
 async function fetchAnnouncements() {
   const base = updateBase()
   if (!base || !state.localVersion || isAppVersionWarningOpen()) return false
+  const diagnostic=globalThis.DshDiagnostics?.start('announcement.fetch')
   try {
     const signal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(8000) : undefined
     const url = base + '/announcements.json?t=' + Date.now()
     const res = signal ? await fetch(url, { cache: 'no-store', signal }) : await fetch(url, { cache: 'no-store' })
-    if (!res.ok) return false
+    if (!res.ok) { diagnostic?.end({phase:'failed',httpStatus:res.status,reason:'http'}); return false }
     const raw = await res.text()
-    if (raw.length > 512 * 1024) return false
+    if (raw.length > 512 * 1024) { diagnostic?.end({phase:'failed',reason:'too-large'}); return false }
     const data = JSON.parse(raw)
     const source = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : [data])
     const normalized = source.map(item => normalizeAnnouncement(item, base)).filter(Boolean)
@@ -5738,12 +7035,14 @@ async function fetchAnnouncements() {
     renderAnnouncementBoard()
     const seen = readSeenAnnouncements()
     const items = normalized.filter(item => !seen[item.id])
+      .filter(item => item.force || !announcementDeferred.has(announcementDeferralKey(item)))
       .sort((a, b) => b.publishedAt - a.publishedAt)
     // 新旧界面均提示未读公告；拉取期间新出现的版本提醒仍优先展示。
-    if (!items.length || state.announcement || isAppVersionWarningOpen()) return false
+    if (!items.length || state.announcement || isAppVersionWarningOpen()) { diagnostic?.end({phase:'skipped',count:items.length,reason:state.announcement?'already-open':isAppVersionWarningOpen()?'version-warning':'already-read'}); return false }
     openAnnouncementModal(items)
+    diagnostic?.end({phase:'received',count:items.length,httpStatus:res.status})
     return true
-  } catch { return false }
+  } catch(error) { diagnostic?.fail(error); return false }
 }
 
 function checkAnnouncements() {
@@ -5851,7 +7150,10 @@ function closeNotesModal() {
   if (notesVersion) { LS.set(NOTES_KEY, notesVersion); notesVersion = '' }
 }
 
+let activeUpdateCheck
+
 async function checkUpdate(silent) {
+  if (silent && activeUpdateCheck && !activeUpdateCheck.silent) return
   if (!state.localVersion) {
     $('update-desc').textContent = t('update.noVersion')
     resetUpdateExpand()
@@ -5859,27 +7161,54 @@ async function checkUpdate(silent) {
     return
   }
   const base = updateBase()
-  if (!base) {
+  const connection = captureConnection()
+  const native = window.NativeUpdate
+  const canCheckOfficial = !silent && CAP?.isNativePlatform?.() && native?.checkOfficialRelease
+    && native.getOfficialReleaseStatus && native.downloadOfficialRelease && native.getDownloadStatus
+  if (!base && !canCheckOfficial) {
     if (!silent) toast(t('update.needServer'), 'err')
     $('update-desc').textContent = state.localVersion ? `${t('update.currentV', { version: state.localVersion })} · ${t('update.needServer')}` : t('update.needServer')
     resetUpdateExpand()
     return
   }
+  const request = { silent }
+  activeUpdateCheck = request
+  const valid = () => activeUpdateCheck === request && connection.valid()
   if (!silent) toast(t('update.checking'))
   try {
-    const res = await fetch(base + '/update.json?t=' + Date.now() + '&local=' + encodeURIComponent(state.localVersion))
-    if (!res.ok) throw new Error('HTTP ' + res.status)
-    const info = await res.json()
+    let info
+    if (base) {
+      try {
+        const res = await fetch(base + '/update.json?t=' + Date.now() + '&local=' + encodeURIComponent(state.localVersion),
+          { signal: AbortSignal.timeout(8000), cache: 'no-store' })
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        const host = await res.json()
+        if (typeof host?.version !== 'string' || !host.version) throw new Error(t('update.noVersion'))
+        if (canCheckOfficial && cmpVersion(host.version, state.localVersion) > 0 && !/^[a-f0-9]{64}$/i.test(host.sha256 || '')) {
+          throw new Error(t('update.hashMissing'))
+        }
+        info = { ...host, source: 'host', base }
+      } catch (error) {
+        if (!canCheckOfficial) throw error
+      }
+    }
+    if (!valid()) return
+    if (canCheckOfficial && (!info || cmpVersion(info.version, state.localVersion) <= 0)) {
+      info = await checkOfficialAndroidRelease(native, valid)
+      if (!valid()) return
+    }
     if (!silent || !window.DshWorkflow?.isMounted()) openNotesModal(info)
     if (info.version && cmpVersion(info.version, state.localVersion) > 0) {
       state.updateInfo = info
       const hasNotes = !!(info.notes && String(info.notes).trim())
-      $('update-desc').textContent = t('update.found', { version: info.version, notes: hasNotes ? '：' + info.notes : '' })
+      $('update-desc').textContent = info.source === 'official'
+        ? t('update.foundOfficial', { version: info.version })
+        : t('update.found', { version: info.version, notes: hasNotes ? '：' + info.notes : '' })
       $('update-desc').classList.remove('expanded')
       $('btn-update-expand').classList.toggle('hidden', !hasNotes)
       renderUpdateExpandBtn()
       $('btn-download-update').classList.remove('hidden')
-      if (!silent) toast(t('update.found', { version: info.version }), 'ok')
+      if (!silent) toast(t(info.source === 'official' ? 'update.foundOfficial' : 'update.found', { version: info.version }), 'ok')
       else notify(t('update.foundTitle'), t('update.foundBody', { version: info.version }))
     } else {
       state.updateInfo = null
@@ -5889,9 +7218,16 @@ async function checkUpdate(silent) {
       if (!silent) toast(t('update.latestToast'), 'ok')
     }
   } catch (e) {
+    if (!valid()) return
+    if (!silent) {
+      state.updateInfo = null
+      $('btn-download-update').classList.add('hidden')
+    }
     $('update-desc').textContent = t('update.checkFailedDesc', { msg: e.message || t('fs.networkError') })
     resetUpdateExpand()
     if (!silent) toast(t('update.checkFailed', { msg: e.message }), 'err')
+  } finally {
+    if (activeUpdateCheck === request) activeUpdateCheck = null
   }
 }
 
@@ -5903,6 +7239,21 @@ async function sha256Hex(buffer) {
 let updateDownloadBusy = false
 let updateDownloadTimer = null
 let updateDownloadSample = null
+
+async function checkOfficialAndroidRelease(native, valid) {
+  $('update-desc').textContent = t('update.checkingOfficial')
+  native.checkOfficialRelease()
+  const deadline = Date.now() + 24000
+  while (valid() && Date.now() < deadline) {
+    const status = JSON.parse(native.getOfficialReleaseStatus())
+    if (status.phase === 'complete' && /^\d+\.\d+\.\d+$/.test(status.version) && /^[a-f0-9]{64}$/i.test(status.sha256)) {
+      return { source: 'official', version: status.version, sha256: status.sha256 }
+    }
+    if (status.phase !== 'checking') break
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  throw new Error(t('update.officialUnavailable'))
+}
 
 function updateDownloadProgress(value) {
   const box = $('update-download-progress')
@@ -5919,8 +7270,14 @@ function updateDownloadProgress(value) {
   if (total > 0) bar.value = Math.min(100, received * 100 / total)
   else bar.removeAttribute('value')
   const phase = value.phase || 'downloading'
-  $('update-download-status').textContent = phase === 'error' ? t('update.downloadFailed', { msg: value.error || t('fs.networkError') }) : t(`update.phase.${phase}`)
-  $('update-download-detail').textContent = `${total > 0 ? `${Math.min(100, received * 100 / total).toFixed(0)}% · ` : ''}${format(received)}${total > 0 ? ` / ${format(total)}` : ''} · ${format(phase === 'downloading' ? updateDownloadSample.speed : 0)}/s`
+  let status
+  if (phase !== 'error') status = t(`update.phase.${phase}`)
+  else if (value.code === 'installer') status = t('update.installerFailed')
+  else if (value.code === 'verify') status = t(value.patch ? 'update.patchMismatch' : 'update.corrupted')
+  else if (value.code === 'storage') status = t('update.storageFailed')
+  else status = t('update.downloadFailed', { msg: value.error || t('fs.networkError') })
+  $('update-download-status').textContent = status
+  $('update-download-detail').textContent = `${total > 0 ? `${Math.min(100, received * 100 / total).toFixed(0)}% · ` : ''}${format(received)}${total > 0 ? ` / ${format(total)}` : ''} · ${format(phase === 'downloading' || phase === 'official' ? updateDownloadSample.speed : 0)}/s`
 }
 
 function finishUpdateDownload() {
@@ -5972,9 +7329,10 @@ async function verifyUpdateApk(info, url) {
 
 async function downloadUpdate(force = false) {
   if (updateDownloadBusy || (force !== true && !state.updateInfo)) return
-  const base=updateBase()
-  if(!base){toast(t('update.needServer'),'err');return}
-  const connection=captureConnection()
+  const base = updateBase()
+  const official = !force && state.updateInfo?.source === 'official'
+  if (!official && !base) { toast(t('update.needServer'), 'err'); return }
+  const connection = captureConnection()
   updateDownloadBusy = true
   updateDownloadSample = null
   $('btn-download-update').disabled = true
@@ -5993,24 +7351,39 @@ async function downloadUpdate(force = false) {
     if(!connection.valid())return
     const sha256=String(info?.sha256||'').trim().toLowerCase()
     if(!/^[0-9a-f]{64}$/.test(sha256))throw new Error(t('update.hashMissing'))
-    const target=new URL(info.apkUrl||'dsh-remote.apk',base+'/')
-    if(force===true)target.searchParams.set('dshPatch',Date.now().toString(36)+'-'+sha256.slice(0,16))
-    const url=target.href
-    updateDownloadProgress({ phase: 'downloading', received: 0, total: 0 })
-    if (CAP?.isNativePlatform?.() && window.NativeUpdate?.downloadVerifiedAndInstall && window.NativeUpdate?.getDownloadStatus) {
-      if (!window.NativeUpdate.downloadVerifiedAndInstall(url, sha256)) throw new Error(t('update.busy'))
+    if (!official && info.base && info.base !== base) throw new Error(t('update.checkAgain'))
+    const target = official ? null : new URL(info.apkUrl || 'dsh-remote.apk', base + '/')
+    if (force) target.searchParams.set('dshPatch', Date.now().toString(36) + '-' + sha256.slice(0, 16))
+    const url = target?.href
+    updateDownloadProgress({ phase: official ? 'official' : 'downloading' })
+    const native = window.NativeUpdate
+    if (CAP?.isNativePlatform?.() && native?.downloadVerifiedAndInstall && native.getDownloadStatus) {
+      const started = official ? native.downloadOfficialRelease(info.version, sha256) : native.downloadVerifiedAndInstall(url, sha256)
+      if (!started) throw new Error(t('update.busy'))
+      let usingOfficial = official
       nativePending=true
       const poll = () => {
         try {
-          const value = JSON.parse(window.NativeUpdate.getDownloadStatus())
-          updateDownloadProgress(value)
-          if (['complete', 'error'].includes(value.phase)) finishUpdateDownload()
+          const value = JSON.parse(native.getDownloadStatus())
+          if (value.phase === 'error' && value.code === 'unavailable' && !force && !usingOfficial
+              && connection.valid() && /^\d+\.\d+\.\d+$/.test(info.version) && native.downloadOfficialRelease) {
+            // The host and GitHub may serve different builds with the same version.
+            if (native.downloadOfficialRelease(info.version, sha256)) {
+              usingOfficial = true
+              updateDownloadProgress({ phase: 'official' })
+              return
+            }
+          }
+          if (usingOfficial && value.phase === 'downloading') value.phase = 'official'
+          updateDownloadProgress({ ...value, patch: force })
+          if (['complete', 'installer', 'error'].includes(value.phase)) finishUpdateDownload()
         } catch (error) { updateDownloadProgress({ phase: 'error', error: error.message }); finishUpdateDownload() }
       }
       updateDownloadTimer = setInterval(poll, 500)
       poll()
       return
     }
+    if (official) throw new Error(t('update.officialUnavailable'))
     const result = await verifyUpdateApk(info, url)
     if(!connection.valid())return
     if (!result.ok) throw new Error(result.corrupted ? t(force===true?'update.patchMismatch':'update.corrupted') : result.status ? t('update.serverFileMissing') : result.msg || t('fs.networkError'))
@@ -6073,8 +7446,15 @@ async function openPendingNavigation() {
     const connection = captureConnection()
     await refreshSessions()
     if (!connection.valid()) return
-    if (state.byId.has(target.sessionId)) await openSession(target.sessionId)
-    else { showView('view-activity'); toast(t('question.stale'), 'err') }
+    if (state.byId.has(target.sessionId)) {
+      await openSession(target.sessionId)
+      // A question notification should land on the answer form, not just the chat.
+      const question = state.questions.find(q => q.sessionId === target.sessionId)
+      if (question && state.current === target.sessionId) openQuestionModal(question)
+    } else {
+      showView('view-activity')
+      toast(t('notify.sessionMissing'), 'err')
+    }
   } catch (error) { toast(error.message, 'err') }
   finally {
     pendingNavigationBusy = false
@@ -6124,6 +7504,14 @@ function notify(title, body) {
 }
 
 async function sendTestNotification() {
+  if (window.NativeBackground?.testNotification) {
+    if (!await ensureNotify()) return toast(t('settings.notifyDenied'), 'err')
+    const kind = $('test-notify-kind')?.value || 'approval'
+    const sent = window.NativeBackground.testNotification(kind)
+    applyBgConfigFromNative()
+    toast(sent ? (I18N.lang === 'en' ? 'Test notification submitted. Check the selected system channel.' : '测试通知已提交，请检查所选系统通知渠道。') : t('settings.notifyDenied'), sent ? 'ok' : 'err')
+    return
+  }
   if (!CAP?.isNativePlatform?.()) {
     toast(t('settings.testNotifyUnavailable'), 'err')
     return
@@ -6170,6 +7558,11 @@ function applyBgConfigFromNative() {
       status.textContent = cfg.loginExpired ? t('settings.bgAuthFailed') : cfg.enabled && cfg.serviceRunning === false
         ? (I18N.lang === 'en' ? 'Background receiver is not running. Reopen the app or toggle to retry. ' : '后台接收未运行，返回应用或重新开关后重试。') + (cfg.serviceState || '')
         : cfg.enabled && cfg.serviceRunning === true ? (I18N.lang === 'en' ? 'Background receiver is running.' : '后台接收运行中。') + (cfg.lastSuccessAt ? ' ' + new Date(cfg.lastSuccessAt).toLocaleTimeString() : '') : ''
+      const blocked = []
+      if (cfg.notificationsEnabled === false) blocked.push(I18N.lang === 'en' ? 'System notifications disabled' : '系统通知已关闭')
+      if (cfg.attentionChannelEnabled === false) blocked.push(I18N.lang === 'en' ? 'Approval channel disabled' : '审批提醒渠道已关闭')
+      if (cfg.taskChannelEnabled === false) blocked.push(I18N.lang === 'en' ? 'Task result channel disabled' : '任务结果渠道已关闭')
+      if (blocked.length) status.textContent = [status.textContent, ...blocked].filter(Boolean).join(' · ')
       status.classList.toggle('hidden', !status.textContent)
     }
   } catch {}
@@ -6185,7 +7578,7 @@ function saveBgConfig(enabled) {
   return saved
 }
 function syncBgConfig() {
-  if ($('opt-bg-poll')?.checked && state.token) saveBgConfig(true)
+  if (state.token && bgBridge()?.saveBackgroundConfig) saveBgConfig(!!$('opt-bg-poll')?.checked)
   void syncPeakReminders()
 }
 
@@ -6880,35 +8273,43 @@ async function openModelConfigDocument() {
   if (value?.opened) toast(t('settings.modelOpenedConfig'), 'ok')
 }
 /* ---------------- 视图切换 ---------------- */
-function showView(id) {
+function showView(id, pluginRoute = 'manage') {
+  state.composerFiles?.refresh()
+  if (groupDrawerOpen()) closeGroupDrawer({ restoreFocus: false })
+  window.DshSlashSuggestions?.close()
+  window.DshExtensions?.closeShortcuts()
   if (id !== 'view-session') window.DshSubagents?.close()
   document.body?.classList.toggle('viewing-subagent', id === 'view-session' && state.byId.get(state.current)?.origin === 'subagent')
   window.DshWorkflow?.close()
   if (window.DshWorkflow?.isMounted() && id === 'view-activity') id = 'view-home'
   if (id !== 'view-session') conversationView?.pause()
   if (id !== 'view-session' && document.body.classList.contains('in-session') && state.current) void archiveEmptySessionOnLeave(state.current)
-  for (const v of ['view-home', 'view-files', 'view-session', 'view-activity', 'view-plugins', 'view-settings']) $(v).classList.toggle('hidden', v !== id)
+  const leavingSchedule = id !== 'view-schedule' && !$('view-schedule').classList.contains('hidden')
+  for (const v of ['view-home', 'view-files', 'view-session', 'view-activity', 'view-plugins', 'view-settings', 'view-schedule']) $(v).classList.toggle('hidden', v !== id)
+  if (leavingSchedule) hostSchedule?.leave()
+  if (id === 'view-schedule') void hostSchedule?.refresh(true)
   // 离开会话页必须清掉 in-session, 否则其他页面顶栏被 body 样式隐藏
   document.body.classList.toggle('in-session', id === 'view-session')
+  window.DshFileInbox?.render()
+  window.DshSessionDeck?.refresh()
   if (id === 'view-session') conversationView?.resume()
   $('session-actions')?.close()
   $('session-info')?.close()
-  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === id))
-  // 主页已有上下文明确的刷新按钮，避免顶栏出现第二个同义入口。
-  $('btn-refresh')?.classList.toggle('hidden', id === 'view-activity')
+  const navView = id === 'view-schedule' ? 'view-settings' : id
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === navView))
   window.DshMotion?.view($(id))
   window.scrollTo(0, 0)
   if (id === 'view-files' && !state.fs.loaded) {
     const workspace = workspaceById(state.fs.workspaceId)
     loadFs(workspace?.path || null, { silent: true, resetRoot: true })
   }
-  if (id === 'view-plugins') openPluginPage()
+  if (id === 'view-plugins') openPluginPage(pluginRoute)
   else window.DshExtensions?.close()
   if (id === 'view-settings') showSettingsHome()
   if(id==='view-activity')startOverviewDetection(true);else {overviewDetector?.pause();overviewPulse?.pause()}
 }
 
-const SETTINGS_GROUPS = ['general', 'model', 'tests', 'servers', 'notify', 'theme', 'about']
+const SETTINGS_GROUPS = ['general', 'model', 'tests', 'servers', 'cloud-relay', 'notify', 'theme', 'about']
 function showSettingsHome() {
   const home = $('settings-home')
   if (!home) return
@@ -6921,13 +8322,21 @@ function showSettingsPage(name) {
   if (!home || !SETTINGS_GROUPS.includes(name)) return
   home.classList.add('hidden')
   for (const g of SETTINGS_GROUPS) $('settings-page-' + g)?.classList.toggle('hidden', g !== name)
+  if (name === 'servers') {
+    const openSections = $('settings-page-servers')?.querySelectorAll('.workflow-settings-disclosure[open]')
+    openSections?.forEach(section => { section.open = false })
+  }
   window.scrollTo(0, 0)
   if (name === 'model') void loadModelSettings()
+  if (name === 'general' && typeof initTurnDiffSetting === 'function') initTurnDiffSetting()
 }
 
 function updateConn() {
+  state.composerFiles?.refresh()
   overviewDetector?.observe()
   const el = $('conn-badge')
+  el.removeAttribute('data-i18n')
+  el.removeAttribute('data-i18n-title')
   // mux/host 的打开顺序不稳定；连接状态改变时同步重绘总览，避免后打开的
   // 通道只更新顶栏、总览却永久停留在 3/4。
   renderOverview()
@@ -6935,36 +8344,18 @@ function updateConn() {
   const ms = cur ? state.serverLatency[serverKey(cur)] : undefined
   const curGroup = cur ? cur.group : state.activeGroup
   const curLabel = cur ? (cur.note || cur.url) : (state.server || t('speed.origin'))
-  const titleBase = t('conn.titleGroup', { group: curGroup, url: curLabel, ms: Number.isFinite(ms) ? ms + 'ms' : '—' })
-  if (!navigator.onLine) {
-    el.textContent = t('conn.offline')
-    el.className = 'topbar-btn conn-badge off'
-    el.title = titleBase
-    return
-  }
-  if (state.streamMode === 'poll') {
-    el.textContent = t('conn.poll')
-    el.className = 'topbar-btn conn-badge off'
-    el.title = t('conn.pollTitle') + ' · ' + titleBase
-    return
-  }
-  const ok = !!state.streamsOk?.mux
-  if (!ok && reconnectInfo) {
-    const remain = Math.max(0, Math.ceil((reconnectInfo.at - Date.now()) / 1000))
-    el.textContent = remain > 0 ? t('conn.reconnectIn', { n: remain }) : t('conn.reconnecting')
-    el.className = 'topbar-btn conn-badge off'
-    el.title = t('conn.reconnecting') + ' · ' + titleBase
-    return
-  }
-  if (!ok && state.errCount > 0) {
-    el.textContent = t('conn.failed')
-    el.className = 'topbar-btn conn-badge off'
-    el.title = titleBase
-    return
-  }
-  el.textContent = ok ? t('conn.on') : t('conn.off')
-  el.className = 'topbar-btn conn-badge ' + (ok ? 'on' : 'off')
-  el.title = titleBase
+  const actionTitle = window.DshWorkflow?.isMounted() ? 'conn.details' : 'conn.refresh'
+  const titleBase = t('conn.titleGroup', { group: curGroup, url: curLabel, ms: Number.isFinite(ms) ? ms + 'ms' : '—' }) + ' · ' + t(actionTitle)
+  const issue = activeConnectionIssue()
+  const hint = $(el.getAttribute('aria-describedby'))
+  if (hint) hint.textContent = t(issue ? 'conn.troubleshoot' : hint.dataset.i18n)
+  const snapshot = connectionSnapshot()
+  el.textContent = window.DshNetwork.connectionLabel(snapshot.primary, I18N.lang === 'en')
+  el.className = 'topbar-btn conn-badge ' + (snapshot.primary === 'online' ? 'on' : 'off')
+  const statusTitle = issue ? t('conn.troubleshoot') : snapshot.primary === 'poll' ? t('conn.pollTitle') : ''
+  const hostDesc = $('host-desc')
+  if (hostDesc) hostDesc.textContent = hostDescriptionText(state.hostInfo)
+  el.title = statusTitle ? statusTitle + ' · ' + titleBase : titleBase
 }
 
 function autosize(el) {
@@ -7076,6 +8467,8 @@ function applyPairUrl(url, options = {}) {
         state.servers.unshift({ id: newServerId(), url: server, note: '', group: state.activeGroup, token: tok })
       }
     }
+    // Pairing carries one credential for every address it lists.
+    syncGroupToken(state.activeGroup, tok)
     const first = state.servers.find(s => s.url === servers[0] && normalizedServerToken(s.token) === tok)
     if (!first) return false
     if (previousServer !== first.url || previousToken !== tok) resetFsForServer()
@@ -7087,6 +8480,17 @@ function applyPairUrl(url, options = {}) {
     renderServers()
     $('token-desc').textContent = t('token.savedScan')
     syncBgConfig()
+    const setupId = u.searchParams.get('relaySetup')
+    if (!globalThis.DSH_REMOTE_E2EE_DISABLED && /^[a-f0-9]{32}$/.test(setupId || '') && window.NativeE2ee?.configure) {
+      relaySetup = { id: setupId, token: tok, servers }
+      showView('view-settings')
+      showSettingsPage('cloud-relay')
+      requestAnimationFrame(() => {
+        $('relay-phone-pairing')?.scrollIntoView({ block: 'start' })
+        const connection = captureConnection()
+        if (relaySetupFor(connection) === setupId) void offerLocalRelayPairing(connection)
+      })
+    }
     return true
   } catch {
     return false
@@ -7365,6 +8769,35 @@ function bindNativeLinks() {
   } catch {}
 }
 
+function disableE2eeState() {
+  try { window.NativeE2ee?.clear?.() } catch {}
+  let changed = false, removedCurrent = false
+  state.servers = state.servers.filter(server => {
+    const current = server.url === state.server && serverToken(server) === state.token
+    // Remove only the auto-added encrypted public address; keep its LAN sibling.
+    if (server.cacheRelayOrigin && server.url === server.cacheRelayOrigin) {
+      changed = true
+      if (current) removedCurrent = true
+      return false
+    }
+    if (server.cacheRelayOrigin || server.cacheRelayPin) {
+      delete server.cacheRelayOrigin
+      delete server.cacheRelayPin
+      changed = true
+    }
+    return true
+  })
+  if (!changed) return
+  if (removedCurrent) {
+    const first = state.servers[0]
+    state.server = first?.url || ''
+    state.token = first ? serverToken(first) : ''
+    if (state.token) LS.set('token', state.token)
+    else LS.del('token')
+  }
+  saveServers()
+}
+
 function initToken() {
   const urlToken = new URLSearchParams(location.search).get('token')
   if (urlToken) {
@@ -7384,6 +8817,7 @@ function initToken() {
     if (current) current.token = state.token
     saveServers()
   }
+  if (globalThis.DSH_REMOTE_E2EE_DISABLED === true) disableE2eeState()
   $('token-desc').textContent = state.token ? t('token.savedLocal') : t('token.notSet')
   $('server-desc').textContent = state.server || t('servers.defaultDesc')
 }
@@ -7645,7 +9079,15 @@ const THEME_META = [
   { id: 'light', sw: ['#F5F7F8', '#FFFFFF', '#176B87'] },
   { id: 'neutral', sw: ['#EEF1E8', '#FAFBF6', '#47643C'] },
   { id: 'mono', sw: ['#050505', '#333333', '#F5F5F5'] },
-  { id: 'fish', sw: ['#EAF6FF', '#FFFFFF', '#2F52D0'] }
+  { id: 'fish', sw: ['#EAF6FF', '#FFFFFF', '#2F52D0'] },
+  { id: 'penguin', sw: ['#EDF3FA', '#FFFFFF', '#2B6CB0'] },
+  { id: 'penguin-night', sw: ['#10151B', '#1A222C', '#F2C230'] },
+  { id: 'bocchi', sw: ['#FFD9E8', '#FFFFFF', '#D0105A'] },
+  { id: 'nijika', sw: ['#FFF3D5', '#FFFFFF', '#94600C'] },
+  { id: 'ryo', sw: ['#E9F1FA', '#FFFFFF', '#315D91'] },
+  { id: 'kita', sw: ['#FFE9E5', '#FFFFFF', '#B6373C'] },
+  { id: 'penguin-logistics', sw: ['#12161B', '#1D252E', '#E9B66F'] },
+  { id: 'miku', sw: ['#F3FFFC', '#FFFFFF', '#126D69'] }
 ]
 
 function renderThemeBtn() {
@@ -7653,28 +9095,11 @@ function renderThemeBtn() {
   if (btn) btn.textContent = t('theme.' + window.DSHTheme.get())
 }
 
-function renderThemeOptions() {
-  const box = $('theme-options')
-  if (!box) return
-  const cur = window.DSHTheme.get()
-  box.innerHTML = THEME_META.map(m => `
-    <button type="button" class="theme-option ${m.id === cur ? 'current' : ''}" data-theme="${m.id}" aria-pressed="${m.id === cur}" title="${t('theme.' + m.id)}">
-      <span class="theme-swatches">${m.sw.map(c => `<i style="background:${c}"></i>`).join('')}</span>
-      <span class="theme-name">${t('theme.' + m.id)}</span>
-      <span class="theme-check">${m.id === cur ? '✓' : ''}</span>
-    </button>`).join('')
-  box.querySelectorAll('.theme-option').forEach(btn =>
-    btn.addEventListener('click', () => {
-      window.DSHTheme.set(btn.dataset.theme)
-      renderThemeBtn()
-      renderThemeOptions()
-      $('modal-theme').classList.add('hidden')
-    }))
-}
-
 function openThemePanel() {
-  renderThemeOptions()
-  $('modal-theme').classList.remove('hidden')
+  window.DSHTheme.openPicker({
+    themes: THEME_META, label: id => t('theme.' + id), lang: I18N.lang,
+    onSelect: id => { window.DSHTheme.set(id); renderThemeBtn() }
+  })
 }
 
 function openDonateModal() {
@@ -7695,7 +9120,7 @@ function bindSessionDialogs() {
     observer.observe($('session-sub'))
   }
   const actions=$('session-actions'), info=$('session-info');
-  $('btn-session-more').addEventListener('click',()=>actions.showModal());
+  $('btn-session-more').addEventListener('click',()=>{if(typeof refreshSessionAdminActions === 'function')refreshSessionAdminActions();actions.showModal()});
   actions.addEventListener('click',e=>{if(e.target===actions)actions.close();else if(e.target.closest('button'))actions.close()},true);
   const openInfo=()=>{const s=state.byId.get(state.current);if(!s)return; $('session-info-name').textContent=titleOf(s);$('session-info-path').textContent=s.cwd||t('session.noWorkspace');$('session-info-id').textContent=s.sessionId;$('btn-copy-session-workspace').disabled=!s.cwd;info.showModal()};
   $('session-title').addEventListener('click',openInfo);
@@ -7724,12 +9149,13 @@ function bindUi() {
     if (state.current) { renderSessionTitle(); renderSessionSub(); renderSessionCards(); renderHistory(true) }
     else renderModelMenu()
     loadLocalVersion()
+    if (typeof updateBcControlLabels === 'function') updateBcControlLabels()
+    if (typeof updateTurnDiffSettingLabel === 'function') updateTurnDiffSettingLabel()
+    if (state.current && typeof refreshPlanReview === 'function') refreshPlanReview()
     if (state.hostInfo) $('host-desc').textContent = hostDescriptionText(state.hostInfo)
     $('token-desc').textContent = state.token ? t('token.savedLocal') : t('token.notSet')
   })
   $('btn-theme').addEventListener('click', openThemePanel)
-  $('theme-close').addEventListener('click', () => $('modal-theme').classList.add('hidden'))
-  $('btn-donate').addEventListener('click', openDonateModal)
   $('donate-close').addEventListener('click', () => $('modal-donate').classList.add('hidden'))
   document.addEventListener('click', (e) => {
     if (e.target.closest('[data-donate-open]')) openDonateModal()
@@ -7744,6 +9170,7 @@ function bindUi() {
   // 底部导航
   document.querySelectorAll('.nav-btn').forEach(b =>
     b.addEventListener('click', () => showView(b.dataset.view)))
+  $('btn-host-schedule')?.addEventListener('click', () => showView('view-schedule'))
   $('overview-primary-action').addEventListener('click', () => {
     const button = $('overview-primary-action')
     const action = button.dataset.overviewAction
@@ -7773,6 +9200,12 @@ function bindUi() {
     if (archive) {
       e.stopPropagation()
       archiveSession(archive.dataset.archiveSession)
+      return
+    }
+    const unarchive = e.target.closest('[data-unarchive-session]')
+    if (unarchive) {
+      e.stopPropagation()
+      if (typeof unarchiveSessionFromList === 'function') void unarchiveSessionFromList(unarchive.dataset.unarchiveSession)
       return
     }
     const swipeRow = e.target.closest('[data-session-swipe]')
@@ -7814,29 +9247,31 @@ function bindUi() {
   $('btn-back').addEventListener('click', () => { void closeSession() })
   $('btn-stats').addEventListener('click', () => { renderSessionCards(); $('modal-stats').classList.remove('hidden') })
   $('btn-insights').addEventListener('click', () => openInsights())
+  $('context-ring')?.addEventListener('click', () => { if (contextUsage()) void openInsights('context', true) })
   $('stats-close').addEventListener('click', () => $('modal-stats').classList.add('hidden'))
-  $('btn-refresh').addEventListener('click', () => { toast(t('common.refreshing')); openStreams(); refreshAll() })
+  $('conn-badge').addEventListener('click', () => {
+    if (window.DshWorkflow?.isMounted()) return window.DshWorkflow.connectionDetails()
+    toast(t('common.refreshing'))
+    openStreams()
+    void refreshAll()
+  })
+  window.DshExtensions?.bindShortcuts({ trigger: $('btn-plugin-shortcuts'), menu: $('plugin-shortcuts-menu'),
+    config: () => optionalPluginConfig(), connected: () => !!state.token, hasSession: () => !!state.current,
+    beforeOpen: () => { closeGroupDrawer({ restoreFocus: false }) },
+    open: route => { if (route === 'context') void openInsights('context', true); else showView('view-plugins', route) } })
   $('overview-refresh').addEventListener('click', () => {
     toast(t('common.refreshing'))
     startOverviewDetection(true)
     void Promise.all([refreshAll(), checkAnnouncements()])
   })
   // 反馈
-  $('btn-feedback').addEventListener('click', (e) => { e.stopPropagation(); toggleFeedbackSheet() })
-  $('feedback-backdrop').addEventListener('click', closeFeedbackSheet)
-  $('feedback-sheet').addEventListener('click', (e) => {
-    if (e.target.closest('a[role="menuitem"]')) closeFeedbackSheet()
-  })
-  $('btn-copy-link').addEventListener('click', async () => {
-    const ok = await copyText(FEEDBACK_LINKS.repo)
-    toast(t(ok ? 'feedback.copied' : 'feedback.copyFailed'), ok ? 'ok' : 'err')
-    closeFeedbackSheet()
-  })
-  $('btn-write-feedback').addEventListener('click', () => { closeFeedbackSheet(); openFeedbackModal() })
-  $('btn-doctor').addEventListener('click', openDoctor)
   $('home-doctor').addEventListener('click', openDoctor)
   $('fb-cancel').addEventListener('click', closeFeedbackModal)
   $('fb-submit').addEventListener('click', submitFeedback)
+  $('fb-msg').addEventListener('input', updateFeedbackLength)
+  $('fb-copy-draft').addEventListener('click', async () => { const ok = await copyText($('fb-msg').value); toast(I18N.lang === 'en' ? (ok ? 'Copied' : 'Copy failed') : (ok ? '已复制全文' : '复制失败，请重试'), ok ? 'ok' : 'err') })
+  $('fb-include-diagnostics').addEventListener('change',()=>{void loadCrashPreview()})
+  $('fb-include-crashes').addEventListener('change',()=>{void loadCrashPreview()})
   $('feedback-success-confirm').addEventListener('click', closeFeedbackSuccess)
   $('modal-feedback-success').addEventListener('click', (e) => {
     if (e.target === $('modal-feedback-success')) closeFeedbackSuccess()
@@ -7846,15 +9281,22 @@ function bindUi() {
       state.feedbackType = btn.dataset.fbType
       document.querySelectorAll('#fb-chips .fb-chip').forEach(b => b.classList.toggle('current', b === btn))
     }))
-  document.addEventListener('click', (e) => {
-    if (!e.target.closest('#feedback-sheet') && !e.target.closest('#btn-feedback')) closeFeedbackSheet()
-  })
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('feedback-sheet').classList.contains('hidden')) { closeFeedbackSheet(); $('btn-feedback').focus() }
-    else if (e.key === 'Escape' && !$('modal-feedback-success').classList.contains('hidden')) closeFeedbackSuccess()
+    if (e.key === 'Escape' && !$('modal-feedback-success').classList.contains('hidden')) closeFeedbackSuccess()
     else if (e.key === 'Escape' && isAppVersionWarningOpen()) closeAppVersionWarning(false)
   })
   $('btn-new-session').addEventListener('click', newSession)
+  const workspaceActions = $('session-workspace-actions')
+  document.addEventListener('click', event => {
+    if (workspaceActions.open && (!workspaceActions.contains(event.target) || event.target.closest('button'))) {
+      workspaceActions.open = false
+    }
+  })
+  workspaceActions.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !workspaceActions.open) return
+    workspaceActions.open = false
+    workspaceActions.querySelector('summary').focus()
+  })
   $('session-workspace-filter').addEventListener('change', (e) => {
     state.workspaceFilter = e.target.value
     if (state.workspaceFilter) LS.set('workspaceFilterV1', state.workspaceFilter)
@@ -7871,6 +9313,13 @@ function bindUi() {
   $('session-sort')?.addEventListener('change', (e) => {
     state.sessionSort = e.target.value === 'workspace' ? 'workspace' : 'time'
     LS.set('sessionSort', state.sessionSort)
+    // "By time" is a cross-workspace view: a workspace filter left over from an
+    // earlier create must not silently narrow it.
+    if (state.sessionSort === 'time' && state.workspaceFilter) {
+      state.workspaceFilter = ''
+      LS.del('workspaceFilterV1')
+      renderWorkspaceNavigation()
+    }
     renderSessions()
   })
   $('fs-workspace').addEventListener('change', (e) => {
@@ -7909,6 +9358,16 @@ function bindUi() {
   bindComposerSend($('btn-fs-send'))
   $('btn-plus').addEventListener('click', toggleComposerMenu)
   $('btn-image').addEventListener('click', toggleComposerImageMenu)
+  state.composerFiles = window.DshChatFiles?.bindComposer?.({
+    button: $('btn-chat-file'), input: $('composer-file-input'), list: $('composer-files'),
+    allowed: () => !!state.current && !!state.token && state.byId.get(state.current)?.origin !== 'subagent' && activeGatewayCapability('chatFileUpload') === true,
+    capture: () => {
+      const connection = captureConnection(), sessionId = state.current
+      const fileLimit = activeGatewayHealth({ allowStale: true })?.capabilities?.chatFileUploadMaxBytes
+      return { ...connection, sessionId, fileLimit, headers: fsHeaders(), valid: () => connection.valid() && state.current === sessionId }
+    },
+    notice: toast, onPick: toggleComposerImageMenu,
+  })
   $('composer-image-menu').addEventListener('click', (e) => {
     const option = e.target.closest('[data-image-source]')
     if (!option) return
@@ -7931,10 +9390,14 @@ function bindUi() {
   $('composer-menu').addEventListener('click', async (e) => {
     const chip = e.target.closest('[data-cmd]')
     if (chip) {
-      const input = $('composer-input')
-      input.value = chip.dataset.cmd + ' '
-      input.focus()
-      autosize(input)
+      const command = String(chip.dataset.cmd || '').replace(/^\/+/, '')
+      if (typeof composerTools === 'undefined' || !composerTools?.insertCommand?.(command)) {
+        const input = $('composer-input')
+        if (input.value.trim()) input.value = '/' + command + ' ' + input.value
+        else input.value = '/' + command + ' '
+        input.focus()
+        autosize(input)
+      }
       hideComposerMenu()
       return
     }
@@ -7953,11 +9416,25 @@ function bindUi() {
   $('btn-model-refresh').addEventListener('click', loadSessionModels)
   const input = $('composer-input')
   input.addEventListener('input', () => autosize(input))
+  window.DshSlashSuggestions?.mount({
+    input, t,
+    panel: $('composer-command-list'), chipClass: 'menu-chip', chipAttribute: 'data-cmd',
+    context() {
+      const connection = captureConnection(), sessionId = state.current, history = state.history
+      if (!sessionId || state.byId.get(sessionId)?.origin === 'subagent') return null
+      return {
+        sessionId, url: path => connection.server + path,
+        headers: { authorization: 'Bearer ' + connection.token, ...clientIdHeaders() },
+        valid: () => connection.valid() && state.current === sessionId && state.history === history,
+      }
+    },
+    readSkills: sessionId => rpc('skills.list', { sessionId }, 5000),
+  })
   $('btn-fs-toggle').addEventListener('click', () => setComposerFullscreen(!$('composer-wrap').classList.contains('fs')))
   bindComposerFullscreenGesture()
   updateComposerFullscreenButton()
   input.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' || e.isComposing) return
+    if (e.defaultPrevented || e.key !== 'Enter' || e.isComposing || composerTools?.keydown(e)) return
     if (isMobileDevice() && mobileEnterAction() !== 'send') return
     if (!e.shiftKey) { e.preventDefault(); sendMessage() }
   })
@@ -8041,11 +9518,69 @@ function bindUi() {
   })
   $('btn-server-speed').addEventListener('click', () => selectFastestServer({ silent: false }))
   $('btn-server-add').addEventListener('click', addServer)
+  window.DshLanDiscovery?.mount($('btn-lan-discover'), result => {
+    const url = new URL('dshremote://pair')
+    url.searchParams.set('server', result.server); url.searchParams.set('token', result.token)
+    if (!applyPairUrl(url.href)) return toast(t('send.failed'), 'err')
+    const server = state.servers.find(entry => entry.url === result.server && entry.token === result.token)
+    if (server) { server.note = String(result.name || '').slice(0, 40); saveServers(); renderServers() }
+    openStreams(); toast(t('scan.paired'), 'ok')
+  })
   $('btn-group-add').addEventListener('click', addGroup)
   $('group-select-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleGroupMenu() })
   $('group-drawer-trigger').addEventListener('click', () => { groupDrawerOpen() ? closeGroupDrawer() : openGroupDrawer() })
   $('group-drawer-close').addEventListener('click', () => closeGroupDrawer())
   $('group-drawer-backdrop').addEventListener('click', () => closeGroupDrawer())
+  $('group-drawer-collapse').addEventListener('click', () => setGroupDrawerPanel(''))
+  $('group-drawer-shortcut-options').addEventListener('change', (event) => {
+    const checkbox = event.target.closest('input[data-drawer-shortcut-setting]')
+    if (!checkbox) return
+    const hidden = readGroupDrawerHiddenShortcuts()
+    const key = checkbox.dataset.drawerShortcutSetting
+    if (checkbox.checked) hidden.delete(key)
+    else hidden.add(key)
+    if (!saveGroupDrawerShortcuts(hidden)) checkbox.checked = !checkbox.checked
+  })
+  $('group-drawer-reset-shortcuts').addEventListener('click', () => {
+    if (saveGroupDrawerShortcuts(new Set())) renderGroupDrawerEditor()
+  })
+  $('session-open-drawer').addEventListener('click', () => {
+    $('session-actions').close()
+    $('btn-session-more').focus({ preventScroll: true })
+    openGroupDrawer()
+  })
+  $('group-drawer-host').addEventListener('click', () => {
+    closeGroupDrawer({ restoreFocus: false })
+    showView('view-settings')
+    showSettingsPage('servers')
+  })
+  $('group-drawer').addEventListener('click', (event) => {
+    const target = event.target.closest('[data-drawer-open-panel], [data-drawer-view], [data-drawer-setting], [data-drawer-session]')
+    if (!target) return
+    const { drawerOpenPanel, drawerView, drawerSetting, drawerSession } = target.dataset
+    if (drawerOpenPanel) {
+      setGroupDrawerPanel($('group-drawer').dataset.panel === drawerOpenPanel ? '' : drawerOpenPanel)
+    } else if (drawerSetting && SETTINGS_GROUPS.includes(drawerSetting)) {
+      showView('view-settings')
+      showSettingsPage(drawerSetting)
+    } else if (drawerView) {
+      closeGroupDrawer({ restoreFocus: false })
+      showView(drawerView)
+    } else if (state.byId.has(drawerSession)) {
+      const current = drawerSession === state.current && !$('view-session').classList.contains('hidden')
+      closeGroupDrawer({ restoreFocus: current })
+      if (!current) void openSession(drawerSession)
+    }
+  })
+  $('group-drawer-update')?.addEventListener('click', () => {
+    closeGroupDrawer({ restoreFocus: false })
+    openUpdateSettings()
+  })
+  $('group-drawer-operations-open').addEventListener('click', () => {
+    closeGroupDrawer()
+    if (window.DshWorkflow?.isMounted()) void window.DshWorkflow.showOperations()
+    else showView('view-activity')
+  })
   $('group-drawer-list').addEventListener('click', (e) => {
     const option = e.target.closest('[data-quick-group]')
     if (!option) return
@@ -8057,6 +9592,12 @@ function bindUi() {
     closeGroupDrawer({ restoreFocus: false })
     showView('view-settings')
     showSettingsPage('servers')
+    const addresses = $('workflow-settings-servers-local')
+    if (addresses) {
+      addresses.open = true
+      addresses.querySelector('summary')?.focus({ preventScroll: true })
+      addresses.scrollIntoView({ block: 'start' })
+    }
   })
   document.addEventListener('keydown', keepGroupDrawerFocus)
   document.addEventListener('click', (e) => {
@@ -8083,7 +9624,8 @@ function bindUi() {
     if (!confirm(t('settings.confirmReset'))) return
     clearTimeout(scheduleHistoryCacheSave._t)
     await window.DshHistory.cacheClear()
-    LS.del('token'); LS.del('notify'); LS.del('server'); LS.del('mobileEnterAction'); LS.del('steerSendingEnabled'); LS.del('busySendMode'); LS.del(ANNOUNCEMENTS_KEY); LS.del(ANNOUNCEMENT_HISTORY_KEY); LS.del(ANNOUNCEMENT_VOTES_KEY)
+    await window.DshImageCache?.clear()
+    LS.del('token'); LS.del('notify'); LS.del('server'); LS.del('mobileEnterAction'); LS.del('steerSendingEnabled'); LS.del('busySendMode'); resetAnnouncementStorage()
     if (bgBridge()?.saveBackgroundConfig) saveBgConfig(false)
     location.reload()
   })
@@ -8153,7 +9695,8 @@ function bindUi() {
   $('bg-interval').addEventListener('change', () => {
     if ($('opt-bg-poll')?.checked) saveBgConfig(true)
   })
-  $('opt-task-done')?.addEventListener('change', () => {
+  $('opt-task-done')?.addEventListener('change', async event => {
+    if (event.target.checked && !await ensureNotify()) { event.target.checked = false; toast(t('settings.notifyDenied'), 'err') }
     if (bgBridge()?.saveBackgroundConfig) saveBgConfig($('opt-bg-poll')?.checked)
   })
   renderPresets()
@@ -8181,7 +9724,7 @@ function bindUi() {
   bindFsPullRefresh()
 
   bindRail()
-  window.DshImagePreview?.configure?.({ resolvePath: chatImageRequest, resolveAttachment: chatImageAttachment })
+  window.DshImagePreview?.configure?.({ resolvePath: chatImageRequest, resolveAttachment: chatImageAttachment, capture: captureChatImage, save: saveChatImage })
 
   for (const id of ['history', 'question-body']) window.DshChatFiles?.bind($(id), () => {
     const c=captureConnection(),sessionId=id==='history'?state.current:state.questionModal?.sessionId
@@ -8211,6 +9754,8 @@ window.addEventListener('dsh-native-insets', applyNativeInsets)
 async function boot() {
   initToken()
   bindUi()
+  if (typeof initBcFeatures === 'function') initBcFeatures()
+  syncBgConfig()
   renderAnnouncementBoard()
   renderLangBtn()
   bindNativeBack()
@@ -8218,17 +9763,23 @@ async function boot() {
   applyNativeInsets()
   showView('view-activity')
   updateConn()
-  await loadLocalVersion()
+  // Restore the startup connection's list before any network wait. The
+  // connection setter also queues a restore, but it must not be the only path:
+  // an identity switch has to clear the old DOM even when the new scope is empty.
+  if (state.token) restoreCachedSessionList()
+  const versionReady = loadLocalVersion()
   if (!state.token) {
     showView('view-activity')
     overviewStarting=false
     $('token-desc').textContent = t('token.notSetHint')
   } else {
     // 多服务器: 启动时静默测速一次, 选最快的连接(同源页面也参与比较)
-    if (!doctorSessionHandoff) await selectFastestServer({ silent: true, reconnect: false })
-    await maybeWarnAppBehindGateway({ probe: true })
     overviewStarting=false
     openStreams()
+    if (!doctorSessionHandoff) void selectFastestServer({ silent: true })
+    // The version read is only for update prompts and announcements. Do not
+    // hold streams or session refresh behind it; 1.5s is enforced inside.
+    void versionReady.then(() => maybeWarnAppBehindGateway({ probe: true })).catch(() => {})
     await Promise.all([refreshAll(),refreshHostDescription()])
     loadDshControl()
   }
@@ -8237,8 +9788,10 @@ async function boot() {
   startAnnouncementPolling()
   scheduleStartupNotices()
   renderPending()
+  initTurnDiffSetting()
   pendingNavigationReady = true
   void openPendingNavigation()
+  window.dispatchEvent(new Event('dsh-relay-activation'))
 }
 
 document.addEventListener('DOMContentLoaded', boot)
@@ -8249,12 +9802,14 @@ function mountWorkflow() {
     desktop: false,
     start: () => { if (!$('view-activity').classList.contains('hidden')) showView('view-home') },
     snapshot: () => ({ token: !!state.token, host: currentServerEntry()?.note || state.server || location.host,
-      gateway: activeGatewayHealth()?.ok || !!state.streamsOk?.mux, dsh: dshReachable(),
-      mux: !!state.streamsOk?.mux, hostEvents: !!state.streamsOk?.host,
+      connectionIssue: activeConnectionIssue(), address: state.server || location.host, offline: navigator.onLine === false,
+      connection: connectionSnapshot(),
       pending: state.approvals.length + state.questions.length, busy: composerIsBusy(), sending: composerSending }),
     settings: name => { showView('view-settings'); showSettingsPage(name) },
+    cloudRelayReady: () => pendingNavigationReady,
     plugins: () => showView('view-plugins'), models: loadSessionModels, send: sendMessage,
     feedback: openFeedbackModal,
+    doctor: openDoctor,
     browse: () => { closeNewSessionModal(); showView('view-files') },
     register: async () => {
       const connection=captureConnection(), path=state.fs.path
@@ -8266,9 +9821,23 @@ function mountWorkflow() {
         state.workspaceFilter=value.workspace.workspaceId;closeWorkspaceModal();await newSession()
       }catch(error){if(connection.valid())toast(error.message,'err')}
     },
-    command: runSlashCommand, refresh: refreshAll, retry: () => { startOverviewDetection(true); void refreshAll() },
+    command: runSlashCommand, refresh: refreshAll, retry: () => { openStreams(); startOverviewDetection(true); void refreshAll() },
     operations: () => { const connection=captureConnection(); return { url:apiUrl,headers:{authorization:'Bearer '+connection.token},valid:connection.valid } },
-    relay: () => { const connection=captureConnection(); return { url:()=>adminApiUrl('/admin/api/relay'),headers:{authorization:'Bearer '+connection.token},valid:connection.valid,connected:!!connection.token } },
+    relay: () => { const connection=captureConnection(); return { url:()=>adminApiUrl('/admin/api/relay'),headers:{authorization:'Bearer '+connection.token,...clientIdHeaders()},valid:connection.valid,connected:!!connection.token,setupId:relaySetupFor(connection) } },
+    syncRelayActivation: globalThis.DSH_REMOTE_E2EE_DISABLED !== true && CAP?.isNativePlatform?.() ? status => syncRelayActivation(status.activationId, true) : undefined,
+    e2eeAutoPaired: globalThis.DSH_REMOTE_E2EE_DISABLED === true ? undefined : saveAutoPairedRelay,
+    e2eeScan: globalThis.DSH_REMOTE_E2EE_DISABLED === true ? undefined : () => scanPair('CAMERA'),
+    e2eeConnect: globalThis.DSH_REMOTE_E2EE_DISABLED === true ? undefined : (origin, connection) => {
+      if (!connection.valid()) return
+      const token = connection.headers.authorization.slice(7)
+      resetRealtimeConnection(); state.wsTicket = null
+      if (applyPairUrl('dshremote://pair?' + new URLSearchParams({ server: origin, token }).toString())) { void refreshAll(); openStreams() }
+    },
+    e2eeModeChange: globalThis.DSH_REMOTE_E2EE_DISABLED === true ? undefined : (origin, connection) => {
+      if (!connection.valid() || new URL(apiUrl('/relay'),location.href).origin !== origin) return
+      resetRealtimeConnection(); state.wsTicket = null
+      syncBgConfig(); void refreshAll(); openStreams()
+    },
     discover: () => { if (confirm('登记当前绑定目录下的子目录为工作区？')) void refreshWorkbench({ discover: true }) },
     files: () => {
       const workspace = workspaceForSession(state.byId.get(state.current))
@@ -8297,9 +9866,9 @@ function mountWorkflow() {
 
 function mountOnboarding() {
   window.DshOnboarding?.mount({
-    snapshot: () => ({ connection: connectionGeneration, session: state.current,
+    snapshot: () => ({ connection: connectionGeneration, session: state.current, hasSessions: state.sessions.length > 0,
       connected: navigator.onLine !== false && !!state.token && dshReachable()
-        && (!!state.streamsOk?.mux || (state.streamMode === 'poll' && !!state.hostInfo)),
+        && (!!state.streamsOk?.mux || (connectionSnapshot().links.mux.state === 'poll')),
       sessionReady: state.sessionRecovery.status === 'ready' && !state.history.loading }),
     actions: {
       connect: () => { showView('view-settings'); showSettingsPage('servers') },
@@ -8328,30 +9897,51 @@ function mountOnboarding() {
 async function clearWorkflowData(kind) {
   const english = window.I18N?.lang === 'en'
   const messages = { history: english ? 'Clear cached conversation history on this device?' : '清除这台设备的会话历史缓存？主机记录保留。',
-    connection: english ? 'Remove the current address and its saved credential? Other addresses remain.' : '移除当前地址和保存的凭证？其他连接条目保留。',
+    images: english ? 'Clear cached images on this device? Images will download again when viewed.' : '清除本机图片缓存？再次查看时会重新下载。',
+    caches: english ? 'Clear history and image caches? Connections and preferences will be kept.' : '清除本机历史和图片缓存？保留连接、凭证与偏好设置。',
+    connection: english ? 'Remove this connection, credential and its caches? Other connections will be kept.' : '移除当前地址、保存的凭证及其缓存？其他连接条目保留。',
     all: english ? 'Clear all Remote settings and credentials on this device and stop background reminders?' : '清除本机全部 Remote 配置与凭证，并停止后台轮询和提醒？主机数据保留。' }
   if (!confirm(messages[kind])) return
-  if (kind === 'history') {
+  if (['history','images','caches'].includes(kind)) {
     clearTimeout(scheduleHistoryCacheSave._t)
-    await window.DshHistory.cacheClear()
-    for (let i=localStorage.length-1;i>=0;i--) { const key=localStorage.key(i); if (/^dsh-remote-(?:sessions|history)/.test(key)) localStorage.removeItem(key) }
-    return toast(english ? 'History cache cleared' : '历史缓存已清除', 'ok')
+    if(kind!=='images')cancelHistoryLoad()
+    const results=[]
+    if(kind!=='images')results.push(await window.DshHistory.cacheClear())
+    if(kind!=='images')results.push(clearAllSessionCaches())
+    if(kind!=='history')results.push(await window.DshImageCache.clear())
+    if(results.includes(false))return toast(english?'Some caches could not be cleared. Retry shortly.':'部分缓存未能清除，请稍后重试。','err')
+    return toast(english ? 'Cache cleared' : '缓存已清除', 'ok')
   }
   window.NativeBackground?.saveBackgroundConfig?.(JSON.stringify({ enabled:false, base:'', token:'', clientId:'', intervalMin:1, notifyTaskDone:false }))
   window.NativeBackground?.savePeakReminderConfig?.(JSON.stringify({ enabled:false }))
   window.NativeBackground?.setPendingNotificationsEnabled?.(false)
   if (kind === 'connection') {
+    const connection = captureConnection(), scopes = connectionCacheReadKeys('history')
+    cancelHistoryLoad()
+    await Promise.all(scopes.flatMap(scope => [
+      window.DshImageCache.clear(scope),
+      window.DshHistory.cacheClear(scope),
+      clearSessionCache(scope),
+    ]))
+    if(!connection.valid())return
     const current = currentServerEntry()
+    const remaining = current ? state.servers.filter(server => server.id !== current.id) : state.servers
+    if (globalThis.DSH_REMOTE_E2EE_DISABLED !== true && !remaining.some(server => server.url === state.server) && window.NativeE2ee?.remove?.(state.server) === false) return toast(english ? 'Unable to remove encrypted pairing.' : '加密配对未能清理，请重试。','err')
     if (current) state.servers = state.servers.filter(server => server.id !== current.id)
     state.groupActive[state.activeGroup] = ''
     state.token = ''; state.server = ''; LS.del('token'); LS.del('server'); saveServers()
-    closeStream('mux'); closeStream('host'); stopPolling(); renderServers(); showView('view-settings'); showSettingsPage('servers')
+    resetRealtimeConnection(); renderServers(); showView('view-settings'); showSettingsPage('servers')
     return
   }
   await cancelPeakReminders()
+  cancelHistoryLoad()
   clearTimeout(scheduleHistoryCacheSave._t)
   await window.DshHistory.cacheClear()
+  await window.DshImageCache.clear()
+  clearAllSessionCaches()
+  resetAnnouncementStorage()
   window.DshWorkflow.clearStorage()
+  if (globalThis.DSH_REMOTE_E2EE_DISABLED !== true && window.NativeE2ee?.clear?.() === false) return toast(english ? 'Encrypted pairing could not be cleared. Retry.' : '加密配对未能清理，请重试。','err')
   location.reload()
 }
 
@@ -8391,3 +9981,18 @@ function openPluginPage(route = 'manage') {
 
 // Operation logs stay on this device; users can copy or export them.
 globalThis.DshDiagnostics?.configure({surface:"mobile",copy:copyText,snapshot:()=>({sessionId:state.current,server:state.server,loading:!!state.history.loading,loaded:!!state.history.loaded,count:state.history.visible.length,...globalThis.DshDiagnostics.nativeSnapshot()})})
+globalThis.DshFileInbox?.mount({ capture: captureConnection, url: apiUrl,
+  context: () => ({ sessionId: state.current, inChat: !$('view-session').classList.contains('hidden') }),
+  sessionTitle: id => sessionTitleValue(state.byId.get(id)), openFiles: () => showView('view-files'),
+  headers: connection => ({ authorization: 'Bearer ' + connection.token, 'x-dsh-remote-client': CAP?.isNativePlatform?.() ? 'app' : 'web', ...clientIdHeaders() }),
+  native: () => CAP?.isNativePlatform?.() ? window.NativeFile : null })
+globalThis.DshSessionDeck?.mount({ context: () => ({ sessionId: state.current, inChat: !$('view-session').classList.contains('hidden') }) })
+globalThis.DshApprovalSummary?.mount({ capture: captureConnection, items: () => state.approvals,
+  url: (connection, path) => connection.server + path,
+  headers: connection => ({ authorization: 'Bearer ' + connection.token, ...clientIdHeaders() }) })
+globalThis.DshCacheUpgrade?.mount({
+  scopes:()=>state.servers.flatMap(server=>connectionCacheReadKeys('history',server.url,serverToken(server))),
+  safe:()=>!state.current&&!state.approvals.length&&!state.questions.length&&!composerSending
+    &&![...document.querySelectorAll('textarea,input:not([type="checkbox"]):not([type="radio"])')].some(input=>input.getBoundingClientRect().width&&input.value)
+    &&!document.querySelector('[data-transfer-id]')&&!state.sessions.some(session=>session.running)
+})

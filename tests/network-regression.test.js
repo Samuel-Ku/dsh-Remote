@@ -16,10 +16,13 @@ test('前端实时流遵守 DSH downlink-only 协议', () => {
     const source = fs.readFileSync(file, 'utf8')
     assert.doesNotMatch(source, /\.send\(\s*['"]ping['"]\s*\)/, file)
     assert.doesNotMatch(source, /_staleTimer/, file)
-    assert.match(source, /streamIsCurrent/, file)
+    assert.match(source, /new window\.DshNetwork\.RealtimeStreams/, file)
     assert.match(source, /generation/, file)
     assert.match(source, /api\/ws-ticket/, file)
   }
+  const network = fs.readFileSync(path.join(ROOT, 'public/network.js'), 'utf8')
+  assert.doesNotMatch(network, /\bws\.send\(/)
+  assert.match(network, /channel\.attempt === attempt && connection\.valid\(\)/)
 })
 
 test('插件自愈不因上游暂时不可达而重启网关', () => {
@@ -48,7 +51,8 @@ test('网关同时保留旧版双流与新版 remote.mux 协议适配', () => {
   assert.match(source, /endpoint: 'workspace\/follow'/)
   assert.match(source, /endpoint: 'session\/follow'/)
   assert.match(source, /callUpstreamRemote\('session\/list'/)
-  assert.match(source, /endpoint = 'session\/page'/)
+  assert.match(source, /callUpstreamRemote\('session\/events'/)
+  assert.match(source, /callUpstreamRemote\('session\/page'/)
   assert.match(source, /startCompatibleEventCollectors[\s\S]*startEventCollector\('mux'\)[\s\S]*startEventCollector\('host'\)/)
 })
 
@@ -62,22 +66,22 @@ test('反馈默认走公网 HTTPS 收集器，不依赖用户加入项目内网'
 test('同源 WebUI 不会因为 state.server 为空而误报网关离线', () => {
   for (const relative of ['public/app.js', 'public/desktop/desktop.js']) {
     const source = fs.readFileSync(path.join(ROOT, relative), 'utf8')
-    assert.match(source, /gateway:\s*!!state\.token\s*&&\s*\(!!state\.server\s*\|\|\s*\/\^https\?:\$\/\.test\(location\.protocol\)\)/, relative)
+    assert.match(source, /healthUrl:.*connection\.server \|\| location\.origin/, relative)
   }
 })
 
 test('mux/host 后打开的通道也会刷新用户可见总览', () => {
   const mobile = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8')
   const desktop = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.js'), 'utf8')
-  assert.match(mobile, /function updateConn\(\) \{[\s\S]{0,180}renderOverview\(\)/)
-  assert.match(desktop, /function updateConn\(\) \{[\s\S]{0,180}renderOverviewDesktop\(\)/)
+  assert.match(mobile, /function updateConn\(\) \{[\s\S]{0,420}renderOverview\(\)/)
+  assert.match(desktop, /function updateConn\(\) \{[\s\S]{0,420}renderOverviewDesktop\(\)/)
 })
 
 test('待审批请求在所属会话内完整显示，并保留主页全局入口', () => {
-  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8')
+  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const mobile = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8')
   const mobileCss = fs.readFileSync(path.join(ROOT, 'public/styles.css'), 'utf8')
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const desktop = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.js'), 'utf8')
   const desktopCss = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.css'), 'utf8')
   assert.match(mobileHtml, /id="session-pending"[^>]*aria-live="polite"/)
@@ -124,9 +128,9 @@ test('morphicons 以本地 Web Component 接入并保留静态 SVG 回退', () =
     'public/vendor/morphicons/spring-CFHloqPP.js',
     'public/vendor/morphicons/normalize-CYnN3Npw.js'
   ]) assert.ok(fs.existsSync(path.join(ROOT, file)), file)
-  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8')
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
-  const pluginHtml = fs.readFileSync(path.join(ROOT, 'public/plugin.html'), 'utf8')
+  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
+  const pluginHtml = fs.readFileSync(path.join(ROOT, 'public/plugin.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const pluginJs = fs.readFileSync(path.join(ROOT, 'public/plugin.js'), 'utf8')
   assert.match(mobileHtml, /type="module" src="morphicons-init\.js"/)
   assert.match(desktopHtml, /type="module" src="\.\.\/morphicons-init\.js"/)
@@ -150,8 +154,8 @@ test('GSAP 动效层使用 timeline、stagger 和 reduced-motion 保护', () => 
     assert.match(source, /DshMotion\?\.view/, relative)
     assert.match(source, /DshMotion\?\.list/, relative)
   }
-  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8')
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
+  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   assert.match(mobileHtml, /vendor\/gsap\/gsap\.min\.js/)
   assert.match(mobileHtml, /src="motion\.js"/)
   assert.match(desktopHtml, /\.\.\/vendor\/gsap\/gsap\.min\.js/)
@@ -160,10 +164,10 @@ test('GSAP 动效层使用 timeline、stagger 和 reduced-motion 保护', () => 
 
 test('跨界面动效覆盖分组页面、弹层和导航反馈，并避免重复 CSS 入场动画', () => {
   const motion = fs.readFileSync(path.join(ROOT, 'public/motion.js'), 'utf8')
-  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8')
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
-  const adminHtml = fs.readFileSync(path.join(ROOT, 'public/admin.html'), 'utf8')
-  const pluginHtml = fs.readFileSync(path.join(ROOT, 'public/plugin.html'), 'utf8')
+  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
+  const adminHtml = fs.readFileSync(path.join(ROOT, 'public/admin.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
+  const pluginHtml = fs.readFileSync(path.join(ROOT, 'public/plugin.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   assert.match(motion, /function panel\(node\)/)
   assert.match(motion, /function popover\(node\)/)
   assert.match(motion, /function activate\(node\)/)
@@ -183,8 +187,8 @@ test('跨界面动效覆盖分组页面、弹层和导航反馈，并避免重�
   assert.doesNotMatch(adminHtml, /animation:\s*fb-in/)
 })
 
-test('桌面窄屏使用可访问侧栏抽屉，移动首页只保留一个刷新入口', () => {
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
+test('桌面窄屏使用可访问侧栏抽屉，移动顶栏由状态按钮负责刷新', () => {
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const desktopCss = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.css'), 'utf8')
   const desktopJs = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.js'), 'utf8')
   const mobileJs = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8')
@@ -196,7 +200,8 @@ test('桌面窄屏使用可访问侧栏抽屉，移动首页只保留一个刷�
   assert.match(desktopJs, /function setMobileSidebar\(open\)/)
   assert.match(desktopJs, /sidebar\.inert = narrowSidebarQuery\.matches && !visible/)
   assert.match(desktopJs, /event\.key === 'Escape'/)
-  assert.match(mobileJs, /'btn-refresh'\)\?\.classList\.toggle\('hidden', id === 'view-activity'\)/)
+  assert.doesNotMatch(mobileJs, /\$\('btn-refresh'\)/)
+  assert.match(mobileJs, /\$\('conn-badge'\)\.addEventListener\('click'/)
 })
 
 test('第二阶段动效对工作区和会话列表使用位置重排过渡', () => {
@@ -262,8 +267,8 @@ test('工作区和工作区内会话支持长按拖动并保存当前设备顺�
 test('P0 会话生命周期：重命名、停止本轮、归档和重连重建', () => {
   const mobile = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8')
   const desktop = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.js'), 'utf8')
-  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8')
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
+  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   for (const source of [mobile, desktop]) {
     assert.match(source, /session\.rename/, 'native rename RPC')
     assert.match(source, /session\.cancel/, 'native cancel RPC')
@@ -283,14 +288,11 @@ test('P0 会话生命周期：重命名、停止本轮、归档和重连重建',
   assert.match(desktopHtml, /id="modal-rename"/)
 })
 
-test('排队消息支持按 DSH 原生协议逐条插话', () => {
+test('移动端和桌面端共用主机队列管理', () => {
   for (const relative of ['public/app.js', 'public/desktop/desktop.js']) {
     const source = fs.readFileSync(path.join(ROOT, relative), 'utf8')
     assert.match(source, /session\/queue/, relative)
-    assert.match(source, /placement === 'queued'/, relative)
-    assert.match(source, /session\.updateQueue/, relative)
-    assert.match(source, /action: \{ kind: 'steer' \}/, relative)
-    assert.match(source, /data-queue-steer/, relative)
+    assert.match(source, /DshHostQueue\?\.create/, relative)
     assert.match(source, /queue-dock/, relative)
   }
 })
@@ -306,8 +308,8 @@ test('会话排序只在本轮开始/结束时更新时间，不跟随中间事�
 })
 
 test('运行中的会话在输入框上方显示动态状态', () => {
-  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8')
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
+  const mobileHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const mobile = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8')
   const desktop = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.js'), 'utf8')
   assert.match(mobileHtml, /id="composer-status"/, 'mobile html')
@@ -354,27 +356,32 @@ test('设备识别使用跨标签页持久化 client ID，并让 HTTP 与 WS 共
   assert.match(poll, /X-Dsh-Remote-Client/, 'native poll client kind')
   assert.match(poll, /newFixedThreadPool\(2\)/, 'native poll parallel channels')
   assert.match(poll, /optBoolean\("truncated", false\)/, 'native poll truncated replay')
-  assert.match(poll, /effectiveSince = reset \? 0 : since/, 'native poll cursor reset')
-  assert.match(poll, /host\/session-status/, 'native poll task completion')
+  assert.match(poll, /PollBatch\.effectiveSince\(reset, since\)/, 'native poll cursor reset')
+  assert.match(poll, /pending=1/, 'native poll narrow pending replay')
+  assert.match(poll, /TaskNotifications\.handle/, 'native poll shares the task result policy')
+  const taskNotifications = fs.readFileSync(path.join(ROOT, 'android/app/src/main/java/com/dshremote/app/TaskNotifications.java'), 'utf8')
+  assert.match(taskNotifications, /host\/session-status/, 'native task status classification')
   assert.match(poll, /&wait=25000/, 'native long poll')
   assert.match(poll, /registerDefaultNetworkCallback/, 'native network recovery')
   assert.match(poll, /onAvailable\(Network network\)/, 'native network recovery callback')
   assert.match(gateway, /eventPollWaiters/, 'gateway long poll waiters')
   assert.match(gateway, /waitSupported/, 'gateway long poll capability')
   assert.match(gateway, /flushEventPollWaiters/, 'gateway wakes long poll')
-  assert.match(app, /since=\$\{since\}&wait=25000/, 'web long poll')
+  assert.match(app, /since: String\(since\), wait: '25000'/, 'web long poll')
+  const network = fs.readFileSync(path.join(ROOT, 'public/network.js'), 'utf8')
+  assert.match(network, /url\.searchParams\.set\('clientId', scope\.id\)/, 'shared WebSocket client ID')
   assert.match(gateway, /healthProbes: 1/, 'health probe capability')
   assert.match(gateway, /probe.*live/, 'liveness probe')
   assert.match(gateway, /readiness/, 'readiness state')
   assert.match(gateway, /fsEntityTag/, 'file ETag')
   assert.match(gateway, /upload-expires/, 'upload expiration')
   assert.match(gateway, /cleanupExpiredUploadParts/, 'upload cleanup')
-  assert.match(app, /Upload-Offset/, 'tus-style upload offset')
-  assert.match(app, /Upload-Length/, 'tus-style upload length')
+  assert.match(gateway, /req\.headers\['upload-offset'\]/, 'legacy upload offset header')
+  assert.match(gateway, /req\.headers\['upload-length'\]/, 'legacy upload length header')
 })
 
 test('扫码连接优先使用实时摄像头取帧，识别失败仍保留拍照回退', () => {
-  const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8')
+  const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const source = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8')
   assert.match(html, /id="modal-scan-live"/)
   assert.match(html, /id="scan-live-video"[^>]*autoplay[^>]*playsinline/)
@@ -453,6 +460,7 @@ test('二维码配对会携带并导入全部主机 IP，同时兼容旧单地�
     state: { token: '', server: '', servers: [], activeGroup: '默认', groupActive: {} },
     LS: { set() {} },
     normalizedServerToken: token => typeof token === 'string' ? token.trim() : '',
+    syncGroupToken() {},
     newServerId: () => `qr-${++nextId}`,
     saveServers: () => { saved = appContext.state.servers.map(server => server.url) },
     resetFsForServer: () => { fsResetCount++ },
@@ -521,7 +529,7 @@ test('投票支持网关不可达时直连公网收集器托底，普通反馈�
 })
 
 test('桌面统计保留 token 量和费用趋势', () => {
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const desktop = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.js'), 'utf8')
   for (const source of [desktopHtml, desktop]) assert.match(source, /stats-token-chart/)
   assert.match(desktop, /const maxCost/)
@@ -530,21 +538,21 @@ test('桌面统计保留 token 量和费用趋势', () => {
 })
 
 test('移动端插件管理保留独立主导航入口并移除重复设置入口', () => {
-  const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8')
+  const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const source = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8')
   assert.match(html, /section id="view-plugins"/)
   assert.match(html, /data-view="view-plugins"/)
   assert.match(html, /data-i18n="nav.plugins"/)
   assert.doesNotMatch(html, /view-stats|stats-token-chart|data-stats-mode/)
   assert.doesNotMatch(source, /loadStats|applyStatsChartMode|statsChartModeV1/)
-  assert.match(source, /if \(id === 'view-plugins'\) openPluginPage\(\)/)
+  assert.match(source, /if \(id === 'view-plugins'\) openPluginPage\(pluginRoute\)/)
   assert.match(source, /DshExtensions\.mount/)
   assert.doesNotMatch(html, /id="btn-plugin-center"/)
   assert.doesNotMatch(source, /getElementById\('btn-plugin-center'\)/)
-  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8')
+  const desktopHtml = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.html'), 'utf8').replace(/\?dsr-build=[a-f0-9]{64}/g,'')
   const desktopSource = fs.readFileSync(path.join(ROOT, 'public/desktop/desktop.js'), 'utf8')
   assert.match(desktopHtml, /data-view="view-plugins"/)
-  assert.match(desktopSource, /if \(id === 'view-plugins'\) openDesktopPlugins\(\)/)
+  assert.match(desktopSource, /if \(id === 'view-plugins'\) openDesktopPlugins\(pluginRoute\)/)
   assert.doesNotMatch(desktopHtml, /id="btn-plugin-center"/)
 })
 
@@ -563,26 +571,11 @@ test('鸿蒙手机和平板主导航将统计入口替换为插件管理', () =>
   assert.match(plugin, /if \(!this\.embedded\)/)
 })
 
-test('总览优先使用网关健康探测判断 DSH 可达，并在 host.describe 失败后重试', () => {
+test('总览使用统一的连接状态，并在 host.describe 失败后重试', () => {
   for (const relative of ['public/app.js', 'public/desktop/desktop.js']) {
     const source = fs.readFileSync(path.join(ROOT, relative), 'utf8')
-    assert.match(source, /function dshReachable\(\)[\s\S]{0,260}typeof health\.upstreamReachable === 'boolean'/)
-    assert.match(source, /dsh: dshReachable\(\)/)
+    assert.match(source, /function overviewChecks\(\)[\s\S]{0,400}dsh: links\.dsh\.state === 'ok'/)
     assert.match(source, /hostDescribeFailures\+\+[\s\S]{0,100}scheduleHostDescribeRetry/)
-    assert.match(source, /allStreamsOpen\(\)[\s\S]{0,180}refreshHostDescription/)
-    const start = source.indexOf('function activeGatewayHealth')
-    const end = source.indexOf('async function selectFastestServer', start)
-    const context = {
-      location: { origin: 'http://gateway.test' },
-      state: { server: '', hostInfo: null, gatewayHealth: { 'http://gateway.test': { upstreamReachable: true } } },
-    }
-    vm.createContext(context)
-    vm.runInContext(`${source.slice(start, end)}\nthis.dshReachable = dshReachable`, context)
-    assert.equal(context.dshReachable(), true)
-    context.state.hostInfo = { version: 'test' }
-    context.state.gatewayHealth['http://gateway.test'].upstreamReachable = false
-    assert.equal(context.dshReachable(), false)
-    delete context.state.gatewayHealth['http://gateway.test']
-    assert.equal(context.dshReachable(), true)
+    assert.match(source, /state\.streamsOk\.mux && state\.streamsOk\.host[^\n]*refreshHostDescription/)
   }
 })

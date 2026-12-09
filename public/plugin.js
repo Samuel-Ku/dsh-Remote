@@ -56,6 +56,16 @@ function setBusy(value) {
 function render(st) {
   latest = st
   setup?.update(st)
+  /** 网关解释器来源说明：Windows 上必须位于 DSH 安装目录之外，否则 DSH 更新会被占用。 */
+  function runtimeNote(runtime) {
+    if (!runtime) return ''
+    if (runtime.source === 'unknown') return t('runtimeUnknown')
+    if (runtime.insideInstallDir) return t('runtimeInsideInstall')
+    const label = runtime.source === 'env' ? 'DSH_REMOTE_NODE'
+      : runtime.source === 'path' ? 'PATH'
+      : runtime.source === 'desktop-runtime' ? t('runtimeBundled') : runtime.source === 'external' ? t('runtimeExternal') : t('runtimeHost')
+    return t('runtimeNote', { version: runtime.version || '?', source: label })
+  }
   const gateway = st.mode === 'gateway' || st.gatewayRunning === true
   const authError = st.gatewayAuthError || ''
   const healthy = st.mode === 'gateway' && !authError && st.upstream?.reachable === true
@@ -81,7 +91,10 @@ function render(st) {
   $('plugin-toggle-icon')?.setAttribute('data-morph-state', gateway ? 'open' : 'closed')
   $('plugin-toggle')?.classList.toggle('hidden', !installed)
 
-  text('plugin-version', st.version ? 'v' + st.version : '—')
+  text('plugin-version', (st.version ? 'v' + st.version : '—') + runtimeNote(st.gatewayRuntime))
+  if ($('plugin-version')) {
+    $('plugin-version').title = st.gatewayRuntime?.warning || st.gatewayRuntime?.executable || ''
+  }
   text('plugin-gateway-version', gateway ? ('v' + (st.gatewayVersion || st.version || t('unknown'))) : t('notRunning'))
   text('plugin-devices', `${st.onlineCount || 0} / ${st.deviceCount || 0}`)
   text('plugin-host', (st.lanIPs || []).find(x => x && x !== '127.0.0.1') || st.host || '127.0.0.1')
@@ -205,9 +218,11 @@ $('plugin-lang')?.addEventListener('click', () => {
 if (window.I18N) window.I18N.init(window.PLUGIN_STR)
 renderLangBtn()
 
-load()
-setInterval(load, 5000)
+const panelIsVisible = () => document.visibilityState !== 'hidden'
+if (panelIsVisible()) load()
+setInterval(() => { if (panelIsVisible()) void load() }, 5000)
 $('plugin-usage-refresh').addEventListener('click', loadUsage)
-loadUsage()
-setInterval(() => { if (document.visibilityState !== 'hidden' && Date.now() - usageLoadedAt >= 30000) void loadUsage() }, 30000)
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - usageLoadedAt >= 30000) void loadUsage() })
+if (panelIsVisible()) loadUsage()
+setInterval(() => { if (panelIsVisible() && Date.now() - usageLoadedAt >= 30000) void loadUsage() }, 30000)
+const resumePanel = () => { if (panelIsVisible()) { void load(); if (Date.now() - usageLoadedAt >= 30000) void loadUsage() } }
+document.addEventListener('visibilitychange', resumePanel)

@@ -76,14 +76,17 @@ test('desktop and mobile entries wire the doctor panel and ship its assets', () 
   const mobileHtml = read('public/index.html')
   const desktopHtml = read('public/desktop/desktop.html')
   for (const html of [mobileHtml, desktopHtml]) {
-    assert.match(html, /id="btn-doctor"/)
+    assert.doesNotMatch(html, /id="btn-doctor"/)
     assert.match(html, /doctor\.css/)
     assert.match(html, /doctor\.js/)
   }
-  assert.match(read('public/app.js'), /btn-doctor.*addEventListener\('click', openDoctor\)/)
+  const workflow = read('public/workflow.js')
+  assert.match(workflow, /doctor\.id='btn-doctor-open'/)
+  assert.match(workflow, /config\.doctor/)
+  assert.match(read('public/app.js'), /doctor:\s*openDoctor/)
   assert.match(mobileHtml, /id="view-home"[\s\S]*?id="home-doctor"/)
   assert.match(read('public/app.js'), /home-doctor.*addEventListener\('click', openDoctor\)/)
-  assert.match(read('public/desktop/desktop.js'), /btn-doctor.*addEventListener\('click', openDoctor\)/)
+  assert.match(read('public/desktop/desktop.js'), /doctor:\s*openDoctor/)
   assert.match(read('scripts/sync-plugin.mjs'), /doctor\.js', 'doctor\.css'/)
   assert.match(read('packages/plugin/package.json'), /doctor-skill\.mjs/)
   assert.match(read('scripts/sync-standalone.mjs'), /doctor-skill\.mjs/)
@@ -606,4 +609,14 @@ test('unreachable host keeps the fallback panel usable and disables starting', (
   assert.match(all(document.body).find(node => node.className.includes('doctor-status')).textContent, /当前未连接 DSH/)
   assert.ok(findButton(document, '复制排查提示词'))
   assert.ok(findButton(document, '打开 GitHub Issue'))
+})
+
+test('full-screen doctor overlay keeps the status bar off its header', () => {
+  const css = read('public/doctor.css')
+  // theme-vars.css defines --dsr-safe-top; an undefined --dsr-safe-t fallback used
+  // to let the title and close button sit under the system status bar.
+  assert.match(css, /\.doctor-overlay \{[\s\S]*?padding: max\(24px, var\(--dsr-safe-top, 0px\)\)/)
+  assert.match(css, /@media \(max-width: 620px\) \{\s*\.doctor-overlay \{[^}]*padding: var\(--dsr-safe-top, 0px\) 0 0/)
+  assert.match(css, /max-height: calc\(100dvh - var\(--dsr-safe-top, 0px\)\)/)
+  assert.doesNotMatch(css, /var\(--dsr-safe-t\b/)
 })

@@ -39,6 +39,47 @@ test('concurrent workspace reads share one load and a failed load can be retried
  await assert.rejects(shareRead('host-B/workspaces',()=>Promise.reject(Error('offline'))),/offline/)
  assert.equal(await shareRead('host-B/workspaces',()=>Promise.resolve('recovered')),'recovered')
 })
+
+test('gateway reachability does not qualify an unauthorized route for automatic selection', async () => {
+ const calls = [], healthy = []
+ const context = vm.createContext({
+  module: { exports: {} }, AbortController, setTimeout, clearTimeout, performance,
+  fetch: async (url, options) => {
+   calls.push({ url, options })
+   if (url.includes('/health?')) return Response.json({ service: 'dsh-remote', ok: true })
+   if (options.headers.authorization === 'Bearer current') return Response.json({ ok:true, kind:'host', check:true })
+   return Response.json({}, { status: 401 })
+  },
+ })
+ vm.runInContext(fs.readFileSync(path.join(__dirname, '../public/network.js'), 'utf8'), context)
+ const { probeGateway } = context.module.exports
+ const probe = token => probeGateway('http://gateway.test', { headers: { authorization: 'Bearer ' + token }, onHealth: value => healthy.push(value) })
+ assert.equal(await probe('expired'), Infinity)
+ assert.ok(Number.isFinite(await probe('current')))
+ assert.equal(healthy.length, 2)
+ assert.equal(calls.length, 4, 'a 401 must never fall back to another endpoint')
+ assert.deepEqual(calls.map(({ options }) => options.headers?.authorization), [undefined, 'Bearer expired', undefined, 'Bearer current'])
+ assert.deepEqual(calls.filter(({ options }) => options.headers).map(({ options }) => options.redirect), ['error', 'error'])
+})
+
+test('older gateways can prove access through a read-only event poll', async () => {
+ const paths = []
+ const context = vm.createContext({
+  module: { exports: {} }, AbortController, setTimeout, clearTimeout, performance,
+  fetch: async (url, options) => {
+   const { pathname } = new URL(url)
+   paths.push(pathname)
+   if (pathname === '/health') return Response.json({ ok: true, version: '0.8.1', upstreamOk: true })
+   assert.equal(options.headers.authorization, 'Bearer legacy')
+   return Response.json({ ok: true, kind: 'host', events: [] })
+  },
+ })
+ vm.runInContext(fs.readFileSync(path.join(__dirname, '../public/network.js'), 'utf8'), context)
+ const latency = await context.module.exports.probeGateway('http://gateway.test', { headers: { authorization: 'Bearer legacy' } })
+ assert.ok(Number.isFinite(latency))
+ assert.deepEqual(paths, ['/health', '/api/events.poll'])
+})
+
 test('Independent polling receives a second approval without waiting for an idle host channel',async()=>{
  const jobs={mux:[],host:[]},timers=[],loop=new PollLoop({active:()=>true,capture:()=>({valid:()=>true}),read:(kind,signal)=>{const j=deferred();jobs[kind].push({...j,signal});return j.promise},setTimer:(fn,delay)=>{timers.push({fn,delay});return timers.length},clearTimer(){}})
  const first=loop.tick();assert.equal(jobs.host.length,1);assert.equal(jobs.mux.length,1)
@@ -54,8 +95,19 @@ test('Weak-network settings alter read budgets and paging without changing send 
  const values=new Map(),root={navigator:{connection:{effectiveType:'4g',downlink:10,rtt:20}},localStorage:{getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)}}
  const c=vm.createContext({globalThis:root,module:{exports:{}},AbortController,setTimeout,clearTimeout});vm.runInContext(fs.readFileSync(path.join(__dirname,'../public/network.js'),'utf8'),c)
  const api=c.module.exports;assert.equal(api.profile().historyPageSize,60);api.setMode('weak');assert.equal(api.profile().historyPageSize,20);assert.equal(api.profile().readTimeout,90000)
- api.setMode('auto');api.observeLatency(1200);assert.equal(api.profile().weak,true);api.setMode('normal');assert.equal(api.profile().weak,false)
- api.setMode('auto');api.observeLatency(100);root.navigator.connection.effectiveType='2g';assert.equal(api.profile().weak,true)
+ api.setMode('auto')
+ const now=Date.now()
+ root.navigator.connection={effectiveType:'2g',downlink:0.5,rtt:750,saveData:true}
+ api.observeLatency(3000,now-30000)
+ api.observeLatency(3000,now-29000)
+ assert.equal(api.profile().weak,false,'browser estimates and repeated measurements in one burst do not qualify')
+ api.observeLatency(1350,now-15000);assert.equal(api.profile().weak,false)
+ api.observeLatency(1400,now);assert.equal(api.profile().weak,true)
+ api.setMode('normal');assert.equal(api.profile().weak,false)
+ api.setMode('auto')
+ api.observeLatency(100,now+15000);assert.equal(api.profile().weak,true)
+ api.observeLatency(100,now+30000);assert.equal(api.profile().weak,false)
+ api.resetLatency();assert.equal(api.profile().weak,false)
 })
 test('Network preferences mount after the secondary page without losing their group or change handler',()=>{
  class Element {

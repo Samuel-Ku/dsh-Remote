@@ -60,6 +60,18 @@ The [mobile guide](docs/onboarding-guided-practice.md) teaches connection, chat,
 
 Image understanding depends on DSH and the model. Cost estimates do not replace provider bills. Insights require the corresponding host plugins and display unavailable states when data is missing. DSH UI renders a [safe read-only subset](docs/dsh-ui-support.md).
 
+## Performance notes
+
+This fork also carries WebUI performance work, measured on a physical Android phone (WebView profiled over adb with Chrome DevTools):
+
+- Large session lists (thousands of rows) skip GSAP entrance/FLIP animations, and offscreen rows use `content-visibility`; each animated row used to force a computed-style read on a document with ~100k nodes.
+- The session list re-renders only when its markup actually changes, and workspace path normalization is memoized.
+- jsQR loads on demand for scanning instead of at startup.
+- Turn and session-activity events coalesce into one trailing list render instead of rebuilding the list per event frame.
+- Composer drafts are stored locally and survive app restarts.
+
+Measured on device: opening a conversation went from about 4.0 s to about 70 ms, returning to the list from about 500 ms to about 150 ms, and list renders during a 10 s session window from 38 calls (about 530 ms) to 2 calls (about 65 ms).
+
 ## Quick start: DSH Web plugin
 
 Confirm that DSH Web works, then run as the same user:
@@ -69,7 +81,7 @@ dsh plugin --profile web add dsh-remote-plugin@latest
 dsh plugin --profile web list --depth 0
 ```
 
-1. Fully restart DSH Web, hard-refresh with Ctrl+F5, and use the left navigation's More → 手机连接（DSH Remote） to open pairing in a browser. A first-use card explains where to find it; older hosts keep a bottom-left connection button.
+1. Fully restart DSH Web, hard-refresh with Ctrl+F5, and use the left navigation's More → Phone connection (DSH Remote) to open pairing in a browser. A first-use card explains where to find it; older hosts keep a bottom-left connection button.
 2. Confirm the gateway is running and open `http://127.0.0.1:8787/health` on the host.
 3. Generate a connection QR in the plugin wizard or admin console and scan it in More → Hosts and connections → Scan to connect. The APK download QR only installs the app.
 4. For manual pairing, use `http://PC-LAN-IP:8787` and the token. A phone's localhost refers to the phone.
@@ -102,7 +114,7 @@ Captured on 2026-10-22: **rc.9 mobile WebUI** with an isolated test host and sam
 | Linux x64 | `dsh-remote-linux-x64`, grant executable permission |
 | Browser | Connect to the gateway for mobile/desktop WebUI |
 | HarmonyOS | ArkTS/ArkUI source; [build and sign yourself](docs/harmonyos-self-build.md); current release CI does not build HAPs |
-| macOS Apple Silicon | Release 0.8.8 includes `dsh-remote-macos-arm64`, ad-hoc signed without Apple notarization. Intel uses the plugin or source; see [installation](docs/getting-started.md#独立网关) |
+| macOS Apple Silicon | Release 0.8.8 includes `dsh-remote-macos-arm64`, ad-hoc signed without Apple notarization. Intel uses the plugin or source; see [installation](docs/getting-started.md) |
 
 Release information on this page was checked against **0.8.8 on 2026-11-20**. Older screenshots and reports retain their original version labels. HarmonyOS still declares **0.6.26**, independently of Android/Web. Physical Android pairing, network changes, screen-off behavior and upgrade acceptance, plus macOS device acceptance, remain separate validation work.
 

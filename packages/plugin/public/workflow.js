@@ -296,6 +296,7 @@
       content.hidden=true;document.body.append(content)
       const controls=element('div','workflow-composer-config')
       const models=button('模型','Model',()=>{content.hidden=false;openModels()});models.id='workflow-models';models.prepend(icon('model'));controls.append(models)
+      const permission=button('权限','Permission',()=>config.permission?.());permission.id='workflow-permission';permission.classList.add('workflow-permission-pill');permission.hidden=true;controls.append(permission)
       // The context ring belongs beside the model selector, not between the input and image button.
       const contextRing=$('context-ring');if(contextRing)controls.append(contextRing)
       $('composer-wrap')?.querySelector('.composer')?.append(controls)

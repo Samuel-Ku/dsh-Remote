@@ -124,6 +124,8 @@ test('updateComposerDiffstat shows +A −D only when enabled turn-diff data exis
     const context = vm.createContext({
       window: { DshTurnDiff: diff },
       turnDiffController: { isEnabled: () => enabled, view: () => ({ turns }) },
+      state: { current: null },
+      persistSessionDiffstat: () => {},
       $: id => id === 'composer-diffstat' ? chip : null,
     })
     vm.runInContext(slice, context)

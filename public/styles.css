@@ -376,7 +376,7 @@ a.mini-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .session-group-label .session-group-name { flex: 1; }
 .session-group-new { margin-left: auto; min-height: 44px; display: inline-flex; align-items: center; padding: 3px 9px; font-size: 12px; }
 .home-needs-input { display: flex; flex-direction: column; gap: 4px; }
-.home-needs-input-row { width: 100%; }
+.home-needs-input-row { width: 100%; min-height: 44px; }
 .home-state-section { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
 .home-state-row { width: 100%; min-height: 44px; }
 .sc-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dsr-line); display: inline-block; }
@@ -416,6 +416,11 @@ a.mini-btn { text-decoration: none; display: inline-flex; align-items: center; }
   z-index: 45; min-height: 48px; padding: 12px 20px; border-radius: 999px;
   box-shadow: 0 10px 24px var(--dsr-shadow);
 }
+/* C3-05: the FAB (48px tall) must never cover the last home card at maximum
+   scroll, so the home view itself carries at least 48+16px of bottom
+   clearance (the minimum on widths without the bottom nav). Scoped to
+   #view-home, never body/main, so the session view is unaffected. */
+#view-home { padding-bottom: calc(48px + 16px + var(--dsr-safe-b)); }
 /* C1-02: full-width session search directly under the home header. */
 .home-session-search { margin: 4px 0 10px; }
 .home-session-search .dr-search-input { font-size: 16px; }
@@ -446,7 +451,7 @@ html.reorder-scroll-lock body { overscroll-behavior: none; }
 .wb-project-title { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wb-new { padding: 3px 9px; font-size: 12px; }
 .wb-sessions { display: flex; flex-direction: column; gap: 4px; padding: 0 6px 6px; }
-.wb-session { width: 100%; display: flex; align-items: center; gap: 8px; background: var(--dsr-bg-2); border: 1px solid var(--dsr-line); border-radius: 8px; padding: 7px 9px; text-align: left; color: var(--dsr-text); font: inherit; touch-action: pan-y; user-select: none; }
+.wb-session { width: 100%; min-height: 44px; display: flex; align-items: center; gap: 8px; background: var(--dsr-bg-2); border: 1px solid var(--dsr-line); border-radius: 8px; padding: 7px 9px; text-align: left; color: var(--dsr-text); font: inherit; touch-action: pan-y; user-select: none; }
 .wb-session-title { flex: 1; min-width: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wb-session-meta { flex-shrink: 0; font-size: 11px; color: var(--dsr-muted); }
 .wb-empty { font-size: 12px; color: var(--dsr-muted); text-align: center; padding: 10px 0; }
@@ -1551,7 +1556,7 @@ body.in-session .session-head { gap:10px; margin-bottom:0; }
 .session-title { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; width:100%; padding:0; text-align:left; white-space:normal; overflow-wrap:anywhere; line-height:1.4; }
 #session-sub { display:block; flex:none; min-height:36px; width:100%; padding:7px 2px; margin:0; text-align:left; }
 .composer-status { padding:4px 12px 0; min-height:36px; }
-.composer-status #btn-cancel { margin-left:auto; min-height:36px; font-size:12px; padding:5px 10px; }
+.composer-status #btn-cancel { margin-left:auto; min-height:44px; font-size:12px; padding:5px 10px; }
 body.in-session .history { padding-bottom:calc(var(--composer-height, calc(96px + var(--dsr-safe-b))) + 12px); }
 body.in-session.has-composer-images .history { padding-bottom:calc(var(--composer-height, calc(166px + var(--dsr-safe-b))) + 12px); }
 

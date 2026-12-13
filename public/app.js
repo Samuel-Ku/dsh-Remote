@@ -2344,6 +2344,7 @@ function onSessionEvent(sessionId, event, meta = {}) {
       if (state.current === sessionId) { updateCancelBtn(); renderSessionSub(); updateSessionStatus() }
     }
     noteSessionTurnTime(sessionId, event)
+    if (event.type === 'turn/end') persistLiveSessionDiffstat(sessionId)
     renderSessions()
     if (event.type === 'turn/start') state.runtimeErrors?.delete(sessionId)
     if (event.type === 'turn/end' && !meta.replay) scheduleSessionSync(sessionId)
@@ -3130,18 +3131,62 @@ function renderNeedsInputSection(items) {
     ${pending.map(s => `<button class="wb-session home-needs-input-row" type="button" data-needs-input-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
   </div>`
 }
+// C3-06: the host session list carries no per-session diffstat, so Ready
+// reads the last totals this client computed for each session. They are
+// persisted in localStorage (sessionDiffstatV1) whenever a session's
+// turn-diff view renders (updateComposerDiffstat) or its turn ends
+// (persistLiveSessionDiffstat), using the same totals
+// DshTurnDiff.sessionDiffstat returns for the live view.
+// Limitation: the map is capped at 50 sessions; recording a new one evicts
+// the least-recently-recorded entry, which then falls back to Done until
+// it is opened again. A session never opened on this client has no entry
+// until its turn-diff view renders once.
+function readPersistedDiffstats() {
+  if (typeof LS === 'undefined' || typeof LS.get !== 'function') return {}
+  try {
+    const parsed = JSON.parse(LS.get('sessionDiffstatV1', '') || '{}')
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch { return {} }
+}
+function persistedSessionDiffstat(sessionId) {
+  if (!sessionId) return null
+  const entry = readPersistedDiffstats()[sessionId]
+  const added = Number(entry?.added) || 0
+  const deleted = Number(entry?.deleted) || 0
+  return (added > 0 || deleted > 0) ? { added, deleted } : null
+}
+function persistSessionDiffstat(sessionId, stats) {
+  if (!sessionId || typeof LS === 'undefined' || typeof LS.set !== 'function') return false
+  const added = Number(stats?.added) || 0
+  const deleted = Number(stats?.deleted) || 0
+  if (!(added > 0 || deleted > 0)) return false
+  const map = readPersistedDiffstats()
+  delete map[sessionId]
+  map[sessionId] = { added, deleted }
+  const keys = Object.keys(map)
+  while (keys.length > 50) delete map[keys.shift()]
+  try { return LS.set('sessionDiffstatV1', JSON.stringify(map)) !== false } catch { return false }
+}
+function persistLiveSessionDiffstat(sessionId) {
+  if (!sessionId || typeof turnDiffController === 'undefined' || !turnDiffController?.isEnabled?.()
+    || typeof window === 'undefined') return false
+  const stats = window.DshTurnDiff?.sessionDiffstat?.(turnDiffController.view()?.turns)
+  return stats ? persistSessionDiffstat(sessionId, stats) : false
+}
 // C1-01/C1-03: home state sections from signals the client already holds —
 // needs = sessionNeedsInput, working = s.running, ready = a completed turn
-// that recorded file changes (diffstat > 0), done = the rest. The host
-// session list carries no per-session diffstat today, so Ready reads it
-// when the host provides one (s.diffstat / projections diffstat) and falls
-// back to the live turn-diff totals for the current session only.
+// that recorded file changes (diffstat > 0), done = the rest. Ready reads,
+// in order: a host-provided diffstat (s.diffstat / projections diffstat),
+// the persisted per-session totals above (so membership no longer depends
+// on state.current), then the live turn-diff totals for the current session.
 function sessionDiffstatOf(s) {
   if (!s) return null
   const raw = s.diffstat ?? s.projections?.values?.diffstat ?? null
   const added = typeof raw === 'number' ? raw : Number(raw?.added) || 0
   const deleted = typeof raw === 'number' ? 0 : Number(raw?.deleted) || 0
   if (added > 0 || deleted > 0) return { added, deleted }
+  const persisted = persistedSessionDiffstat(s.sessionId)
+  if (persisted) return persisted
   if (state.current === s.sessionId && typeof turnDiffController !== 'undefined' && turnDiffController?.isEnabled?.()
     && typeof window !== 'undefined') {
     const stats = window.DshTurnDiff?.sessionDiffstat?.(turnDiffController.view()?.turns)
@@ -5358,6 +5403,7 @@ function updateComposerDiffstat(view) {
     : null
   chip.classList.toggle('hidden', !stats)
   if (!stats) return null
+  if (state.current) persistSessionDiffstat(state.current, stats)
   const add = chip.querySelector('.composer-diffstat-add')
   const del = chip.querySelector('.composer-diffstat-del')
   if (add) add.textContent = '+' + stats.added

@@ -101,18 +101,25 @@
       const match = workspaces.find(workspace => workspace.workspaceId === explicit)
       if (match) return match
     }
-    if (sessionId) {
-      const member = workspaces.find(workspace => workspace.sessionIds.some(id => id === sessionId))
-      if (member) return member
+    if (!sessionId) return null
+    const claimants = workspaces.filter(workspace => workspace.sessionIds.some(id => id === sessionId))
+    if (!claimants.length) return null
+    if (claimants.length === 1) return claimants[0]
+    // Duplicate claims can only arise from stale snapshots of nested
+    // registrations: the longest registered ancestor path of the session
+    // cwd wins, never the first claimant in list order. The cwd path only
+    // breaks ties between registry claimants — it never grants membership.
+    const sessionPath = pathKey(session.cwd)
+    let best = claimants[0]
+    let bestScore = -1
+    for (const claimant of claimants) {
+      const ancestorPath = pathKey(claimant.path)
+      if (!ancestorPath) continue
+      const inside = !!sessionPath && (sessionPath === ancestorPath || sessionPath.startsWith(ancestorPath.endsWith('/') ? ancestorPath : ancestorPath + '/'))
+      const score = inside ? ancestorPath.length : 0
+      if (score > bestScore) { best = claimant; bestScore = score }
     }
-    const cwdKey = pathKey(session.cwd)
-    if (!cwdKey) return null
-    for (const workspace of workspaces) {
-      const workspaceKey = pathKey(workspace.path)
-      if (!workspaceKey) continue
-      if (cwdKey === workspaceKey || cwdKey.startsWith(workspaceKey.endsWith('/') ? workspaceKey : workspaceKey + '/')) return workspace
-    }
-    return null
+    return best
   }
 
   /**

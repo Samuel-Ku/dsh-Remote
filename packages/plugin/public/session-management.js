@@ -36,13 +36,6 @@
     const points = Array.from(String(value == null ? '' : value))
     return points.length <= max ? points.join('') : points.slice(0, max).join('') + '…'
   }
-  function pathKey(value) {
-    let key = String(value == null ? '' : value).replace(/\\/g, '/').replace(/\/+/g, '/')
-    if (key.length > 1) key = key.replace(/\/+$/, '')
-    const windows = /^[A-Za-z]:\//.test(key) || String(value == null ? '' : value).includes('\\')
-      || !!(root.navigator && /Windows/i.test(String(root.navigator.platform || root.navigator.userAgent || '')))
-    return windows ? key.toLowerCase() : key
-  }
   function baseName(value) {
     const clean = String(value == null ? '' : value).replace(/[\\/]+$/, '')
     return clean.split(/[\\/]/).pop() || clean
@@ -78,16 +71,12 @@
     return id ? text('未命名会话', 'Untitled conversation') + ' · ' + id.slice(-8) : text('未知会话', 'Unknown conversation')
   }
 
-  /** Workspace ownership: explicit workspaceId, membership list, then cwd inside path. */
+  /** Workspace ownership is registry truth only: explicit workspaceId or sessionIds membership. */
   function sessionBelongsToWorkspace(workspace, session) {
     if (!workspace || !session || !session.sessionId) return false
     const sessionId = String(session.sessionId)
     if (typeof session.workspaceId === 'string' && session.workspaceId === workspace.workspaceId) return true
-    if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.some(id => String(id) === sessionId)) return true
-    const cwdKey = pathKey(session.cwd)
-    const workspaceKey = pathKey(workspace.path)
-    if (!cwdKey || !workspaceKey) return false
-    return cwdKey === workspaceKey || cwdKey.startsWith(workspaceKey.endsWith('/') ? workspaceKey : workspaceKey + '/')
+    return Array.isArray(workspace.sessionIds) && workspace.sessionIds.some(id => String(id) === sessionId)
   }
 
   /** Everything a user must understand before a workspace registration is removed. */

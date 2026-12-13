@@ -19,4 +19,6 @@
     <string name="task_result_test">Notification test; no task was executed</string>
     <string name="attention_approval">DSH Remote · Approval needed</string>
     <string name="attention_question">DSH Remote · Answer needed</string>
+    <string name="approval_allow">Allow</string>
+    <string name="approval_deny">Reject</string>
 </resources>

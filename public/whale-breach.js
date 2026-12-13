@@ -57,14 +57,32 @@
     })
   }
 
+  /* True when some node on the click path IS an empty state itself:
+   * #home-empty (visible) or .history-empty. A merely visible empty
+   * state elsewhere on the page does not count (C1-18). */
+  function isEmptyChain(chain) {
+    if (!Array.isArray(chain)) return false
+    return chain.some(descriptor => {
+      if (!descriptor) return false
+      const classes = classesOf(descriptor)
+      if (classes.includes('history-empty')) return true
+      const id = descriptor.id || null
+      return id === 'home-empty' && !classes.includes('hidden')
+    })
+  }
+
   /* Pure trigger predicate. input: { theme, playing, reducedMotion,
-   * hasEmptyState, hasSelection, chain } — true only for a blank click
-   * on an empty state under the fish theme. */
+   * hasEmptyState, hasSelection, chain, inEmptyState? } — true only for a
+   * blank click on the empty area itself under the fish theme. The
+   * adapter passes inEmptyState from target.closest(EMPTY_SELECTOR);
+   * without it the predicate derives the same fact from the chain. */
   function isTriggerTarget(input) {
     if (!input || typeof input !== 'object') return false
     const chain = input.chain
+    const inEmptyState = input.inEmptyState !== undefined ? !!input.inEmptyState : isEmptyChain(chain)
     return input.theme === THEME
-      && !!input.hasEmptyState
+      && (input.hasEmptyState === undefined || !!input.hasEmptyState)
+      && inEmptyState
       && !input.playing
       && !input.reducedMotion
       && !input.hasSelection
@@ -76,6 +94,7 @@
   function describeNode(node) {
     return {
       tag: String(node.tagName || '').toLowerCase(),
+      id: node.id || (typeof node.getAttribute === 'function' ? node.getAttribute('id') : null) || null,
       classes: classesOf(node),
       role: typeof node.getAttribute === 'function' ? node.getAttribute('role') : null,
     }
@@ -138,6 +157,11 @@
       const hasEmptyState = typeof doc.querySelectorAll === 'function'
         ? [...doc.querySelectorAll(EMPTY_SELECTOR)].some(isVisibleEmpty)
         : isVisibleEmpty(typeof doc.querySelector === 'function' ? doc.querySelector(EMPTY_SELECTOR) : null)
+      /* C1-18: the click itself must land inside the empty area, not just
+       * somewhere on a page that happens to show an empty state. */
+      const chain = chainFor(target)
+      const closestEmpty = typeof target.closest === 'function' ? target.closest(EMPTY_SELECTOR) : null
+      const inEmptyState = closestEmpty ? isVisibleEmpty(closestEmpty) : isEmptyChain(chain)
       const trigger = isTriggerTarget({
         theme,
         playing,
@@ -145,8 +169,9 @@
           ? !!(win.matchMedia('(prefers-reduced-motion: reduce)')?.matches)
           : false,
         hasEmptyState,
+        inEmptyState,
         hasSelection: !!selection && selection.isCollapsed === false,
-        chain: chainFor(target),
+        chain,
       })
       if (!trigger) return
       ensureElement()
@@ -181,6 +206,7 @@
     EMPTY_SELECTOR,
     WHALE_HTML,
     isControlChain,
+    isEmptyChain,
     isTriggerTarget,
     init,
   }

@@ -187,6 +187,7 @@ for (const key of ['server', 'token']) {
       if (typeof document !== 'undefined') {
         document.getElementById('modal-workspace')?.classList.add('hidden')
         for (const id of ['modal-question', 'modal-new-session', 'modal-rename', 'modal-archive', 'modal-goal']) document.getElementById(id)?.classList.add('hidden')
+        if (typeof releaseModalFocus === 'function') releaseModalFocus({ restoreFocus: false })
         if (typeof renderPending === 'function') renderPending()
         if (typeof renderModelSettings === 'function') renderModelSettings()
         const generation = connectionGeneration
@@ -863,6 +864,7 @@ function setCurrentAccessToken(value) {
   state.token = token
   LS.set('token', token)
   saveServers()
+  updateConnectHero()
   return true
 }
 
@@ -1409,6 +1411,91 @@ function keepGroupDrawerFocus(event) {
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
 }
 
+/* Hidden-opened .modal dialogs (C1-10): shared focus trap, mirroring the
+ * drawer trap above. Tab cycles inside the open modal, the background is
+ * inerted where the platform supports it (aria-hidden fallback), Escape
+ * closes through the modal's own close function, and closing returns
+ * focus to the element that opened the modal. */
+const MODAL_TRAP_IDS = ['modal-new-session', 'modal-file-preview', 'modal-question', 'modal-archive']
+let modalTrapReturnFocus = null
+let modalTrapActiveId = null
+let modalTrapBackground = []
+
+function modalFocusableElements(container) {
+  if (!container || typeof container.querySelectorAll !== 'function') return []
+  return [...container.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(element => typeof element.getClientRects !== 'function' || element.getClientRects().length)
+}
+
+function trappedModal() {
+  return MODAL_TRAP_IDS.map(id => $(id)).find(modal => modal && !modal.classList?.contains?.('hidden')) || null
+}
+
+function trapModalFocus(modal, trigger = null) {
+  if (!modal) return
+  releaseModalFocus({ restoreFocus: false })
+  modalTrapReturnFocus = trigger || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null)
+  modalTrapActiveId = modal.id || null
+  modalTrapBackground = []
+  const background = document.body?.children ? [...document.body.children] : []
+  for (const el of background) {
+    if (!el || el === modal || el.id === 'toast') continue
+    modalTrapBackground.push({
+      el,
+      inert: 'inert' in el ? el.inert : undefined,
+      ariaHidden: typeof el.getAttribute === 'function' ? el.getAttribute('aria-hidden') : undefined,
+    })
+    try {
+      if ('inert' in el) el.inert = true
+      else if (typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', 'true')
+    } catch {}
+  }
+  const targets = modalFocusableElements(modal)
+  const first = targets[0] || modal
+  if (typeof first.focus === 'function') { try { first.focus({ preventScroll: true }) } catch {} }
+}
+
+function releaseModalFocus({ restoreFocus = true } = {}) {
+  const hadTrap = !!modalTrapActiveId || modalTrapBackground.length > 0
+  for (const record of modalTrapBackground) {
+    const el = record.el
+    try {
+      if (record.inert !== undefined) el.inert = record.inert
+      else if (record.ariaHidden == null && typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+      else if (record.ariaHidden != null && typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', record.ariaHidden)
+    } catch {}
+  }
+  modalTrapBackground = []
+  const target = modalTrapReturnFocus
+  modalTrapReturnFocus = null
+  modalTrapActiveId = null
+  if (restoreFocus && target && typeof target.focus === 'function') { try { target.focus({ preventScroll: true }) } catch {} }
+  return hadTrap
+}
+
+function keepTrappedModalFocus(event) {
+  if (customSelectCurrent) return
+  const modal = trappedModal()
+  if (!modal) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    if (modal.id === 'modal-new-session') closeNewSessionModal()
+    else if (modal.id === 'modal-file-preview') closeFsPreview()
+    else if (modal.id === 'modal-question') closeQuestionModal()
+    else if (modal.id === 'modal-archive') closeArchiveConfirm()
+    return
+  }
+  if (event.key !== 'Tab') return
+  const targets = modalFocusableElements(modal)
+  if (!targets.length) { event.preventDefault(); return }
+  const active = document.activeElement
+  const inside = active && typeof modal.contains === 'function' ? modal.contains(active) : targets.includes(active)
+  const first = targets[0]
+  const last = targets[targets.length - 1]
+  if (event.shiftKey && (!inside || active === first)) { event.preventDefault(); last.focus({ preventScroll: true }) }
+  else if (!event.shiftKey && (!inside || active === last)) { event.preventDefault(); first.focus({ preventScroll: true }) }
+}
+
 function renderServers() {
   const box = $('server-list')
   if (!box) return
@@ -1953,7 +2040,7 @@ function onMuxFrame(full) {
   if (f.type === 'question/resolved') {
     clearPendingNotification(f)
     state.questions = state.questions.filter(q => q.rpcId !== f.questionRpcId)
-    if (state.questionModal?.rpcId === f.questionRpcId) { $('modal-question').classList.add('hidden'); state.questionModal = null }
+    if (state.questionModal?.rpcId === f.questionRpcId) { closeQuestionModal(); state.questionModal = null }
     renderPending(); if (typeof refreshPlanReview === 'function') refreshPlanReview(); return
   }
   if (f.type === 'session/queue') {
@@ -3220,7 +3307,7 @@ function bindNativeBack() {
       const dialog = document.querySelector('dialog[open]')
       if (dialog) { dialog.close(); return }
       const openModal = [...document.querySelectorAll('.modal')].find(m => !m.classList.contains('hidden'))
-      if (openModal) { if (openModal.id === 'modal-notes') closeNotesModal(); else if (openModal.id === 'modal-archive') closeArchiveConfirm(); else if (openModal.id === 'modal-rename') closeRenameSession(); else if (openModal.id === 'modal-app-version-warning') closeAppVersionWarning(false); else if (openModal.id === 'modal-scan-live') closeLiveScan(''); else if (openModal.id === 'modal-announcement') { if (state.announcementItems.some(item => item.force)) return; closeAnnouncement(false); return } else openModal.classList.add('hidden'); return }   // 先关弹窗
+      if (openModal) { if (openModal.id === 'modal-notes') closeNotesModal(); else if (openModal.id === 'modal-archive') closeArchiveConfirm(); else if (openModal.id === 'modal-rename') closeRenameSession(); else if (openModal.id === 'modal-app-version-warning') closeAppVersionWarning(false); else if (openModal.id === 'modal-scan-live') closeLiveScan(''); else if (openModal.id === 'modal-question') closeQuestionModal(); else if (openModal.id === 'modal-new-session') closeNewSessionModal(); else if (openModal.id === 'modal-file-preview') closeFsPreview(); else if (openModal.id === 'modal-announcement') { if (state.announcementItems.some(item => item.force)) return; closeAnnouncement(false); return } else openModal.classList.add('hidden'); return }   // 先关弹窗
       if (!$('view-settings').classList.contains('hidden')) {
         if ($('settings-home').classList.contains('hidden')) showSettingsHome()
         else showView('view-home')
@@ -5458,7 +5545,7 @@ async function registerCurrentFolderAsWorkspace() {
 async function newSession(preferredWorkspace = '') {
   if (!state.token) { showView('view-settings'); return }
   const connection = captureConnection()
-  if (await prepareNewSessionForm(preferredWorkspace, connection.valid)) $('modal-new-session').classList.remove('hidden')
+  if (await prepareNewSessionForm(preferredWorkspace, connection.valid)) { $('modal-new-session').classList.remove('hidden'); trapModalFocus($('modal-new-session')) }
 }
 async function prepareNewSessionForm(preferredWorkspace, current) {
   if (!workspaceItems().length) await refreshWorkbench()
@@ -5483,8 +5570,9 @@ function renderNewSessionWorkspace(preferredId = '') {
   $('new-session-create').disabled = !workspace
 }
 function closeNewSessionModal() {
-  if (isGroupDrawerPanel('new')) { setGroupDrawerPanel(''); return }
+  if (isGroupDrawerPanel('new')) { setGroupDrawerPanel(''); releaseModalFocus({ restoreFocus: false }); return }
   $('modal-new-session').classList.add('hidden')
+  releaseModalFocus()
 }
 async function createSessionInWorkspace() {
   if (createSessionInWorkspace.busy) return
@@ -5523,10 +5611,12 @@ function archiveSession(sessionId) {
   $('archive-session-title').textContent = titleOf(session)
   $('archive-session-workspace').textContent = sessionWorkspaceLabel(session)
   $('modal-archive').classList.remove('hidden')
+  trapModalFocus($('modal-archive'))
 }
 function closeArchiveConfirm() {
   archivePendingSessionId = null
   $('modal-archive').classList.add('hidden')
+  releaseModalFocus()
 }
 async function confirmArchiveSession() {
   const sessionId = archivePendingSessionId
@@ -5969,6 +6059,12 @@ function openQuestionModal(q) {
   $('modal-question').classList.remove('hidden')
   $('question-body').scrollTop = 0
   fitQuestionViewport()
+  trapModalFocus($('modal-question'))
+}
+
+function closeQuestionModal() {
+  $('modal-question').classList.add('hidden')
+  releaseModalFocus()
 }
 
 async function submitQuestion() {
@@ -6008,7 +6104,7 @@ async function submitQuestion() {
     toast(t('question.stale'), 'err')
     state.questions = state.questions.filter(x => x.rpcId !== q.rpcId)
   }
-  if (state.questionModal === q) { $('modal-question').classList.add('hidden'); state.questionModal = null }
+  if (state.questionModal === q) { closeQuestionModal(); state.questionModal = null }
   renderPending()
 }
 
@@ -6392,6 +6488,13 @@ async function loadFs(dir, { silent = false, resetRoot = false } = {}) {
   }
 }
 
+/* Non-preview files download immediately on activation, so the row
+ * announces that action before it happens (C1-15). */
+function fsRowAriaLabel(name, isDir, preview) {
+  if (isDir || preview) return null
+  return t('fs.download') + ' ' + name
+}
+
 function renderFs(data) {
   $('fs-path').textContent = data.path || '~'
   const list = $('fs-list')
@@ -6402,14 +6505,15 @@ function renderFs(data) {
   list.innerHTML = data.entries.map(e => {
     const isDir = e.type === 'dir'
     const preview = !isDir && fsCanPreview(e.name, e.size)
-    return `<div class="fs-row" data-name="${esc(e.name)}" data-type="${esc(e.type)}" data-size="${Number(e.size) || 0}">
+    const rowLabel = fsRowAriaLabel(e.name, isDir, preview)
+    return `<button type="button" class="fs-row" data-name="${esc(e.name)}" data-type="${esc(e.type)}" data-size="${Number(e.size) || 0}"${rowLabel ? ` aria-label="${esc(rowLabel)}"` : ''}>
       <span class="fs-ico">${fsIconSvg(isDir)}</span>
       <span class="fs-meta">
         <span class="fs-name">${esc(e.name)}</span>
         <span class="fs-sub">${isDir ? t('fs.dir') : fmtSize(e.size)} · ${fmtFullTime(e.mtimeMs)}</span>
       </span>
       <span class="fs-arrow">${isDir || preview ? '›' : '↓'}</span>
-    </div>`
+    </button>`
   }).join('')
   list.querySelectorAll('.fs-row').forEach(row =>
     row.addEventListener('click', () => fsOpenEntry(row.dataset.name, row.dataset.type, Number(row.dataset.size))))
@@ -6472,6 +6576,7 @@ async function openFsPreview(pathValue, name) {
   $('file-preview-rendered').classList.add('hidden')
   $('file-preview-tabs').classList.add('hidden')
   $('modal-file-preview').classList.remove('hidden')
+  trapModalFocus($('modal-file-preview'))
   try {
     const res = await fetch(fsApiUrl('/preview', { path: pathValue }), { headers: fsHeaders() })
     if (res.status === 401) { closeFsPreview(); fsAuthError(401); return }
@@ -6508,21 +6613,41 @@ function closeFsPreview() {
   fsPreviewGeneration++
   state.fs.preview = null
   $('modal-file-preview').classList.add('hidden')
+  releaseModalFocus()
+}
+
+/* Progressbar semantics (C1-16): aria-valuenow tracks every update, while
+ * the polite live region repeats at most once per ~500ms so a fast upload
+ * does not flood screen readers. The visible text is not a live region. */
+let fsProgressLiveAt = 0
+function announceFsProgress(text, force = false) {
+  const live = $('fs-progress-live')
+  if (!live) return
+  const now = Date.now()
+  if (!force && now - fsProgressLiveAt < 500) return
+  fsProgressLiveAt = now
+  live.textContent = text
 }
 
 function showFsProgress(pct, loaded, total) {
+  const value = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)))
   $('fs-progress').classList.remove('hidden')
   $('fs-progress-bar').style.width = Math.max(2, Math.min(100, pct)) + '%'
-  $('fs-progress-text').textContent = `${pct}% · ${fmtSize(loaded)} / ${fmtSize(total)}`
+  $('fs-progress-track')?.setAttribute('aria-valuenow', String(value))
+  $('fs-progress-text').textContent = `${value}% · ${fmtSize(loaded)} / ${fmtSize(total)}`
+  announceFsProgress(value + '%')
 }
 
 function setFsProgressText(text) {
   $('fs-progress-text').textContent = text
+  announceFsProgress(text, true)
 }
 
 function hideFsProgress() {
   $('fs-progress').classList.add('hidden')
   $('fs-progress-bar').style.width = '0%'
+  $('fs-progress-track')?.setAttribute('aria-valuenow', '0')
+  fsProgressLiveAt = 0
 }
 
 function setFsButtons(show, paused = false) {
@@ -8753,6 +8878,14 @@ async function openModelConfigDocument() {
   if (value?.opened) toast(t('settings.modelOpenedConfig'), 'ok')
 }
 /* ---------------- 视图切换 ---------------- */
+/* First-run hero (C1-09): visible only while no token is stored. The
+ * buttons reuse the existing scanPair / pastePairLink actions verbatim. */
+function updateConnectHero() {
+  const hero = $('connect-hero')
+  if (!hero) return
+  hero.classList.toggle('hidden', !!state.token)
+}
+
 function showView(id, pluginRoute = 'manage') {
   state.composerFiles?.refresh()
   if (groupDrawerOpen()) closeGroupDrawer({ restoreFocus: false })
@@ -8786,6 +8919,7 @@ function showView(id, pluginRoute = 'manage') {
   if (id === 'view-plugins') openPluginPage(pluginRoute)
   else window.DshExtensions?.close()
   if (id === 'view-settings') showSettingsHome()
+  if (id === 'view-home') updateConnectHero()
   if(id==='view-activity')startOverviewDetection(true);else {overviewDetector?.pause();overviewPulse?.pause()}
 }
 
@@ -8809,6 +8943,94 @@ function showSettingsPage(name) {
   window.scrollTo(0, 0)
   if (name === 'model') void loadModelSettings()
   if (name === 'general' && typeof initTurnDiffSetting === 'function') initTurnDiffSetting()
+}
+
+/* Settings search (C1-08): the index is a live DOM scan taken when the
+ * search is used, covering settings-home and every settings-page-*
+ * subpage wherever workflow.js restructured the rows. The haystack keeps
+ * the rendered i18n name/description plus workflow's flowZh/flowEn pairs,
+ * so both languages match. Empty query -> no results, groups restored. */
+let settingsSearchRendered = []
+
+function settingsSearchText(el) {
+  const parts = [el.textContent || '']
+  if (el.dataset?.flowZh) parts.push(el.dataset.flowZh)
+  if (el.dataset?.flowEn) parts.push(el.dataset.flowEn)
+  el.querySelectorAll?.('[data-flow-zh],[data-flow-en]').forEach(node => {
+    if (node.dataset?.flowZh) parts.push(node.dataset.flowZh)
+    if (node.dataset?.flowEn) parts.push(node.dataset.flowEn)
+  })
+  return parts.join(' ').replace(/\s+/g, ' ')
+}
+
+function buildSettingsSearchIndex() {
+  const rows = document.querySelectorAll('#view-settings .setting-row, #view-settings .ds-setting-row, #view-settings .workflow-setting-link, #view-settings .workflow-button')
+  const entries = []
+  const seen = new Set()
+  for (const el of rows || []) {
+    if (!el || seen.has(el)) continue
+    seen.add(el)
+    if (el.hidden) continue
+    if (el.closest?.('#settings-search')) continue
+    if (el.closest?.('[data-settings-back]') || el.hasAttribute?.('data-settings-back')) continue
+    const title = el.querySelector?.('.setting-name,.ds-setting-name')?.textContent?.trim()
+      || el.textContent?.trim().split('\n')[0] || ''
+    if (!title) continue
+    const desc = el.querySelector?.('.setting-desc,.ds-setting-desc')?.textContent?.trim() || ''
+    const page = el.closest?.('[id^="settings-page-"]')
+    const group = el.dataset?.settingsGroup || (page?.id ? page.id.replace('settings-page-', '') : null)
+    entries.push({ el, title, desc, group, haystack: settingsSearchText(el).toLowerCase() })
+  }
+  return entries
+}
+
+function filterSettingsSearchEntries(entries, query) {
+  const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (!terms.length) return []
+  return (entries || []).filter(entry => {
+    const haystack = entry.haystack || `${entry.title || ''} ${entry.desc || ''}`.toLowerCase()
+    return terms.every(term => haystack.includes(term))
+  })
+}
+
+function clearSettingsSearchHighlight() {
+  document.querySelectorAll?.('.settings-search-highlight')?.forEach(el => el.classList?.remove('settings-search-highlight'))
+}
+
+function highlightSettingsSearchRow(el) {
+  clearSettingsSearchHighlight()
+  let node = el
+  while (node) {
+    if ('open' in node) node.open = true
+    node = node.parentElement
+  }
+  el.classList?.add('settings-search-highlight')
+  el.scrollIntoView?.({ block: 'center' })
+}
+
+function openSettingsSearchResult(entry) {
+  if (!entry?.el) return
+  clearSettingsSearchHighlight()
+  const group = entry.group
+  if (entry.el.dataset?.settingsGroup && group) { showSettingsPage(group); return }
+  if (group) showSettingsPage(group)
+  else showSettingsHome()
+  highlightSettingsSearchRow(entry.el)
+}
+
+function renderSettingsSearchResults(query) {
+  const box = $('settings-search-results')
+  const home = $('settings-home')
+  if (!box) return
+  const value = String(query || '').trim()
+  const entries = buildSettingsSearchIndex()
+  const matches = filterSettingsSearchEntries(entries, value).slice(0, 30)
+  settingsSearchRendered = matches
+  home?.classList.toggle('settings-search-active', !!value)
+  if (!value) { box.classList.add('hidden'); box.innerHTML = ''; return }
+  box.classList.remove('hidden')
+  if (!matches.length) { box.innerHTML = `<p class="settings-search-empty">${esc(t('settings.searchEmpty'))}</p>`; return }
+  box.innerHTML = matches.map((entry, index) => `<button type="button" class="settings-search-result" data-settings-search-result="${index}"><span class="settings-search-result-title">${esc(entry.title)}</span>${entry.desc ? `<span class="settings-search-result-desc">${esc(entry.desc)}</span>` : ''}</button>`).join('')
 }
 
 function updateConn() {
@@ -8971,10 +9193,25 @@ function applyPairUrl(url, options = {}) {
         if (relaySetupFor(connection) === setupId) void offerLocalRelayPairing(connection)
       })
     }
+    updateConnectHero()
     return true
   } catch {
     return false
   }
+}
+
+/* Paste-pair action shared by the settings row and the connect hero:
+ * clipboard text goes through the existing applyPairUrl path verbatim. */
+async function pastePairLink() {
+  let text = ''
+  try { text = (await navigator.clipboard?.readText?.()) || '' } catch {}
+  text = String(text).trim()
+  if (text && applyPairUrl(text, { confirmExisting: true })) {
+    toast(t('scan.paired'), 'ok')
+    openStreams(); refreshAll()
+    return
+  }
+  toast(t('settings.pastePairFailed'), 'err')
 }
 
 /** 拍照/相册得到的 dataUrl → 画到 canvas → jsQR 纯本地解码(不依赖任何谷歌服务) */
@@ -9299,6 +9536,7 @@ function initToken() {
   }
   if (globalThis.DSH_REMOTE_E2EE_DISABLED === true) disableE2eeState()
   $('token-desc').textContent = state.token ? t('token.savedLocal') : t('token.notSet')
+  updateConnectHero()
   $('server-desc').textContent = state.server || t('servers.defaultDesc')
 }
 
@@ -9634,6 +9872,7 @@ function bindUi() {
     if (state.current && typeof refreshPlanReview === 'function') refreshPlanReview()
     if (state.hostInfo) $('host-desc').textContent = hostDescriptionText(state.hostInfo)
     $('token-desc').textContent = state.token ? t('token.savedLocal') : t('token.notSet')
+    updateConnectHero()
   })
   $('btn-theme').addEventListener('click', openThemePanel)
   $('donate-close').addEventListener('click', () => $('modal-donate').classList.add('hidden'))
@@ -9950,7 +10189,7 @@ function bindUi() {
   })
   // 提问
   $('question-submit').addEventListener('click', submitQuestion)
-  $('question-later').addEventListener('click', () => $('modal-question').classList.add('hidden'))
+  $('question-later').addEventListener('click', closeQuestionModal)
   window.visualViewport?.addEventListener('resize', fitQuestionViewport)
   window.visualViewport?.addEventListener('scroll', fitQuestionViewport)
   // goal
@@ -10004,23 +10243,22 @@ function bindUi() {
     if (group) { showSettingsPage(group.dataset.settingsGroup); return }
     if (e.target.closest('[data-settings-back]')) { showSettingsHome(); return }
   })
+  $('settings-search-input')?.addEventListener('focus', e => renderSettingsSearchResults(e.target.value))
+  $('settings-search-input')?.addEventListener('input', e => renderSettingsSearchResults(e.target.value))
+  $('settings-search-results')?.addEventListener('click', e => {
+    const result = e.target.closest('[data-settings-search-result]')
+    if (!result) return
+    openSettingsSearchResult(settingsSearchRendered[Number(result.dataset.settingsSearchResult)])
+  })
   $('btn-model-settings-refresh')?.addEventListener('click', () => loadModelSettings(true))
   $('btn-model-settings-open')?.addEventListener('click', openModelConfigDocument)
   $('model-settings-list')?.addEventListener('click', handleModelSettingsClick)
   $('model-settings-list')?.addEventListener('input', handleModelSettingsInput)
   $('btn-scan-camera').addEventListener('click', () => scanPair('CAMERA'))
   $('btn-scan-gallery').addEventListener('click', () => scanPair('PHOTOS'))
-  $('btn-paste-pair')?.addEventListener('click', async () => {
-    let text = ''
-    try { text = (await navigator.clipboard?.readText?.()) || '' } catch {}
-    text = String(text).trim()
-    if (text && applyPairUrl(text, { confirmExisting: true })) {
-      toast(t('scan.paired'), 'ok')
-      openStreams(); refreshAll()
-      return
-    }
-    toast(t('settings.pastePairFailed'), 'err')
-  })
+  $('btn-paste-pair')?.addEventListener('click', () => pastePairLink())
+  $('connect-hero-scan')?.addEventListener('click', () => scanPair('CAMERA'))
+  $('connect-hero-paste')?.addEventListener('click', () => pastePairLink())
   $('scan-live-cancel')?.addEventListener('click', () => closeLiveScan(''))
   $('modal-scan-live')?.addEventListener('click', e => { if (e.target === $('modal-scan-live')) closeLiveScan('') })
   $('btn-change-token').addEventListener('click', () => {
@@ -10111,6 +10349,7 @@ function bindUi() {
     }
   })
   document.addEventListener('keydown', keepGroupDrawerFocus)
+  document.addEventListener('keydown', keepTrappedModalFocus)
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#group-select')) closeGroupMenu()
   })

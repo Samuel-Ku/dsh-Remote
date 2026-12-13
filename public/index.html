@@ -167,6 +167,14 @@
         <h1 data-i18n="nav.sessions">会话</h1>
         <button id="btn-new-session" class="mini-btn" type="button" data-i18n="home.newSession">＋ 新会话</button>
       </header>
+      <section id="connect-hero" class="connect-hero hidden" aria-labelledby="connect-hero-desc">
+        <p id="connect-hero-desc" class="connect-hero-desc" data-i18n="connect.heroDesc">扫码或粘贴电脑上的配对链接，即可连接你的 DSH 主机。</p>
+        <div class="connect-hero-actions">
+          <button id="connect-hero-scan" class="btn primary" type="button" data-i18n="connect.scanQr">扫码连接</button>
+          <button id="connect-hero-paste" class="btn subtle" type="button" data-i18n="settings.pastePairLink">粘贴链接</button>
+        </div>
+        <code class="pairing-computer-command connect-hero-command">dsh plugin --profile web add dsh-remote-plugin@latest</code>
+      </section>
       <button id="home-doctor" class="home-doctor" type="button"><span data-i18n="feedback.doctor">AI 排查问题</span><small data-i18n="feedback.doctorDesc">使用你的 DSH 和模型，只读排查</small><b aria-hidden="true">›</b></button>
       <div class="stat-strip" id="stat-strip"></div>
       <div id="workbench-bar" class="workbench-bar unbound">
@@ -227,8 +235,9 @@
         </div>
       </div>
       <div id="fs-progress" class="fs-progress hidden">
-        <div class="fs-progress-track"><div id="fs-progress-bar" class="fs-progress-bar"></div></div>
+        <div id="fs-progress-track" class="fs-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria="fs.progressLabel"><div id="fs-progress-bar" class="fs-progress-bar"></div></div>
         <div id="fs-progress-text" class="fs-progress-text muted">0%</div>
+        <span id="fs-progress-live" class="ext-sr-only" aria-live="polite"></span>
         <div class="fs-progress-actions">
           <button id="fs-pause-btn" class="mini-btn hidden" data-i18n="fs.pause">暂停</button>
           <button id="fs-cancel-btn" class="mini-btn hidden" data-i18n="fs.cancel">取消</button>
@@ -411,6 +420,11 @@
     <section id="view-schedule" class="view hidden" aria-label="Schedule"></section>
     <section id="view-settings" class="view hidden">
       <div id="settings-home">
+        <div class="settings-search" id="settings-search">
+          <label class="ext-sr-only" for="settings-search-input" data-i18n="settings.searchPlaceholder">搜索设置</label>
+          <input id="settings-search-input" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.searchPlaceholder" placeholder="搜索设置">
+          <div id="settings-search-results" class="settings-search-results hidden"></div>
+        </div>
         <div class="settings-group">
           <button type="button" class="setting-row setting-link" data-settings-group="general">
             <div><div class="setting-name" data-i18n="settings.groupGeneral">通用</div><div class="setting-desc" data-i18n="settings.groupGeneralDesc">显示工具调用、预设提示词</div></div>
@@ -1274,7 +1288,7 @@
         'question.submitted': '已提交回答', 'question.stale': '提问已不在待处理状态', 'question.submitFailed': '回答提交失败：{msg}',
         'jobs.title': '后台任务', 'jobs.empty': '暂无后台任务',
         'fs.loading': '加载中…', 'fs.up': '返回上级', 'fs.newWorkspace': '新建工作区', 'fs.registerWorkspace': '将此文件夹登记为工作区', 'fs.registerNoFolder': '请先选择主机目录', 'fs.upload': '上传', 'fs.pause': '暂停', 'fs.resume': '继续', 'fs.cancel': '取消',
-        'fs.workspace': 'DSH 工作区', 'fs.root': '文件根目录', 'fs.previewTitle': '文件预览', 'fs.previewLoading': '正在加载文件…', 'fs.previewFailed': '无法预览：{msg}', 'fs.previewUnsupported': '该文件类型暂不支持预览', 'fs.previewTooLarge': '文件超过 1 MB，请下载后查看', 'fs.source': '源码', 'fs.preview': '预览', 'fs.download': '下载',
+        'fs.workspace': 'DSH 工作区', 'fs.root': '文件根目录', 'fs.previewTitle': '文件预览', 'fs.previewLoading': '正在加载文件…', 'fs.previewFailed': '无法预览：{msg}', 'fs.previewUnsupported': '该文件类型暂不支持预览', 'fs.previewTooLarge': '文件超过 1 MB，请下载后查看', 'fs.source': '源码', 'fs.preview': '预览', 'fs.download': '下载', 'fs.progressLabel': '上传进度',
         'fs.pullDown': '下拉刷新', 'fs.pullRelease': '松开刷新', 'fs.refreshing': '刷新中…',
         'fs.noToken': '未设置令牌', 'fs.goSettings': '请先到「设置」页粘贴网关令牌',
         'fs.notFound': '目录不存在', 'fs.forbidden': '路径不在允许范围内；DSH 已登记工作区会自动放行，其他目录请配置 DSH_REMOTE_FS_ROOT',
@@ -1347,7 +1361,7 @@
         'settings.modelLive': '保存后立即生效', 'settings.modelRestart': '保存后需重启 DSH 才生效',
         'settings.servers': '服务器地址（可多个）', 'settings.speedTest': '测速', 'settings.add': '添加',
         'settings.currentAddress': '当前连接地址', 'settings.manualAddress': '手动输入地址',
-        'settings.scanTitle': '扫码连接', 'settings.scanDesc': '使用电脑上的 DSH Remote 配对码。', 'settings.scan': '扫码', 'settings.pastePairLink': '粘贴链接', 'settings.pastePairFailed': '剪贴板里没有配对链接。请在电脑上复制连接链接或配对码后重试。', 'settings.computerCommandDesc': '还没装？在电脑上运行这条命令后扫码：',
+        'settings.scanTitle': '扫码连接', 'settings.scanDesc': '使用电脑上的 DSH Remote 配对码。', 'settings.scan': '扫码', 'settings.pastePairLink': '粘贴链接', 'connect.heroDesc': '扫码或粘贴电脑上的配对链接，即可连接你的 DSH 主机。', 'connect.scanQr': '扫码连接', 'settings.searchPlaceholder': '搜索设置', 'settings.searchEmpty': '没有匹配的设置', 'settings.pastePairFailed': '剪贴板里没有配对链接。请在电脑上复制连接链接或配对码后重试。', 'settings.computerCommandDesc': '还没装？在电脑上运行这条命令后扫码：',
         'settings.notifyTitle': '通知', 'settings.notifyDesc': '收到审批/提问时推送；通知内可直接处理', 'settings.notifyConsequence': '关闭后：审批与提问不再出现在通知栏，需要打开应用才能看到。', 'settings.announcementHistoryTitle': '历史公告', 'settings.announcementHistoryDesc': '查看以前收到的公告', 'settings.announcementHistory': '查看记录',
         'settings.appLockTitle': '应用锁', 'settings.appLockDesc': '打开应用时要求生物识别或设备凭据', 'settings.appLockOn': '应用锁已开启', 'settings.appLockOff': '应用锁已关闭', 'settings.appLockUnavailable': '未设置生物识别或设备凭据，无法开启应用锁', 'settings.appLockNativeOnly': '应用锁仅 Android App 内可用',
         'settings.testApproval': '审批提醒', 'settings.testTurn': '本轮结束', 'settings.testError': '执行失败', 'settings.testNotifyTitle': '测试通知', 'settings.testNotifyDesc': 'Android 使用所选类型的实际通知渠道测试，不执行真实任务', 'settings.testNotify': '发送测试通知',
@@ -1579,7 +1593,7 @@
         'question.submitted': 'Answer submitted', 'question.stale': 'Question is no longer pending', 'question.submitFailed': 'Answer failed: {msg}',
         'jobs.title': 'Background jobs', 'jobs.empty': 'No background jobs',
         'fs.loading': 'Loading…', 'fs.up': 'Up one level', 'fs.newWorkspace': 'New workspace', 'fs.registerWorkspace': 'Register this folder as workspace', 'fs.registerNoFolder': 'Choose a host folder first', 'fs.upload': 'Upload', 'fs.pause': 'Pause', 'fs.resume': 'Resume', 'fs.cancel': 'Cancel',
-        'fs.workspace': 'DSH workspace', 'fs.root': 'File root', 'fs.previewTitle': 'File preview', 'fs.previewLoading': 'Loading file…', 'fs.previewFailed': 'Could not preview: {msg}', 'fs.previewUnsupported': 'This file type cannot be previewed', 'fs.previewTooLarge': 'File is larger than 1 MB; download it to view', 'fs.source': 'Source', 'fs.preview': 'Preview', 'fs.download': 'Download',
+        'fs.workspace': 'DSH workspace', 'fs.root': 'File root', 'fs.previewTitle': 'File preview', 'fs.previewLoading': 'Loading file…', 'fs.previewFailed': 'Could not preview: {msg}', 'fs.previewUnsupported': 'This file type cannot be previewed', 'fs.previewTooLarge': 'File is larger than 1 MB; download it to view', 'fs.source': 'Source', 'fs.preview': 'Preview', 'fs.download': 'Download', 'fs.progressLabel': 'Upload progress',
         'fs.pullDown': 'Pull to refresh', 'fs.pullRelease': 'Release to refresh', 'fs.refreshing': 'Refreshing…',
         'fs.noToken': 'No token set', 'fs.goSettings': 'Go to Settings and paste the gateway token first',
         'fs.notFound': 'Directory not found', 'fs.forbidden': 'Path is outside the allowed roots. Registered DSH workspaces are allowed automatically; configure DSH_REMOTE_FS_ROOT for other directories.',
@@ -1652,7 +1666,7 @@
         'settings.modelLive': 'Takes effect immediately', 'settings.modelRestart': 'Restart DSH to apply',
         'settings.servers': 'Servers (one or more)', 'settings.speedTest': 'Test', 'settings.add': 'Add',
         'settings.currentAddress': 'Current address', 'settings.manualAddress': 'Enter an address manually',
-        'settings.scanTitle': 'Scan to pair', 'settings.scanDesc': 'Use the DSH Remote pairing code on your computer.', 'settings.scan': 'Scan', 'settings.pastePairLink': 'Paste link', 'settings.pastePairFailed': 'No pairing link on the clipboard. Copy the connection link or pairing code on your computer, then try again.', 'settings.computerCommandDesc': 'Not installed yet? Run this on your computer, then scan:',
+        'settings.scanTitle': 'Scan to pair', 'settings.scanDesc': 'Use the DSH Remote pairing code on your computer.', 'settings.scan': 'Scan', 'settings.pastePairLink': 'Paste link', 'connect.heroDesc': 'Scan or paste the pairing link from your computer to connect to your DSH host.', 'connect.scanQr': 'Scan QR', 'settings.searchPlaceholder': 'Search settings', 'settings.searchEmpty': 'No matching settings', 'settings.pastePairFailed': 'No pairing link on the clipboard. Copy the connection link or pairing code on your computer, then try again.', 'settings.computerCommandDesc': 'Not installed yet? Run this on your computer, then scan:',
         'settings.notifyTitle': 'Notifications', 'settings.notifyDesc': 'Push on approvals / questions; act on them right from the notification', 'settings.notifyConsequence': 'Off: approvals and questions stay out of your notification shade — open the app to see them.', 'settings.announcementHistoryTitle': 'Announcement history', 'settings.announcementHistoryDesc': 'Review announcements you received before', 'settings.announcementHistory': 'View history',
         'settings.appLockTitle': 'App lock', 'settings.appLockDesc': 'Require biometrics or the device credential when opening the app', 'settings.appLockOn': 'App lock enabled', 'settings.appLockOff': 'App lock disabled', 'settings.appLockUnavailable': 'No biometric or device credential is set, so app lock cannot be enabled', 'settings.appLockNativeOnly': 'App lock is only available in the Android app',
         'settings.testNotifyTitle': 'Test notification', 'settings.testNotifyDesc': 'Test the selected Android notification channel without running a task', 'settings.testNotify': 'Send test notification',

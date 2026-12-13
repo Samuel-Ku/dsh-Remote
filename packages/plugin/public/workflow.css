@@ -27,6 +27,10 @@
 .workflow-v8 .pill { box-shadow:none; }
 .mobile-ui:not(.in-session) #main { max-width:var(--mobile-page-width); padding:12px var(--mobile-page-gutter) 20px; }
 .mobile-ui:not(.in-session) { padding-bottom:calc(var(--mobile-nav-height) + var(--dsr-safe-b)); }
+/* C3-05: FAB clearance lives on the home view (48px FAB + 16px gap on top of
+ * the nav/safe padding above), never on body, so session view spacing is
+ * untouched. Matches the styles.css minimum (48+16) where no nav exists. */
+.mobile-ui:not(.in-session) #view-home { padding-bottom:calc(48px + 16px + var(--dsr-safe-b)); }
 .mobile-ui .topbar:has(#group-drawer-trigger) {
   gap:8px;
   padding-block:calc(5px + var(--dsr-safe-top)) 5px;
@@ -437,6 +441,15 @@ body.workflow-v8.in-session .history { padding-bottom:calc(var(--composer-height
 .workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name) { min-width:0; min-height:32px; }
 .workflow-v8 .workflow-subpage :is(.server-edit,.server-del) { min-width:34px; min-height:34px; }
 .workflow-v8 .workflow-subpage :is(.server-row,.ds-server-row) .ds-mini { min-width:34px; min-height:34px; width:34px; height:34px; padding:0; display:inline-grid; place-items:center; font-size:13px; }
+/* C3-02: the compact visuals above stay, but the hit area reaches 44px via an
+ * invisible ::before extension (32+2*6 and 34+2*5; group name 32+2*6 tall),
+ * so the address rows keep their layout on narrow screens. */
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.srv-group-speed,.srv-group-del,.ds-mini) { position:relative; }
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.srv-group-speed,.srv-group-del,.ds-mini)::before { content:''; position:absolute; inset:-6px; }
+.workflow-v8 .workflow-subpage :is(.server-row,.ds-server-row) :is(.ds-mini,.server-edit,.server-del) { position:relative; }
+.workflow-v8 .workflow-subpage :is(.server-row,.ds-server-row) :is(.ds-mini,.server-edit,.server-del)::before { content:''; position:absolute; inset:-5px; }
+.workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name) { position:relative; }
+.workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name)::before { content:''; position:absolute; inset-block:-6px; inset-inline:0; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) { min-width:34px; min-height:20px; width:34px; height:20px; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) :is(.slider,.ds-slider) { top:0; bottom:0; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) :is(.slider,.ds-slider)::before { width:14px; height:14px; left:2px; top:2px; }
@@ -599,7 +612,7 @@ body.workflow-v8.in-session .history { padding-bottom:calc(var(--composer-height
 }
 @media (max-width:360px) {
   /* 极窄屏：状态与操作各占一行，避免地址列被挤成竖排。 */
-  .workflow-v8 .workflow-subpage :is(.server-edit,.server-del) { min-width:30px; min-height:30px; width:30px; height:30px; font-size:12px; }
+  .workflow-v8 .workflow-subpage :is(.server-edit,.server-del) { min-width:44px; min-height:44px; width:44px; height:44px; font-size:12px; }
   .workflow-v8 .workflow-subpage .server-row { grid-template-columns:minmax(0,1fr) auto auto; grid-template-areas:"note badge badge" "url edit del"; gap:2px 6px; }
   .workflow-v8 .workflow-subpage .server-row .server-main { display:contents; }
   .workflow-v8 .workflow-subpage .server-row .server-note { grid-area:note; }

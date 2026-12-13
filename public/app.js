@@ -190,7 +190,9 @@ for (const key of ['server', 'token']) {
       if (typeof document !== 'undefined') {
         document.getElementById('modal-workspace')?.classList.add('hidden')
         for (const id of ['modal-question', 'modal-new-session', 'modal-rename', 'modal-archive', 'modal-goal']) document.getElementById(id)?.classList.add('hidden')
-        if (typeof releaseModalFocus === 'function') releaseModalFocus({ restoreFocus: false })
+        /* C4-02: no blind release here. The trap observer drains each
+         * hidden modal by identity; a visible modal outside this list
+         * (e.g. file-preview) keeps its trap. */
         if (typeof renderPending === 'function') renderPending()
         if (typeof renderModelSettings === 'function') renderModelSettings()
         const generation = connectionGeneration
@@ -1462,8 +1464,9 @@ function keepGroupDrawerFocus(event) {
  * trapped too. A body childList watcher attaches modals created at runtime
  * (workspace-admin, LAN discovery) the moment they are appended, and
  * releases them when their node is removed. Traps form an explicit stack:
- * trapModalFocus pushes, releaseModalFocus pops and re-traps the modal
- * underneath, so with three stacked dialogs closing C re-traps B (the
+ * trapModalFocus pushes, releaseModalFocus(modal) removes that entry by
+ * identity (blind pop only as the no-argument fallback) and re-traps the
+ * modal underneath, so with three stacked dialogs closing C re-traps B (the
  * actual modal below it), never the earliest id in the static list.
  * The custom-select backdrop/sheet stay out of the inert list (like toast):
  * the sheet opens above a trapped modal and must remain interactive. */
@@ -1597,9 +1600,36 @@ function trapModalFocus(modal, trigger = null) {
   focusTrapElement(modalFocusableElements(modal)[0] || modal)
 }
 
-function releaseModalFocus({ restoreFocus = true } = {}) {
+/* C4-02: release by identity when the modal is known -
+ * releaseModalFocus(modal) removes exactly that entry wherever it sits
+ * in the stack and never pops a different modal on top of it. The
+ * no-argument / options-only form remains as a blind pop of the top for
+ * compatible call sites (named closers that hid their own modal). */
+function releaseModalFocus(modalOrOptions = null, optionsArg = null) {
+  let modal = null
+  let options = optionsArg && typeof optionsArg === 'object' ? optionsArg : {}
+  if (modalOrOptions && typeof modalOrOptions === 'object'
+    && !modalOrOptions.classList && !modalOrOptions.nodeType
+    && typeof modalOrOptions.querySelectorAll !== 'function' && modalOrOptions.id === undefined) {
+    options = modalOrOptions
+  } else if (modalOrOptions) modal = modalOrOptions
+  const { restoreFocus = true } = options
   const hadTrap = modalTrapStack.length > 0 || modalTrapBackground.length > 0
-  const entry = modalTrapStack.pop() || null
+  let entry = null
+  if (modal) {
+    const entryIndex = modalTrapEntryIndex(modal)
+    if (entryIndex < 0) return false
+    entry = modalTrapStack.splice(entryIndex, 1)[0]
+    if (entryIndex < modalTrapStack.length) {
+      /* Buried entry: drop it silently; the top trap and its focus stay. */
+      syncModalTrapMirrors()
+      const top = modalTrapStack[modalTrapStack.length - 1]
+      if (top) applyModalTrapBackground(top.modal)
+      return true
+    }
+  } else {
+    entry = modalTrapStack.pop() || null
+  }
   /* Entries already hidden (bulk-hide reset paths, class closes the
    * observer has not processed yet) must not resurrect a trap. */
   while (modalTrapStack.length && !trapModalVisible(modalTrapStack[modalTrapStack.length - 1].modal)) modalTrapStack.pop()
@@ -1673,7 +1703,7 @@ function syncModalTrap(modal) {
   if (entryIndex < 0) return
   if (entryIndex === modalTrapStack.length - 1) {
     const returnFocus = modalTrapStack[entryIndex].returnFocus
-    releaseModalFocus({ restoreFocus: false })
+    releaseModalFocus(modal, { restoreFocus: false })
     /* Final close (nothing underneath) returns focus even though the
      * internal release suppressed it to re-trap a modal underneath. */
     if (!modalTrapStack.length) focusTrapElement(returnFocus)
@@ -1697,7 +1727,7 @@ function collectModalRoots(node) {
 function handleRemovedTrappedModal(modal) {
   const entryIndex = modalTrapEntryIndex(modal)
   if (entryIndex < 0) return
-  if (entryIndex === modalTrapStack.length - 1) { releaseModalFocus({ restoreFocus: true }); return }
+  if (entryIndex === modalTrapStack.length - 1) { releaseModalFocus(modal, { restoreFocus: true }); return }
   modalTrapStack.splice(entryIndex, 1)
   syncModalTrapMirrors()
   const top = modalTrapStack[modalTrapStack.length - 1]
@@ -1721,7 +1751,13 @@ function initModalTrapObserver() {
           }
         }
         for (const node of record.removedNodes || []) {
-          for (const modal of collectModalRoots(node)) handleRemovedTrappedModal(modal)
+          for (const modal of collectModalRoots(node)) {
+            /* C4-03: drop the observer's strong reference to the detached
+             * node (runtime modals like LAN discovery are recreated per
+             * opening), then release its trap entry. */
+            if (typeof observer.unobserve === 'function') observer.unobserve(modal)
+            handleRemovedTrappedModal(modal)
+          }
         }
       }
     }
@@ -3286,7 +3322,10 @@ function persistSessionDiffstat(sessionId, stats) {
   try { return LS.set('sessionDiffstatV1', JSON.stringify(map)) !== false } catch { return false }
 }
 function persistLiveSessionDiffstat(sessionId) {
-  if (!sessionId || typeof turnDiffController === 'undefined' || !turnDiffController?.isEnabled?.()
+  /* C4-01: the live totals belong to the current session's view. A
+   * background session's turn/end must not record them under its own id. */
+  if (!sessionId || typeof state === 'undefined' || sessionId !== state.current
+    || typeof turnDiffController === 'undefined' || !turnDiffController?.isEnabled?.()
     || typeof window === 'undefined') return false
   const stats = window.DshTurnDiff?.sessionDiffstat?.(turnDiffController.view()?.turns)
   return stats ? persistSessionDiffstat(sessionId, stats) : false

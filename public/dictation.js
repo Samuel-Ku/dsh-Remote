@@ -61,15 +61,29 @@
     return scope.DshSpeechBridge || scope.NativeDictation || scope.SpeechBridge || null
   }
 
+  // A bridge object merely existing is not recognition support: when the
+  // bridge can answer isRecognitionAvailable() (DshSpeechBridge glue or the
+  // raw NativeDictation @JavascriptInterface), a false/throwing answer means
+  // no recognizer is usable on this device, so the bridge is not adopted
+  // (callers then fall back to web speech or report unsupported). Bridges
+  // without the probe keep the legacy presence-is-support behavior.
+  function recognitionAvailable(candidate) {
+    if (!candidate || typeof candidate.isRecognitionAvailable !== 'function') return true
+    try { return candidate.isRecognitionAvailable() === true } catch { return false }
+  }
+
   // Normalize either bridge shape to the internal native interface
   // {startListening(lang), stopListening, cancelListening, getDictationStatus}.
   function adoptBridge(candidate) {
     if (!candidate || typeof candidate !== 'object') return null
-    if (typeof candidate.startListening === 'function' && typeof candidate.getDictationStatus === 'function') return candidate
+    if (typeof candidate.startListening === 'function' && typeof candidate.getDictationStatus === 'function') {
+      return recognitionAvailable(candidate) ? candidate : null
+    }
     if (typeof candidate.start === 'function' && typeof candidate.getStatus === 'function') {
       if (typeof candidate.isAvailable === 'function') {
         try { if (!candidate.isAvailable()) return null } catch { return null }
       }
+      if (!recognitionAvailable(candidate)) return null
       return {
         startListening(lang) {
           try { return candidate.start({ lang }) !== false } catch { return false }
@@ -145,7 +159,9 @@
     const getRecognitionCtor = typeof options.getRecognitionCtor === 'function' ? options.getRecognitionCtor
       : () => recognitionCtorOf(root)
     const getLang = typeof options.getLang === 'function' ? options.getLang
-      : () => (root && root.navigator && (root.navigator.language || '')) || 'zh-CN'
+      // No hardcoded language: empty means "let the recognizer use its
+      // default" (web path leaves rec.lang unset; native resolves device).
+      : () => (root && root.navigator && (root.navigator.language || '')) || ''
     const getCleanupConfig = typeof options.getCleanupConfig === 'function' ? options.getCleanupConfig
       : () => ({ enabled: false, apiBase: '', model: '', apiKey: '' })
     const transcribeCore = () => options.transcribeCore || (root && root.TranscribeCore) || null
@@ -239,19 +255,14 @@
       setPhase('error')
     }
 
-    // Recognition died mid-speech but carried a last partial: keep that text
-    // in the draft (user can edit/delete) instead of silently losing it.
-    // Phase still surfaces as error so the failure is visible.
+    // Recognition failed without a final result: a carried partial is
+    // incomplete/unreliable, so discard it — restore the exact
+    // pre-dictation draft (partial text already shown in the range is
+    // replaced by the original, like cancel) and surface the error via
+    // onError only. Same restore path as fail().
     function failWithPartial(s, detail, partial) {
-      if (session !== s) return
-      stopPolling(s)
-      try { s.abortController?.abort() } catch {}
-      const text = asText(partial)
-      if (text.trim() && s.lastShown !== text) writeRange(s, text)
-      session = null
-      try { onError(asText(detail) || 'dictation-error') } catch {}
-      setPhase('error')
-      if (text.trim()) { try { onInserted(text) } catch {} }
+      void partial
+      fail(s, detail)
     }
 
     function isCurrent(s) { return session === s }
@@ -387,7 +398,7 @@
       let rec
       try { rec = new Ctor() } catch (error) { fail(s, error && error.message ? error.message : 'recognition-unavailable'); return false }
       s.recognition = rec
-      try { rec.continuous = true } catch {}
+      try { rec.continuous = false } catch {}
       try { rec.interimResults = true } catch {}
       try { const lang = getLang(); if (lang) rec.lang = lang } catch {}
       rec.onresult = event => {

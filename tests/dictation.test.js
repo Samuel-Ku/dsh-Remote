@@ -243,7 +243,7 @@ test('web fallback: SpeechRecognition interim/final drive the same range, stop f
   assert.equal(controller.supported(), true)
   assert.equal(await controller.start(), true)
   const rec = FakeRecognition.last
-  assert.equal(rec.continuous, true)
+  assert.equal(rec.continuous, false)
   assert.equal(rec.interimResults, true)
   assert.equal(rec.lang, 'uk-UA')
 
@@ -365,18 +365,48 @@ test('maskApiKey delegates to TranscribeCore.maskApiKey', () => {
   assert.equal(DshDictation.maskApiKey('', TranscribeCore), '')
 })
 
-test('native error carrying a last partial preserves that text in the draft', async () => {
+test('native error carrying a last partial restores the pre-dictation draft, error via onError', async () => {
   const input = new FakeInput('keep ')
   const { controller, bridge, timers, errors, inserted } = makeController({ input })
   await controller.start()
   bridge.status = JSON.stringify({ phase: 'listening', requestId: 31, text: 'spoken words', final: false })
   timers.tick()
+  assert.equal(input.value, 'keep spoken words')
   bridge.status = JSON.stringify({ phase: 'error', requestId: 31, error: 'network', text: 'spoken words' })
   timers.tick()
-  assert.equal(input.value, 'keep spoken words')
+  // No final result: the partial in the range is replaced by the original
+  // draft (like cancel); the failure surfaces only via onError (toast in app.js).
+  assert.equal(input.value, 'keep ')
   assert.equal(controller.state().phase, 'error')
   assert.deepEqual(errors, ['network'])
-  assert.deepEqual(inserted, ['spoken words'])
+  assert.deepEqual(inserted, [])
+})
+
+test('native error over a selection restores the original draft and selection', async () => {
+  const input = new FakeInput('say OLD now', 4, 7)
+  const { controller, bridge, timers } = makeController({ input })
+  await controller.start()
+  bridge.status = JSON.stringify({ phase: 'listening', requestId: 32, text: 'new', final: false })
+  timers.tick()
+  assert.equal(input.value, 'say new now')
+  bridge.status = JSON.stringify({ phase: 'error', requestId: 32, error: 'audio', text: 'new' })
+  timers.tick()
+  assert.equal(input.value, 'say OLD now')
+  assert.equal(input.selectionStart, 4)
+  assert.equal(input.selectionEnd, 7)
+})
+
+test('web recognition error restores the pre-dictation draft instead of keeping the partial', async () => {
+  const input = new FakeInput('orig ')
+  const { controller, errors, inserted } = makeController({ input, bridge: null, recognitionCtor: FakeRecognition })
+  await controller.start()
+  const rec = FakeRecognition.last
+  rec.onresult({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'junk' }, length: 1 }] })
+  assert.equal(input.value, 'orig junk')
+  rec.onerror({ error: 'no-speech' })
+  assert.equal(input.value, 'orig ')
+  assert.deepEqual(errors, ['no-speech'])
+  assert.deepEqual(inserted, [])
 })
 
 test('DshSpeechBridge (T2 glue) is consumed through the adapter: start({lang}), getStatus polling, stop', async () => {
@@ -420,6 +450,58 @@ test('DshSpeechBridge (T2 glue) is consumed through the adapter: start({lang}), 
   } finally {
     if (previous === undefined) delete globalThis.DshSpeechBridge
     else globalThis.DshSpeechBridge = previous
+  }
+})
+
+test('recognition unavailable on the native bridge is not support, even when the bridge object exists', async () => {
+  // Raw NativeDictation (@JavascriptInterface) shape.
+  assert.equal(DshDictation.isSupported({ NativeDictation: { startListening() {}, getDictationStatus() { return '{}' }, isRecognitionAvailable: () => false } }), false)
+  assert.equal(DshDictation.isSupported({ NativeDictation: { startListening() {}, getDictationStatus() { return '{}' }, isRecognitionAvailable: () => true } }), true)
+  assert.equal(DshDictation.isSupported({ NativeDictation: { startListening() {}, getDictationStatus() { return '{}' }, isRecognitionAvailable() { throw new Error('boom') } } }), false)
+  // DshSpeechBridge glue shape (isAvailable true but no recognizer on device).
+  assert.equal(DshDictation.isSupported({ DshSpeechBridge: { isAvailable: () => true, isRecognitionAvailable: () => false, start() {}, getStatus() {} } }), false)
+  assert.equal(DshDictation.isSupported({ DshSpeechBridge: { isAvailable: () => true, isRecognitionAvailable: () => true, start() {}, getStatus() {} } }), true)
+
+  // Controller: unsupported without a recognizer, and start() never calls the bridge.
+  const bridge = fakeNativeBridge()
+  bridge.isRecognitionAvailable = () => false
+  const { controller, errors } = makeController({ bridge })
+  assert.equal(controller.supported(), false)
+  assert.equal(await controller.start(), false)
+  assert.deepEqual(bridge.calls, [])
+  assert.deepEqual(errors, ['unsupported'])
+
+  // Unavailable native still falls through to a web recognizer when present.
+  const web = makeController({ bridge, recognitionCtor: FakeRecognition })
+  assert.equal(web.controller.supported(), true)
+})
+
+test('default lang comes from navigator.language, never a hardcoded zh-CN; empty leaves recognizer default', async () => {
+  const previousDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const timers = fakeTimers()
+  const makeDefault = input => DshDictation.createController({
+    getInput: () => input,
+    getBridge: () => null,
+    getRecognitionCtor: () => FakeRecognition,
+    eventTarget: fakeEventTarget(),
+    setIntervalFn: timers.setInterval,
+    clearIntervalFn: timers.clearInterval
+  })
+  try {
+    Object.defineProperty(globalThis, 'navigator', { value: { language: 'uk-UA' }, configurable: true })
+    const first = makeDefault(new FakeInput(''))
+    assert.equal(await first.start(), true)
+    assert.equal(FakeRecognition.last.lang, 'uk-UA')
+    first.cancel()
+
+    Object.defineProperty(globalThis, 'navigator', { value: { language: '' }, configurable: true })
+    const second = makeDefault(new FakeInput(''))
+    assert.equal(await second.start(), true)
+    assert.equal(FakeRecognition.last.lang, '')
+    second.cancel()
+  } finally {
+    if (previousDescriptor) Object.defineProperty(globalThis, 'navigator', previousDescriptor)
+    else delete globalThis.navigator
   }
 })
 

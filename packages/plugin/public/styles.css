@@ -233,6 +233,7 @@ html:is([data-theme="bocchi"],[data-theme="nijika"],[data-theme="ryo"],[data-the
   --drawer-mark-display: block;
 }
 .mini-btn {
+  min-height: 44px;
   padding: 5px 11px; border-radius: 9px; font-size: 13px;
   background: var(--dsr-panel); border: 1px solid var(--dsr-line); color: var(--dsr-accent-strong);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
@@ -373,7 +374,7 @@ a.mini-btn { text-decoration: none; display: inline-flex; align-items: center; }
 }
 .session-group-chevron { flex: 0 0 auto; color: var(--dsr-muted); font-size: 11px; }
 .session-group-label .session-group-name { flex: 1; }
-.session-group-new { margin-left: auto; padding: 3px 9px; font-size: 12px; }
+.session-group-new { margin-left: auto; min-height: 44px; display: inline-flex; align-items: center; padding: 3px 9px; font-size: 12px; }
 .home-needs-input { display: flex; flex-direction: column; gap: 4px; }
 .home-needs-input-row { width: 100%; }
 .home-state-section { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
@@ -389,6 +390,7 @@ a.mini-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .sc-badge.goal-active { background: var(--dsr-info-soft); color: var(--dsr-info); border-color: var(--dsr-info-line); }
 .sc-badge.pending { background: var(--dsr-warning-soft); color: var(--dsr-warning); border-color: var(--dsr-warning-line); }
 .sc-badge.error { background: var(--dsr-error-soft); color: var(--dsr-error); border-color: var(--dsr-error-line); }
+.sc-badge.pinned { background: var(--dsr-info-soft); color: var(--dsr-info); border-color: var(--dsr-info-line); }
 .sc-arrow { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--dsr-muted); }
 .session-swipe { position: relative; overflow: hidden; border-radius: var(--dsr-radius); background: var(--dsr-error); touch-action: pan-y; }
 .session-swipe .session-card { position: relative; z-index: 1; transform: translateX(var(--swipe-x, 0)); transition: transform .18s ease; }
@@ -406,9 +408,11 @@ a.mini-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .session-skeleton { border-radius: var(--dsr-radius); background: var(--dsr-panel); border: 1px solid var(--dsr-line); padding: 12px 13px; }
 .session-skeleton span { display: block; height: 38px; border-radius: 6px; background: var(--dsr-panel-2); animation: pulse 1.2s ease-in-out infinite; }
 /* C1-12: the one labeled create action is a fixed FAB on home (the header
-   button itself, pinned — never a second button). Hidden with the view. */
+   button itself, pinned — never a second button). Hidden with the view.
+   C2-04: the bottom offset clears the fixed bottom nav (nav-height var from
+   workflow.css, 64px fallback) plus the 16px gap, instead of hanging over it. */
 #view-home #btn-new-session {
-  position: fixed; right: calc(16px + var(--dsr-safe-b)); bottom: calc(16px + var(--dsr-safe-b));
+  position: fixed; right: calc(16px + var(--dsr-safe-b)); bottom: calc(var(--mobile-nav-height, 64px) + 16px + var(--dsr-safe-b));
   z-index: 45; min-height: 48px; padding: 12px 20px; border-radius: 999px;
   box-shadow: 0 10px 24px var(--dsr-shadow);
 }
@@ -701,12 +705,15 @@ body.in-session.has-composer-images .history { padding-bottom: calc(146px + var(
 /* 44px hit area; the visible 19px circle is drawn by ::before so the thumb keeps its look. */
 .composer-attachment-remove { position: absolute; top: 0; right: 0; width: 44px; height: 44px; display: grid; place-items: start end; padding: 5px 8px 0 0; box-sizing: border-box; border: 0; background: transparent; color: #fff; font-size: 14px; line-height: 16px; isolation: isolate; }
 .composer-attachment-remove::before { content: ''; position: absolute; z-index: -1; top: 3px; right: 3px; width: 19px; height: 19px; border-radius: 50%; border: 1px solid rgba(0,0,0,.18); background: rgba(0,0,0,.62); box-sizing: border-box; }
-.composer-image-btn { flex: 0 0 42px; width: 42px; height: 42px; display: grid; place-items: center; border-radius: 14px; color: var(--dsr-info); background: var(--dsr-panel); border: 1px solid var(--dsr-line); }
+/* C2-06: 44px hit area; the visible 42px chip is drawn by ::before (inset 1px). */
+.composer-image-btn { flex: 0 0 44px; width: 44px; height: 44px; display: grid; place-items: center; position: relative; isolation: isolate; border-radius: 14px; color: var(--dsr-info); background: transparent; border: 0; }
+.composer-image-btn::before { content: ''; position: absolute; z-index: -1; inset: 1px; border-radius: 13px; background: var(--dsr-panel); border: 1px solid var(--dsr-line); box-sizing: border-box; }
 .composer-image-btn svg { width: 20px; height: 20px; }
-.composer-image-btn:active, .composer-image-btn.active { color: var(--dsr-accent-strong); background: var(--dsr-accent-soft); border-color: var(--dsr-accent-line); }
+.composer-image-btn:active, .composer-image-btn.active { color: var(--dsr-accent-strong); }
+.composer-image-btn:active::before, .composer-image-btn.active::before { background: var(--dsr-accent-soft); border-color: var(--dsr-accent-line); }
 .composer-mic-btn.recording { color: #fff; background: var(--dsr-error); border-color: var(--dsr-error); }
 .composer-mic-btn:disabled { opacity: .45; cursor: default; }
-.composer-image-menu { position: absolute; right: 12px; bottom: 58px; z-index: 4; display: flex; gap: 7px; padding: 7px; border: 1px solid var(--dsr-line); border-radius: 14px; background: var(--dsr-bg-2); box-shadow: 0 12px 30px var(--dsr-shadow); }
+.composer-image-menu { position: absolute; right: 12px; bottom: 58px; z-index: 4; display: flex; flex-wrap: wrap; max-width: calc(100vw - 24px); gap: 7px; padding: 7px; border: 1px solid var(--dsr-line); border-radius: 14px; background: var(--dsr-bg-2); box-shadow: 0 12px 30px var(--dsr-shadow); }
 .composer-image-option { display: inline-flex; align-items: center; gap: 5px; min-width: 44px; min-height: 44px; padding: 6px 10px; border: 1px solid var(--dsr-line); border-radius: 10px; background: var(--dsr-panel); color: var(--dsr-text); font: inherit; font-size: 12px; }
 .composer-image-option svg { width: 16px; height: 16px; color: var(--dsr-info); }
 .composer-image-copy { display: flex; flex-direction: column; text-align: left; }
@@ -745,12 +752,16 @@ body.in-session.has-composer-images .history { padding-bottom: calc(146px + var(
 .composer-wrap.fs .composer-image-btn, .composer-wrap.fs .composer-image-menu, .composer-wrap.fs .send-btn { display: none; }
 .composer-wrap.fs .composer-image-menu { bottom: 58px; }
 body.composer-fullscreen { overflow: hidden; }
+/* C2-06: 44px hit area; the visible 42px chip is drawn by ::before (inset 1px). */
 .plus-btn {
-  flex-shrink: 0; width: 42px; height: 42px; border-radius: 14px;
-  background: var(--dsr-panel); color: var(--dsr-info); border: 1px solid var(--dsr-line);
+  flex-shrink: 0; width: 44px; height: 44px; display: grid; place-items: center; position: relative; isolation: isolate;
+  border-radius: 14px; background: transparent; color: var(--dsr-info); border: 0;
   font-size: 22px; font-weight: 700; line-height: 1;
 }
-.plus-btn.active { background: var(--dsr-info-soft); border-color: var(--dsr-info-line); }
+.plus-btn::before { content: ''; position: absolute; z-index: -1; inset: 1px; border-radius: 13px; background: var(--dsr-panel); border: 1px solid var(--dsr-line); box-sizing: border-box; }
+.plus-btn.active::before { background: var(--dsr-info-soft); border-color: var(--dsr-info-line); }
+/* workflow-v8 ghosts the composer icon buttons (workflow.css): no chip there. */
+.workflow-v8 .composer-image-btn::before, .workflow-v8 .plus-btn::before { content: none; }
 .send-btn {
   flex-shrink: 0; width: 46px; height: 42px; border-radius: 14px;
   background: var(--dsr-accent); color: var(--dsr-on-accent); font-weight: 700; font-size: 14px;
@@ -933,6 +944,8 @@ button.overview-attention-item, button.overview-session-item { cursor:pointer; }
 .pending-card.approval { border-left: 3px solid var(--dsr-warning); }
 .pending-card.question { border-left: 3px solid var(--dsr-accent-2); }
 .pc-title { font-weight: 600; font-size: 14px; }
+/* Warn banner keeps its frame + warning colors (session-deck.css); bold text carries it without a glyph. */
+.deck-review-warn { font-weight: 600; }
 .pc-desc { font-size: 12.5px; color: var(--dsr-muted); margin-top: 3px; overflow-wrap: anywhere; }
 .pc-session { font-size: 11px; color: var(--dsr-accent-strong); margin-top: 5px; }
 .job-card .job-name { font-weight: 600; font-size: 14px; }
@@ -1003,7 +1016,7 @@ button.overview-attention-item, button.overview-session-item { cursor:pointer; }
 .settings-search input {
   width: 100%; box-sizing: border-box; min-height: 44px; padding: 9px 12px;
   background: var(--dsr-panel); border: 1px solid var(--dsr-line); border-radius: var(--dsr-radius);
-  color: var(--dsr-text); font: inherit; font-size: 14px; outline: none;
+  color: var(--dsr-text); font: inherit; font-size: 16px; outline: none;
 }
 .settings-search input:focus { border-color: var(--dsr-accent-line); }
 .settings-search-results { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
@@ -1135,6 +1148,7 @@ button.overview-attention-item, button.overview-session-item { cursor:pointer; }
 .srv-group-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .srv-group-count { flex-shrink: 0; font-size: 10.5px; color: var(--dsr-muted); background: var(--dsr-bg-2); border-radius: 999px; padding: 0 7px; line-height: 16px; }
 .srv-group-speed { flex-shrink: 0; padding: 3px 8px; font-size: 12px; }
+.srv-group-speed svg { display: block; width: 14px; height: 14px; }
 .srv-group-del { flex-shrink: 0; width: 22px; height: 22px; border-radius: 7px; background: var(--dsr-panel); border: 1px solid var(--dsr-line); color: var(--dsr-muted); font-size: 11px; }
 .srv-group-del:active { color: var(--dsr-error); }
 .srv-group-body { display: flex; flex-direction: column; gap: 6px; padding: 0 9px 9px; }
@@ -1377,7 +1391,7 @@ button.overview-attention-item, button.overview-session-item { cursor:pointer; }
 .announcement-card > .modal-actions { padding-top:10px; margin-top:8px; border-top:1px solid var(--dsr-line); }
 .announcement-kicker { color: var(--dsr-accent-strong); font-size: 12px; font-weight: 700; letter-spacing: .04em; margin-bottom: 6px; }
 .announcement-pagination { display:flex; align-items:center; justify-content:flex-end; gap:8px; margin:-2px 0 8px; color:var(--dsr-muted); font-size:12px; font-weight:650; }
-.announcement-pagination .mini-btn { min-width:34px; min-height:30px; padding:2px 9px; font-size:19px; line-height:1; }
+.announcement-pagination .mini-btn { min-width:44px; min-height:44px; padding:2px 9px; font-size:19px; line-height:1; }
 .announcement-pagination .mini-btn:disabled { opacity:.38; cursor:default; }
 .announcement-content { line-height: 1.7; overflow-wrap: anywhere; word-break: break-word; }
 .announcement-poll { display: grid; gap: 10px; margin-top: 14px; padding: 12px; border: 1px solid var(--dsr-line); border-radius: 12px; background: var(--dsr-panel); }
@@ -1615,6 +1629,7 @@ body.in-session .session-head { padding-top:calc(var(--dsr-safe-top) + 4px); pad
 body.in-session #session-sub { min-height:32px; padding:4px 2px; }
 .chat-file { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:12px; border:1px solid var(--dsr-line); border-radius:12px; margin:8px 0; }
 .chat-file-name { min-width:0; flex:1; overflow-wrap:break-word; }.chat-file small { color:var(--dsr-muted); }
+.file-clip { width: 14px; height: 14px; vertical-align: -2px; }
 .chat-file button { flex-shrink:0; min-height:44px; padding:8px 12px; border:1px solid var(--dsr-accent-line); border-radius:10px; color:var(--dsr-accent-strong); background:var(--dsr-accent-soft); font:inherit; cursor:pointer; }
 .lan-host-list { display:flex; flex-direction:column; gap:8px; max-height:35vh; overflow:auto; }
 .lan-host-list button { min-height:44px; overflow-wrap:anywhere; white-space:normal; text-align:start; }

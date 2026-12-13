@@ -225,6 +225,7 @@ function toast(text, kind = '') {
 const CUSTOM_SELECT_TITLES = {
   'session-workspace-filter': 'workspace.select',
   'session-search-workspace': 'workspace.select',
+  'session-search-workspace-home': 'workspace.select',
   'session-sort': 'sessions.sortLabel',
   'fs-workspace': 'workspace.select',
   'mobile-enter-action': 'settings.mobileEnterTitle',
@@ -246,12 +247,44 @@ function syncCustomSelect(select) {
   trigger.setAttribute('aria-expanded', customSelectCurrent?.select === select ? 'true' : 'false')
 }
 
+/* The custom-select sheet can open above a focus-trapped modal or the group
+ * drawer. Snapshot whatever inert/aria-hidden state the backdrop+sheet carry
+ * at open, clear it while the sheet is up (options must stay clickable and
+ * focusable), and put the snapshot back on close. */
+function inertSnapshot(el) {
+  if (!el) return null
+  return {
+    el,
+    inert: 'inert' in el ? el.inert : undefined,
+    ariaHidden: typeof el.getAttribute === 'function' ? el.getAttribute('aria-hidden') : undefined,
+  }
+}
+
+function clearInert(el) {
+  if (!el) return
+  try {
+    if ('inert' in el) el.inert = false
+    else if (typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+  } catch {}
+}
+
+function restoreInertSnapshot(snapshot) {
+  if (!snapshot?.el) return
+  const el = snapshot.el
+  try {
+    if (snapshot.inert !== undefined) el.inert = snapshot.inert
+    else if (snapshot.ariaHidden == null && typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+    else if (snapshot.ariaHidden != null && typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', snapshot.ariaHidden)
+  } catch {}
+}
+
 function closeCustomSelect({ restoreFocus = true } = {}) {
   if (!$('custom-select-sheet')) return
   const previous = customSelectCurrent
   customSelectCurrent = null
   $('custom-select-backdrop').classList.add('hidden')
   $('custom-select-sheet').classList.add('hidden')
+  for (const snapshot of previous?.inertSnapshots || []) restoreInertSnapshot(snapshot)
   if (previous?.select) syncCustomSelect(previous.select)
   if (restoreFocus) previous?.trigger?.focus?.({ preventScroll: true })
 }
@@ -278,7 +311,12 @@ function openCustomSelect(select) {
   const trigger = select?._customSelectTrigger
   if (!select || !trigger || select.disabled) return
   syncCustomSelect(select)
-  customSelectCurrent = { select, trigger }
+  const backdrop = $('custom-select-backdrop')
+  const sheet = $('custom-select-sheet')
+  const inertSnapshots = [inertSnapshot(backdrop), inertSnapshot(sheet)].filter(Boolean)
+  clearInert(backdrop)
+  clearInert(sheet)
+  customSelectCurrent = { select, trigger, inertSnapshots }
   const titleKey = CUSTOM_SELECT_TITLES[select.id]
   $('custom-select-title').textContent = t(titleKey || 'select.choose')
   const options = $('custom-select-options')
@@ -1414,15 +1452,43 @@ function keepGroupDrawerFocus(event) {
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
 }
 
-/* Hidden-opened .modal dialogs (C1-10): shared focus trap, mirroring the
- * drawer trap above. Tab cycles inside the open modal, the background is
- * inerted where the platform supports it (aria-hidden fallback), Escape
- * closes through the modal's own close function, and closing returns
- * focus to the element that opened the modal. */
-const MODAL_TRAP_IDS = ['modal-new-session', 'modal-file-preview', 'modal-question', 'modal-archive']
+/* Hidden-opened .modal dialogs (C1-10, coverage C2-09): shared focus trap,
+ * mirroring the drawer trap above. Tab cycles inside the open modal, the
+ * background is inerted where the platform supports it (aria-hidden
+ * fallback), Escape closes through the modal's own close function, and
+ * closing returns focus to the element that opened the modal. Every .modal
+ * is covered: an observer traps on hidden->visible and releases on
+ * visible->hidden, so open sites that only toggle the class are trapped too.
+ * The custom-select backdrop/sheet stay out of the inert list (like toast):
+ * the sheet opens above a trapped modal and must remain interactive. */
+const MODAL_TRAP_IDS = ['modal-approval', 'modal-question', 'modal-feedback', 'modal-feedback-success', 'modal-workspace', 'modal-new-session', 'modal-file-preview', 'modal-archive', 'modal-rename', 'modal-goal', 'modal-stats', 'modal-donate', 'modal-app-version-warning', 'modal-scan-live', 'modal-notes', 'modal-announcement', 'modal-announcement-history']
+const MODAL_TRAP_EXEMPT_IDS = new Set(['toast', 'custom-select-backdrop', 'custom-select-sheet'])
 let modalTrapReturnFocus = null
 let modalTrapActiveId = null
 let modalTrapBackground = []
+let modalTrapObserverStarted = false
+
+/* Each modal closes through its own path on Escape. Force-announcements
+ * refuse Escape dismissal, mirroring the Android back handler. */
+const MODAL_ESCAPE_CLOSERS = {
+  'modal-new-session': () => closeNewSessionModal(),
+  'modal-file-preview': () => closeFsPreview(),
+  'modal-question': () => closeQuestionModal(),
+  'modal-archive': () => closeArchiveConfirm(),
+  'modal-feedback': () => closeFeedbackModal(),
+  'modal-feedback-success': () => closeFeedbackSuccess(),
+  'modal-workspace': () => closeWorkspaceModal(),
+  'modal-rename': () => closeRenameSession(),
+  'modal-goal': () => { $('modal-goal').classList.add('hidden') },
+  'modal-stats': () => { $('modal-stats').classList.add('hidden') },
+  'modal-donate': () => { $('modal-donate').classList.add('hidden') },
+  'modal-app-version-warning': () => closeAppVersionWarning(false),
+  'modal-scan-live': () => closeLiveScan(''),
+  'modal-notes': () => closeNotesModal(),
+  'modal-announcement': () => { if (!state.announcementItems.some(item => item.force)) closeAnnouncement(false) },
+  'modal-announcement-history': () => closeAnnouncementHistory(),
+  'modal-approval': () => { $('modal-approval').classList.add('hidden') },
+}
 
 function modalFocusableElements(container) {
   if (!container || typeof container.querySelectorAll !== 'function') return []
@@ -1431,18 +1497,25 @@ function modalFocusableElements(container) {
 }
 
 function trappedModal() {
+  /* The actively trapped modal is the top one when dialogs stack; the
+   * static id-list order would route Tab/Escape into a modal underneath. */
+  const active = modalTrapActiveId ? $(modalTrapActiveId) : null
+  if (active && !active.classList?.contains?.('hidden')) return active
   return MODAL_TRAP_IDS.map(id => $(id)).find(modal => modal && !modal.classList?.contains?.('hidden')) || null
 }
 
 function trapModalFocus(modal, trigger = null) {
   if (!modal) return
+  /* Switching traps (stacked modals, observer + explicit call) keeps the
+   * original return element instead of capturing focus inside the old modal. */
+  const previousReturnFocus = modalTrapReturnFocus
   releaseModalFocus({ restoreFocus: false })
-  modalTrapReturnFocus = trigger || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null)
+  modalTrapReturnFocus = trigger || previousReturnFocus || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null)
   modalTrapActiveId = modal.id || null
   modalTrapBackground = []
   const background = document.body?.children ? [...document.body.children] : []
   for (const el of background) {
-    if (!el || el === modal || el.id === 'toast') continue
+    if (!el || el === modal || MODAL_TRAP_EXEMPT_IDS.has(el.id)) continue
     modalTrapBackground.push({
       el,
       inert: 'inert' in el ? el.inert : undefined,
@@ -1476,27 +1549,69 @@ function releaseModalFocus({ restoreFocus = true } = {}) {
   return hadTrap
 }
 
-function keepTrappedModalFocus(event) {
-  if (customSelectCurrent) return
-  const modal = trappedModal()
-  if (!modal) return
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    if (modal.id === 'modal-new-session') closeNewSessionModal()
-    else if (modal.id === 'modal-file-preview') closeFsPreview()
-    else if (modal.id === 'modal-question') closeQuestionModal()
-    else if (modal.id === 'modal-archive') closeArchiveConfirm()
-    return
-  }
-  if (event.key !== 'Tab') return
-  const targets = modalFocusableElements(modal)
+function trapTabInContainer(event, container) {
+  const targets = modalFocusableElements(container)
   if (!targets.length) { event.preventDefault(); return }
   const active = document.activeElement
-  const inside = active && typeof modal.contains === 'function' ? modal.contains(active) : targets.includes(active)
+  const inside = active && typeof container.contains === 'function' ? container.contains(active) : targets.includes(active)
   const first = targets[0]
   const last = targets[targets.length - 1]
   if (event.shiftKey && (!inside || active === first)) { event.preventDefault(); last.focus({ preventScroll: true }) }
   else if (!event.shiftKey && (!inside || active === last)) { event.preventDefault(); first.focus({ preventScroll: true }) }
+}
+
+function keepTrappedModalFocus(event) {
+  /* The custom-select sheet sits above the trapped modal (or the drawer):
+   * Tab cycles inside the sheet only. Escape stays with the sheet's own
+   * handler, which closes the sheet without touching the modal underneath. */
+  if (customSelectCurrent) {
+    if (event.key === 'Tab') trapTabInContainer(event, $('custom-select-sheet'))
+    return
+  }
+  const modal = trappedModal()
+  if (!modal) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    MODAL_ESCAPE_CLOSERS[modal.id]?.()
+    return
+  }
+  if (event.key !== 'Tab') return
+  trapTabInContainer(event, modal)
+}
+
+function syncModalTrap(modal) {
+  if (!modal || !modal.id || typeof modal.classList?.contains !== 'function') return
+  const visible = !modal.classList.contains('hidden')
+  if (visible) {
+    if (modalTrapActiveId === modal.id) return
+    /* The group drawer can host the new-session card outside the modal
+     * element; the drawer trap owns focus in that mounting. */
+    if (modal.id === 'modal-new-session') {
+      const card = typeof $ === 'function' ? $('new-session-card') : null
+      if (card && typeof modal.contains === 'function' && !modal.contains(card)) return
+    }
+    trapModalFocus(modal)
+    return
+  }
+  if (modalTrapActiveId !== modal.id) return
+  const returnFocus = modalTrapReturnFocus
+  releaseModalFocus({ restoreFocus: false })
+  const behind = trappedModal()
+  if (behind && behind !== modal) trapModalFocus(behind, returnFocus)
+  else if (returnFocus && typeof returnFocus.focus === 'function') { try { returnFocus.focus({ preventScroll: true }) } catch {} }
+}
+
+function initModalTrapObserver() {
+  if (modalTrapObserverStarted || typeof MutationObserver !== 'function' || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return
+  modalTrapObserverStarted = true
+  const observer = new MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === 'attributes' && record.attributeName === 'class') syncModalTrap(record.target)
+    }
+  })
+  const modals = [...document.querySelectorAll('.modal')]
+  for (const modal of modals) observer.observe(modal, { attributes: true, attributeFilter: ['class'] })
+  for (const modal of modals) syncModalTrap(modal)
 }
 
 function renderServers() {
@@ -1514,7 +1629,7 @@ function renderServers() {
       <div class="srv-group-head">
         <button class="srv-group-name" data-group-name="${esc(g)}"><span class="srv-group-label">${g === state.activeGroup ? '▾' : '▸'} ${esc(g)}</span><span class="srv-group-count">${list.length}</span></button>
         ${mixedToken ? `<button class="srv-group-sync mini-btn" data-sync-group="${esc(g)}" title="${I18N.lang === 'en' ? 'This group has mixed tokens; use the current connection token for all addresses' : '本组地址令牌不一致，点击用当前连接令牌统一'}">${I18N.lang === 'en' ? 'Sync token' : '统一令牌'}</button>` : ''}
-        <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" title="${t('groups.speedTest')}">⚡</button>
+        <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" title="${t('groups.speedTest')}" aria-label="${esc(t('groups.speedTest'))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg></button>
         <label class="switch small" title="${t('groups.autoSelect')}">
           <input type="checkbox" data-auto-group="${esc(g)}" ${auto ? 'checked' : ''}>
           <span class="slider"></span>
@@ -3060,12 +3175,24 @@ function renderHomeStateSections(items) {
     ${section.items.map(s => `<button class="wb-session home-state-row" type="button" data-home-state-session="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
   </div>`).join('')
 }
+// C2-03: the state sections above are the single representation for
+// ready/working/done sessions. Only needs-input sessions keep workspace-group
+// membership below (their shortcut section is the deliberate duplicate-show),
+// so every session appears exactly once besides that shortcut.
+function homeMembershipSessions(items) {
+  const placed = new Set()
+  for (const section of homeStateSections(items)) {
+    for (const session of section.items) if (session?.sessionId) placed.add(session.sessionId)
+  }
+  return (Array.isArray(items) ? items : []).filter(session => !session?.sessionId || !placed.has(session.sessionId))
+}
 // C1-03: status is spoken text, never color alone. A recorded runtime error
 // reads Failed; s.error without one (turn ended in error) reads Interrupted,
 // mirroring the chat-head class in updateSessionStatus().
 function sessionStatusParts(s) {
   const parts = []
   if (!s) return parts
+  if ((state.wbPinned || []).includes(s.sessionId)) parts.push(t('sessions.pinned'))
   if (s.running) parts.push(t('sessions.running'))
   if (sessionNeedsInput(s)) parts.push(t('sessions.statusPending'))
   const queueN = (state.queues?.[s.sessionId] || []).filter(i => i.placement === 'queued').length
@@ -3145,6 +3272,7 @@ function renderSessions() {
       const queueBadge = queueN ? `<span class="sc-badge">${esc(t('sessions.queueBadge', { n: queueN }))}</span>` : ''
       const pendingBadge = pending ? `<span class="sc-badge pending">${esc(t('sessions.statusPending'))}</span>` : ''
       const errorBadge = s.error ? `<span class="sc-badge error">${esc(state.runtimeErrors?.has?.(s.sessionId) ? t('sessions.statusFailed') : t('sessions.statusInterrupted'))}</span>` : ''
+      const pinnedBadge = isPinned ? `<span class="sc-badge pinned">${esc(t('sessions.pinned'))}</span>` : ''
       const archiveButton = archivedSet.has(s.sessionId)
         ? `<button type="button" class="sc-archive-btn" data-unarchive-session="${esc(s.sessionId)}">${esc(t('session.unarchive'))}</button>`
         : `<button type="button" class="sc-archive-btn" data-archive-session="${esc(s.sessionId)}">${esc(t('session.archive'))}</button>`
@@ -3152,15 +3280,15 @@ function renderSessions() {
       // real <button> and the archive action is its sibling, never nested.
       return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}">
         <button type="button" class="session-card ${state.current === s.sessionId ? 'current' : ''}" data-session-open="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}">
-        <span class="sc-title">${isPinned ? '<span class="sc-pin" aria-label="' + esc(t('sessions.pinned')) + '">📌</span> ' : ''}${esc(title)}</span>
+        <span class="sc-title">${esc(title)}</span>
         <span class="sc-meta">
           <span class="sc-workspace" title="${esc(workspace)}">${esc(workspaceTitle)}</span>
           <span>${fmtTime(sessionSortTime(s))}</span>
         </span>
-        ${dots.length || badge || queueBadge || pendingBadge || errorBadge ? `<span class="sc-status">
+        ${dots.length || badge || queueBadge || pendingBadge || errorBadge || pinnedBadge ? `<span class="sc-status">
           ${dots.length ? `<span class="sc-dot ${dots.join(' ')}"></span>` : ''}
           ${s.running ? '<span>' + t('sessions.running') + '</span>' : ''}
-          ${pendingBadge}${errorBadge}${badge}${queueBadge}
+          ${pinnedBadge}${pendingBadge}${errorBadge}${badge}${queueBadge}
         </span>` : ''}
         <span class="sc-arrow" aria-hidden="true">›</span>
         </button>
@@ -3182,7 +3310,7 @@ function renderSessions() {
   const divider = archived.length ? `<button class="archived-toggle" type="button" data-archived-toggle>${esc(showArchived ? t('wb.archivedShown') : t('wb.archivedHidden'))}</button>` : ''
   const pendingList = sessionsListPending()
   const skeletonRows = Array.from({ length: 3 }, () => '<div class="session-skeleton" aria-hidden="true"><span></span></div>').join('')
-  const rows = pendingList ? '' : renderNeedsInputSection(main) + renderHomeStateSections(main) + renderItems(main) + divider + (showArchived ? renderItems(archived) : '')
+  const rows = pendingList ? '' : renderNeedsInputSection(main) + renderHomeStateSections(main) + renderItems(homeMembershipSessions(main)) + divider + (showArchived ? renderItems(archived) : '')
   if (pendingList) list.setAttribute('aria-busy', 'true'); else list.removeAttribute('aria-busy')
   const renderList = () => { list.innerHTML = pendingList ? skeletonRows : rows }
   if (window.DshMotion?.relayout) window.DshMotion.relayout(list, '.session-swipe', renderList)
@@ -3472,7 +3600,7 @@ function renderSessionSub() {
   const workspace = s.cwd || ''
   const name = workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || workspace
   const shown = workspaceShortPath(workspace) || name
-  $('session-sub').textContent = '📁 ' + (shown || t('session.noWorkspace')) + '  ›'
+  $('session-sub').textContent = (shown || t('session.noWorkspace')) + '  ›'
   $('session-sub').title = workspace || t('session.noWorkspace')
   updateComposerPills()
 }
@@ -4045,16 +4173,16 @@ function eventHtml(entry, ctx = {}) {
   } else if (type === 'tool/call') {
     const name = data.name || data.toolName || t('tool.default')
     const step = (data.turn != null ? ` · turn ${data.turn}` : '') + (data.step != null ? `.${data.step}` : '')
-    inner = `<details class="tool" data-seq="${seq}"><summary>🔧 ${esc(name)}<span class="tool-meta-inline">${esc(step)}</span></summary><pre>${esc(safeJson(data.arguments ?? data.args ?? data.input ?? data))}</pre></details>`
+    inner = `<details class="tool" data-seq="${seq}"><summary>${esc(name)}<span class="tool-meta-inline">${esc(step)}</span></summary><pre>${esc(safeJson(data.arguments ?? data.args ?? data.input ?? data))}</pre></details>`
   } else if (type === 'tool/result') {
     const callId = data.callId || data.message?.source?.callId
     const name = (callId && ctx.toolNames?.get(callId)) || t('tool.result')
     const err = data.error || data.ok === false
-    inner = `<details class="tool result ${err ? 'error' : ''}" data-seq="${seq}"><summary>📦 ${esc(name)}<span class="tool-meta-inline">${t('tool.result')}</span></summary><pre>${esc(truncate(safeJson(data.result ?? data.output ?? data.message ?? data), 4000))}</pre></details>`
+    inner = `<details class="tool result ${err ? 'error' : ''}" data-seq="${seq}"><summary>${esc(name)}<span class="tool-meta-inline">${t('tool.result')}</span></summary><pre>${esc(truncate(safeJson(data.result ?? data.output ?? data.message ?? data), 4000))}</pre></details>`
   } else if (type === 'approval/asked') {
     const record = state.approvalRecords?.get(data.id)
     inner = record && window.DshApprovalRecords?.lineHtml(record, t)
-      || `<div class="approval-event">🔐 ${esc(data.toolName || t('tool.default'))}</div>`
+      || `<div class="approval-event">${esc(data.toolName || t('tool.default'))}</div>`
   } else if (type === 'agent/status') {
     const running = !!data.running
     inner = `<div class="event" data-seq="${seq}">${running ? t('event.taskStart') : t('event.taskEnd')}</div>`
@@ -4078,7 +4206,7 @@ function blockHtml(b,index=0,context={}) {
   }
   switch (b.type) {
     case 'text': return window.DshActivity.hasVisibleText(b.text) ? `<div class="md">${window.mdToHtml ? window.mdToHtml(b.text ?? '', { fileLinks: true, imageLabel: t('block.image'), copyCode: true, copyScope: window.DshChatCopy?.scope(state.history), copyCodeLabel: window.I18N?.lang === 'en' ? 'Copy code' : '复制代码' }) : esc(b.text ?? '')}</div>` : ''
-    case 'file': if (typeof window !== 'undefined' && window.DshChatFiles) return window.DshChatFiles.render(b); return `<div class="tool">📎 ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
+    case 'file': if (typeof window !== 'undefined' && window.DshChatFiles) return window.DshChatFiles.render(b); return `<div class="tool"><svg class="file-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg> ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
     case 'image': {
       if (b.attachment && window.DshImagePreview) return window.DshImagePreview.attachmentHtml(b.attachment, t('block.image'), state.current)
     const alt = b.name || b.filename || t('block.image')
@@ -4089,9 +4217,9 @@ function blockHtml(b,index=0,context={}) {
       return `<details class="tool"><summary>${t('block.thinking')}</summary><div class="tool-text">${esc(truncate(String(b.text ?? b.content ?? safeJson(b)), 6000))}</div></details>`
     case 'code': return window.DshChatCopy?.code(b.content ?? b.code ?? '', b.language || b.lang || '', { scope: window.DshChatCopy?.scope(state.history) }) || `<pre>${esc(b.content ?? b.code ?? '')}</pre>`
     case 'tool-call':
-      return `<details class="tool"><summary>🔧 ${esc(b.name || b.toolName || t('block.toolCall'))}</summary><pre>${esc(truncate(safeJson(b.arguments ?? b), 4000))}</pre></details>`
+      return `<details class="tool"><summary>${esc(b.name || b.toolName || t('block.toolCall'))}</summary><pre>${esc(truncate(safeJson(b.arguments ?? b), 4000))}</pre></details>`
     case 'tool-result':
-      return `<details class="tool result"><summary>📦 ${esc(b.name || b.toolName || t('block.toolResult'))}</summary><pre>${esc(truncate(safeJson(b.content ?? b), 4000))}</pre></details>`
+      return `<details class="tool result"><summary>${esc(b.name || b.toolName || t('block.toolResult'))}</summary><pre>${esc(truncate(safeJson(b.content ?? b), 4000))}</pre></details>`
     default: return `<details class="tool"><summary>${esc(t('block.unknown', { type: b.type || '?' }))}</summary><pre>${esc(truncate(safeJson(b), 2000))}</pre></details>`
   }
 }
@@ -5406,6 +5534,10 @@ function updateComposerPills() {
     cap.dataset.flowEn = name || 'Model'
     cap.textContent = name || (I18N.lang === 'en' ? 'Model' : '模型')
     pill.title = name
+    /* SR must hear the actual model, not a generic label (C2-07). */
+    pill.setAttribute?.('aria-label', name
+      ? (I18N.lang === 'en' ? `Model: ${name}` : `模型：${name}`)
+      : (I18N.lang === 'en' ? 'Model and reasoning' : '模型与思考深度'))
   }
   const perm = $('workflow-permission'), pcap = perm?.querySelector('span')
   if (perm && pcap) {
@@ -5992,7 +6124,7 @@ function renderPending() {
       const dangerLabel = approvalDangerLabel(a)
       return `<div class="pending-card approval" data-approval="${esc(a.approvalId)}">
         <div class="pc-title">${esc(t('pending.approvalTitle', { tool: a.toolName || t('tool.default') }))}</div>
-        <div class="pc-desc">${esc(approvalDetail(a))}</div>${expiry ? `<div class="pc-expiry deck-expiry">${esc(expiry)}</div>` : ''}${dangerLabel ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
+        <div class="pc-desc">${esc(approvalDetail(a))}</div>${expiry ? `<div class="pc-expiry deck-expiry" data-pc-expiry="${approvalExpiryMs(a)}">${esc(expiry)}</div>` : ''}${dangerLabel ? `<div class="deck-review-warn" role="alert">${esc(t('pending.dangerWarn'))}</div>` : ''}
         <div class="pc-session">${esc(title)}</div>
         <div class="goal-actions"><button class="mini-btn${dangerLabel ? ' deck-decision-danger' : ''}" data-approve="1"${dangerLabel ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(dangerLabel)}"` : ''}>${t('pending.allow')}</button><button class="mini-btn" data-approve="0">${t('pending.reject')}</button></div>
       </div>`
@@ -6000,7 +6132,7 @@ function renderPending() {
     const q = it.q
     const title = titleOf(state.byId.get(q.sessionId))
     return `<div class="pending-card question" data-question="${esc(q.rpcId)}">
-      <div class="pc-title">❓ ${esc(q.questions?.[0]?.question || t('notify.questionTitle'))}</div>
+      <div class="pc-title">${esc(q.questions?.[0]?.question || t('notify.questionTitle'))}</div>
       <div class="pc-desc">${q.questions?.length > 1 ? t('pending.questionCount', { n: q.questions.length }) : ''}</div>
       <div class="pc-session">${esc(title)}</div>
       <div class="goal-actions"><button class="mini-btn" data-answer="1">${t('pending.answer')}</button></div>
@@ -6016,6 +6148,7 @@ function renderPending() {
   updatePendingBadge()
   renderGroupDrawerOperations()
   renderOverview()
+  if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker()
 }
 
 function approvalExpiryMs(item) {
@@ -6032,6 +6165,29 @@ function approvalExpiryText(item, now = Date.now()) {
   const seconds = Math.ceil((end - now) / 1000)
   const mm = String(Math.floor(seconds / 60)).padStart(2, '0'), ss = String(seconds % 60).padStart(2, '0')
   return t('pending.expiresIn', { time: mm + ':' + ss })
+}
+
+// C2-08: pending-card expiry counts down live (1s cadence, same pattern as
+// the deck ticker in session-deck.js). The interval exists only while a
+// [data-pc-expiry] row is in the DOM; past the deadline the label flips to
+// the existing pending.expired i18n text via approvalExpiryText.
+let pendingExpiryTimer = null
+function stopPendingExpiryTicker() {
+  if (pendingExpiryTimer != null) clearInterval(pendingExpiryTimer)
+  pendingExpiryTimer = null
+}
+function tickPendingExpiry() {
+  const els = document.querySelectorAll?.('[data-pc-expiry]') || []
+  if (!els.length) { stopPendingExpiryTicker(); return }
+  for (const el of els) {
+    const ms = Number(el.dataset?.pcExpiry)
+    if (Number.isFinite(ms)) el.textContent = approvalExpiryText({ expiresAt: ms })
+  }
+}
+function syncPendingExpiryTicker() {
+  if (document.querySelector?.('[data-pc-expiry]')) {
+    if (pendingExpiryTimer == null) pendingExpiryTimer = setInterval(tickPendingExpiry, 1000)
+  } else stopPendingExpiryTicker()
 }
 
 /** Confirmation label for high-risk approvals, or '' for ordinary one-tap approvals. */
@@ -6069,15 +6225,15 @@ function renderSessionPending() {
     ...state.questions.filter(q => q.sessionId === sessionId).map(q => ({ kind: 'question', item: q }))
   ]
   box.classList.toggle('hidden', !sessionId || !items.length)
-  if (!sessionId || !items.length) { box.innerHTML = ''; return }
+  if (!sessionId || !items.length) { box.innerHTML = ''; if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker(); return }
   box.innerHTML = `<div class="session-pending-head"><span>${esc(t('overview.attention'))}</span><span>${esc(t('pending.count', { n: items.length }))}</span></div><div class="session-pending-list">${items.map(({ kind, item }) => {
     if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, approvalDetail(item)) || `
       <div class="pc-title">${esc(item.toolName || t('tool.default'))}</div>
-      <div class="pc-desc">${esc(approvalDetail(item))}</div>${approvalExpiryText(item) ? `<div class="pc-expiry deck-expiry">${esc(approvalExpiryText(item))}</div>` : ''}${approvalDangerLabel(item) ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
+      <div class="pc-desc">${esc(approvalDetail(item))}</div>${approvalExpiryText(item) ? `<div class="pc-expiry deck-expiry" data-pc-expiry="${approvalExpiryMs(item)}">${esc(approvalExpiryText(item))}</div>` : ''}${approvalDangerLabel(item) ? `<div class="deck-review-warn" role="alert">${esc(t('pending.dangerWarn'))}</div>` : ''}
       <div class="goal-actions"><button type="button" class="mini-btn${approvalDangerLabel(item) ? ' deck-decision-danger' : ''}" data-session-approve="1"${approvalDangerLabel(item) ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(approvalDangerLabel(item))}"` : ''}>${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
     `}</article>`
     return `<button type="button" class="pending-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
-      <span class="question-card-head"><span class="pc-title">❓ ${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
+      <span class="question-card-head"><span class="pc-title">${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
       <span class="question-summary">${esc(questionSummary(item))}</span>
     </button>`
   }).join('')}</div>`
@@ -6087,6 +6243,7 @@ function renderSessionPending() {
   box.querySelectorAll('[data-session-question]').forEach(button => {
     button.addEventListener('click', () => openQuestionModal(state.questions.find(q => q.rpcId === button.dataset.sessionQuestion)))
   })
+  if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker()
 }
 
 async function approveApproval(id, allow) {
@@ -10456,6 +10613,7 @@ function bindUi() {
   })
   document.addEventListener('keydown', keepGroupDrawerFocus)
   document.addEventListener('keydown', keepTrappedModalFocus)
+  initModalTrapObserver()
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#group-select')) closeGroupMenu()
   })

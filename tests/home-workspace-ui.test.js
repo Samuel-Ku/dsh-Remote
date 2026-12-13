@@ -40,6 +40,7 @@ function homeContext() {
     sessionWorkspaceName: session => session?.ws?.title || 'No workspace',
     sessionWorkspaceLabel: session => session?.ws?.path || session?.cwd || 'No workspace',
     sessionLabelOf: session => session?.title || session?.sessionId,
+    goalOf: () => null,
     t: key => ({ 'workspace.ungrouped': 'Ungrouped sessions', 'home.needsInput': 'Needs input' })[key] || key,
     esc: value => String(value),
   })

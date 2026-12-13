@@ -1452,20 +1452,27 @@ function keepGroupDrawerFocus(event) {
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
 }
 
-/* Hidden-opened .modal dialogs (C1-10, coverage C2-09): shared focus trap,
- * mirroring the drawer trap above. Tab cycles inside the open modal, the
- * background is inerted where the platform supports it (aria-hidden
- * fallback), Escape closes through the modal's own close function, and
- * closing returns focus to the element that opened the modal. Every .modal
- * is covered: an observer traps on hidden->visible and releases on
- * visible->hidden, so open sites that only toggle the class are trapped too.
+/* Hidden-opened .modal dialogs (C1-10, coverage C2-09, round-3 C3-01/C3-07):
+ * shared focus trap, mirroring the drawer trap above. Tab cycles inside the
+ * open modal, the background is inerted where the platform supports it
+ * (aria-hidden fallback), Escape closes through the modal's own close
+ * function, and closing returns focus to the element that opened the modal.
+ * Every .modal is covered: an observer traps on hidden->visible and
+ * releases on visible->hidden, so open sites that only toggle the class are
+ * trapped too. A body childList watcher attaches modals created at runtime
+ * (workspace-admin, LAN discovery) the moment they are appended, and
+ * releases them when their node is removed. Traps form an explicit stack:
+ * trapModalFocus pushes, releaseModalFocus pops and re-traps the modal
+ * underneath, so with three stacked dialogs closing C re-traps B (the
+ * actual modal below it), never the earliest id in the static list.
  * The custom-select backdrop/sheet stay out of the inert list (like toast):
  * the sheet opens above a trapped modal and must remain interactive. */
-const MODAL_TRAP_IDS = ['modal-approval', 'modal-question', 'modal-feedback', 'modal-feedback-success', 'modal-workspace', 'modal-new-session', 'modal-file-preview', 'modal-archive', 'modal-rename', 'modal-goal', 'modal-stats', 'modal-donate', 'modal-app-version-warning', 'modal-scan-live', 'modal-notes', 'modal-announcement', 'modal-announcement-history']
+const MODAL_TRAP_IDS = ['modal-approval', 'modal-question', 'modal-feedback', 'modal-feedback-success', 'modal-workspace', 'modal-new-session', 'modal-file-preview', 'modal-archive', 'modal-rename', 'modal-goal', 'modal-stats', 'modal-donate', 'modal-app-version-warning', 'modal-scan-live', 'modal-notes', 'modal-announcement', 'modal-announcement-history', 'modal-workspace-admin', 'modal-lan-discovery']
 const MODAL_TRAP_EXEMPT_IDS = new Set(['toast', 'custom-select-backdrop', 'custom-select-sheet'])
 let modalTrapReturnFocus = null
 let modalTrapActiveId = null
 let modalTrapBackground = []
+const modalTrapStack = []
 let modalTrapObserverStarted = false
 
 /* Each modal closes through its own path on Escape. Force-announcements
@@ -1478,6 +1485,7 @@ const MODAL_ESCAPE_CLOSERS = {
   'modal-feedback': () => closeFeedbackModal(),
   'modal-feedback-success': () => closeFeedbackSuccess(),
   'modal-workspace': () => closeWorkspaceModal(),
+  'modal-workspace-admin': () => closeWorkspaceAdminModal(),
   'modal-rename': () => closeRenameSession(),
   'modal-goal': () => { $('modal-goal').classList.add('hidden') },
   'modal-stats': () => { $('modal-stats').classList.add('hidden') },
@@ -1496,23 +1504,40 @@ function modalFocusableElements(container) {
     .filter(element => typeof element.getClientRects !== 'function' || element.getClientRects().length)
 }
 
-function trappedModal() {
-  /* The actively trapped modal is the top one when dialogs stack; the
-   * static id-list order would route Tab/Escape into a modal underneath. */
-  const active = modalTrapActiveId ? $(modalTrapActiveId) : null
-  if (active && !active.classList?.contains?.('hidden')) return active
-  return MODAL_TRAP_IDS.map(id => $(id)).find(modal => modal && !modal.classList?.contains?.('hidden')) || null
+function trapModalVisible(modal) {
+  return !!modal && modal.isConnected !== false && !modal.classList?.contains?.('hidden')
 }
 
-function trapModalFocus(modal, trigger = null) {
-  if (!modal) return
-  /* Switching traps (stacked modals, observer + explicit call) keeps the
-   * original return element instead of capturing focus inside the old modal. */
-  const previousReturnFocus = modalTrapReturnFocus
-  releaseModalFocus({ restoreFocus: false })
-  modalTrapReturnFocus = trigger || previousReturnFocus || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null)
-  modalTrapActiveId = modal.id || null
+function modalTrapEntryIndex(modal) {
+  return modalTrapStack.findIndex(entry => entry.modal === modal || (modal?.id && entry.modal?.id === modal.id))
+}
+
+function syncModalTrapMirrors() {
+  const top = modalTrapStack[modalTrapStack.length - 1]
+  modalTrapActiveId = top?.modal?.id || null
+  modalTrapReturnFocus = top?.returnFocus || null
+}
+
+function focusTrapElement(element) {
+  if (element && typeof element.focus === 'function') { try { element.focus({ preventScroll: true }) } catch {} }
+}
+
+function restoreModalTrapBackground() {
+  for (const record of modalTrapBackground) {
+    const el = record.el
+    try {
+      if (record.inert !== undefined) el.inert = record.inert
+      else if (record.ariaHidden == null && typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+      else if (record.ariaHidden != null && typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', record.ariaHidden)
+    } catch {}
+  }
   modalTrapBackground = []
+}
+
+function applyModalTrapBackground(modal) {
+  /* Restore first so every snapshot records the pre-trap state, then inert
+   * everything except the trapped modal (modals underneath stay inert). */
+  restoreModalTrapBackground()
   const background = document.body?.children ? [...document.body.children] : []
   for (const el of background) {
     if (!el || el === modal || MODAL_TRAP_EXEMPT_IDS.has(el.id)) continue
@@ -1526,28 +1551,75 @@ function trapModalFocus(modal, trigger = null) {
       else if (typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', 'true')
     } catch {}
   }
-  const targets = modalFocusableElements(modal)
-  const first = targets[0] || modal
-  if (typeof first.focus === 'function') { try { first.focus({ preventScroll: true }) } catch {} }
+}
+
+function trappedModal() {
+  /* Stack order only: the topmost visible entry is the trapped modal.
+   * Every .modal reaches the stack (observer sync, childList attach, or
+   * an explicit trap at open), so no static list scan is needed - and a
+   * scan would route Tab/Escape into a visible-but-untrapped modal
+   * underneath the real top (C3-07). */
+  for (let index = modalTrapStack.length - 1; index >= 0; index -= 1) {
+    const modal = modalTrapStack[index].modal
+    if (trapModalVisible(modal)) return modal
+  }
+  return null
+}
+
+function trapModalFocus(modal, trigger = null) {
+  if (!modal) return
+  const existingIndex = modalTrapEntryIndex(modal)
+  if (existingIndex >= 0 && existingIndex === modalTrapStack.length - 1) {
+    /* Already the top trap (explicit open + observer drive): keep the
+     * original return element and the focus already placed inside. */
+    syncModalTrapMirrors()
+    return
+  }
+  let entry
+  if (existingIndex >= 0) {
+    /* Re-opened while buried underneath: promote to the top, preserving
+     * the entry's original return element. */
+    entry = modalTrapStack.splice(existingIndex, 1)[0]
+    if (trigger) entry.returnFocus = trigger
+  } else {
+    let returnFocus = trigger || null
+    if (!returnFocus) {
+      const active = document.activeElement
+      const inside = active && typeof modal.contains === 'function' ? modal.contains(active) : false
+      if (active && active !== document.body && !inside) returnFocus = active
+    }
+    if (!returnFocus && modalTrapStack.length) returnFocus = modalTrapStack[modalTrapStack.length - 1].returnFocus
+    entry = { modal, returnFocus }
+  }
+  modalTrapStack.push(entry)
+  syncModalTrapMirrors()
+  applyModalTrapBackground(modal)
+  focusTrapElement(modalFocusableElements(modal)[0] || modal)
 }
 
 function releaseModalFocus({ restoreFocus = true } = {}) {
-  const hadTrap = !!modalTrapActiveId || modalTrapBackground.length > 0
-  for (const record of modalTrapBackground) {
-    const el = record.el
-    try {
-      if (record.inert !== undefined) el.inert = record.inert
-      else if (record.ariaHidden == null && typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
-      else if (record.ariaHidden != null && typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', record.ariaHidden)
-    } catch {}
+  const hadTrap = modalTrapStack.length > 0 || modalTrapBackground.length > 0
+  const entry = modalTrapStack.pop() || null
+  /* Entries already hidden (bulk-hide reset paths, class closes the
+   * observer has not processed yet) must not resurrect a trap. */
+  while (modalTrapStack.length && !trapModalVisible(modalTrapStack[modalTrapStack.length - 1].modal)) modalTrapStack.pop()
+  syncModalTrapMirrors()
+  if (modalTrapStack.length) {
+    const top = modalTrapStack[modalTrapStack.length - 1]
+    applyModalTrapBackground(top.modal)
+    const returned = restoreFocus && entry?.returnFocus && typeof top.modal.contains === 'function' && top.modal.contains(entry.returnFocus)
+      ? entry.returnFocus : null
+    focusTrapElement(returned || modalFocusableElements(top.modal)[0] || top.modal)
+  } else {
+    restoreModalTrapBackground()
+    if (restoreFocus) focusTrapElement(entry?.returnFocus)
   }
-  modalTrapBackground = []
-  const target = modalTrapReturnFocus
-  modalTrapReturnFocus = null
-  modalTrapActiveId = null
-  if (restoreFocus && target && typeof target.focus === 'function') { try { target.focus({ preventScroll: true }) } catch {} }
   return hadTrap
 }
+
+/* Page-level seam for separately loaded scripts whose modals are created
+ * at runtime (lan-discovery.js): every consumer guards its absence. */
+if (typeof window !== 'undefined' && window) window.DshModalTrap = { trap: trapModalFocus, release: releaseModalFocus }
 
 function trapTabInContainer(event, container) {
   const targets = modalFocusableElements(container)
@@ -1568,6 +1640,10 @@ function keepTrappedModalFocus(event) {
     if (event.key === 'Tab') trapTabInContainer(event, $('custom-select-sheet'))
     return
   }
+  /* A modal that already handled the key itself (LAN discovery closes on
+   * its own Escape and preventDefaults) must not cascade into the modal
+   * underneath once its trap entry is released. */
+  if (event.defaultPrevented) return
   const modal = trappedModal()
   if (!modal) return
   if (event.key === 'Escape') {
@@ -1582,8 +1658,9 @@ function keepTrappedModalFocus(event) {
 function syncModalTrap(modal) {
   if (!modal || !modal.id || typeof modal.classList?.contains !== 'function') return
   const visible = !modal.classList.contains('hidden')
+  const entryIndex = modalTrapEntryIndex(modal)
   if (visible) {
-    if (modalTrapActiveId === modal.id) return
+    if (entryIndex >= 0 && entryIndex === modalTrapStack.length - 1) return
     /* The group drawer can host the new-session card outside the modal
      * element; the drawer trap owns focus in that mounting. */
     if (modal.id === 'modal-new-session') {
@@ -1593,12 +1670,38 @@ function syncModalTrap(modal) {
     trapModalFocus(modal)
     return
   }
-  if (modalTrapActiveId !== modal.id) return
-  const returnFocus = modalTrapReturnFocus
-  releaseModalFocus({ restoreFocus: false })
-  const behind = trappedModal()
-  if (behind && behind !== modal) trapModalFocus(behind, returnFocus)
-  else if (returnFocus && typeof returnFocus.focus === 'function') { try { returnFocus.focus({ preventScroll: true }) } catch {} }
+  if (entryIndex < 0) return
+  if (entryIndex === modalTrapStack.length - 1) {
+    const returnFocus = modalTrapStack[entryIndex].returnFocus
+    releaseModalFocus({ restoreFocus: false })
+    /* Final close (nothing underneath) returns focus even though the
+     * internal release suppressed it to re-trap a modal underneath. */
+    if (!modalTrapStack.length) focusTrapElement(returnFocus)
+    return
+  }
+  /* A buried modal hid while a top modal stayed open: drop its entry
+   * silently and keep the top trap (and its inert background) intact. */
+  modalTrapStack.splice(entryIndex, 1)
+  syncModalTrapMirrors()
+  const top = modalTrapStack[modalTrapStack.length - 1]
+  if (top) applyModalTrapBackground(top.modal)
+}
+
+function collectModalRoots(node) {
+  if (!node || node.nodeType !== 1) return []
+  if (typeof node.classList?.contains === 'function' && node.classList.contains('modal')) return [node]
+  if (typeof node.querySelectorAll !== 'function') return []
+  try { return [...node.querySelectorAll('.modal')] } catch { return [] }
+}
+
+function handleRemovedTrappedModal(modal) {
+  const entryIndex = modalTrapEntryIndex(modal)
+  if (entryIndex < 0) return
+  if (entryIndex === modalTrapStack.length - 1) { releaseModalFocus({ restoreFocus: true }); return }
+  modalTrapStack.splice(entryIndex, 1)
+  syncModalTrapMirrors()
+  const top = modalTrapStack[modalTrapStack.length - 1]
+  if (top) applyModalTrapBackground(top.modal)
 }
 
 function initModalTrapObserver() {
@@ -1607,10 +1710,25 @@ function initModalTrapObserver() {
   const observer = new MutationObserver(records => {
     for (const record of records) {
       if (record.type === 'attributes' && record.attributeName === 'class') syncModalTrap(record.target)
+      else if (record.type === 'childList') {
+        /* Modals created at runtime (workspace-admin, LAN discovery) are
+         * appended after init: attach them when they appear. Removal of a
+         * trapped modal (LAN close removes its node) releases its entry. */
+        for (const node of record.addedNodes || []) {
+          for (const modal of collectModalRoots(node)) {
+            observer.observe(modal, { attributes: true, attributeFilter: ['class'] })
+            syncModalTrap(modal)
+          }
+        }
+        for (const node of record.removedNodes || []) {
+          for (const modal of collectModalRoots(node)) handleRemovedTrappedModal(modal)
+        }
+      }
     }
   })
   const modals = [...document.querySelectorAll('.modal')]
   for (const modal of modals) observer.observe(modal, { attributes: true, attributeFilter: ['class'] })
+  if (document.body) observer.observe(document.body, { childList: true, subtree: true })
   for (const modal of modals) syncModalTrap(modal)
 }
 
@@ -3127,7 +3245,7 @@ function renderNeedsInputSection(items) {
   if (!pending.length) return ''
   return `<div class="home-needs-input" data-needs-input-section>
     <div class="session-group-label home-needs-input-label"><span class="session-group-icon" aria-hidden="true">●</span><span class="session-group-name">${esc(t('home.needsInput'))}</span></div>
-    ${pending.map(s => `<button class="wb-session home-needs-input-row" type="button" data-needs-input-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
+    ${pending.map(s => `<button class="wb-session home-needs-input-row" type="button" data-needs-input-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
   </div>`
 }
 // C1-01/C1-03: home state sections from signals the client already holds —
@@ -5239,6 +5357,11 @@ function initSessionManagementUi() {
   updateBcControlLabels()
 }
 
+function closeWorkspaceAdminModal() {
+  $('modal-workspace-admin')?.classList.add('hidden')
+  releaseModalFocus()
+}
+
 function ensureWorkspaceAdminModal() {
   let modal = $('modal-workspace-admin')
   if (modal) return modal
@@ -5250,9 +5373,8 @@ function ensureWorkspaceAdminModal() {
   modal.setAttribute('aria-labelledby', 'workspace-admin-title')
   modal.innerHTML = `<div class="modal-card"><div id="workspace-admin-title" class="modal-title"></div><div class="modal-body" id="workspace-admin-host"></div><div class="modal-actions"><button type="button" class="btn subtle" data-workspace-admin-close></button></div></div>`
   document.body.append(modal)
-  const close = () => modal.classList.add('hidden')
   modal.addEventListener('click', event => {
-    if (event.target === modal || event.target.closest('[data-workspace-admin-close]')) close()
+    if (event.target === modal || event.target.closest('[data-workspace-admin-close]')) closeWorkspaceAdminModal()
   })
   modal.querySelector('[data-workspace-admin-close]').textContent = t('modal.close')
   modal.querySelector('#workspace-admin-title').textContent = t('workspace.manage')
@@ -5272,6 +5394,7 @@ function openWorkspaceAdmin() {
   modal.querySelector('#workspace-admin-title').textContent = t('workspace.manage')
   modal.querySelector('[data-workspace-admin-close]').textContent = t('modal.close')
   modal.classList.remove('hidden')
+  trapModalFocus(modal)
 }
 
 function refreshSessionAdminActions() {

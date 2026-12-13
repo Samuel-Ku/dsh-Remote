@@ -1514,7 +1514,7 @@ function renderServers() {
       <div class="srv-group-head">
         <button class="srv-group-name" data-group-name="${esc(g)}"><span class="srv-group-label">${g === state.activeGroup ? '▾' : '▸'} ${esc(g)}</span><span class="srv-group-count">${list.length}</span></button>
         ${mixedToken ? `<button class="srv-group-sync mini-btn" data-sync-group="${esc(g)}" title="${I18N.lang === 'en' ? 'This group has mixed tokens; use the current connection token for all addresses' : '本组地址令牌不一致，点击用当前连接令牌统一'}">${I18N.lang === 'en' ? 'Sync token' : '统一令牌'}</button>` : ''}
-        <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" title="${t('groups.speedTest')}">⚡</button>
+        <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" title="${t('groups.speedTest')}" aria-label="${esc(t('groups.speedTest'))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg></button>
         <label class="switch small" title="${t('groups.autoSelect')}">
           <input type="checkbox" data-auto-group="${esc(g)}" ${auto ? 'checked' : ''}>
           <span class="slider"></span>
@@ -3066,6 +3066,7 @@ function renderHomeStateSections(items) {
 function sessionStatusParts(s) {
   const parts = []
   if (!s) return parts
+  if ((state.wbPinned || []).includes(s.sessionId)) parts.push(t('sessions.pinned'))
   if (s.running) parts.push(t('sessions.running'))
   if (sessionNeedsInput(s)) parts.push(t('sessions.statusPending'))
   const queueN = (state.queues?.[s.sessionId] || []).filter(i => i.placement === 'queued').length
@@ -3145,6 +3146,7 @@ function renderSessions() {
       const queueBadge = queueN ? `<span class="sc-badge">${esc(t('sessions.queueBadge', { n: queueN }))}</span>` : ''
       const pendingBadge = pending ? `<span class="sc-badge pending">${esc(t('sessions.statusPending'))}</span>` : ''
       const errorBadge = s.error ? `<span class="sc-badge error">${esc(state.runtimeErrors?.has?.(s.sessionId) ? t('sessions.statusFailed') : t('sessions.statusInterrupted'))}</span>` : ''
+      const pinnedBadge = isPinned ? `<span class="sc-badge pinned">${esc(t('sessions.pinned'))}</span>` : ''
       const archiveButton = archivedSet.has(s.sessionId)
         ? `<button type="button" class="sc-archive-btn" data-unarchive-session="${esc(s.sessionId)}">${esc(t('session.unarchive'))}</button>`
         : `<button type="button" class="sc-archive-btn" data-archive-session="${esc(s.sessionId)}">${esc(t('session.archive'))}</button>`
@@ -3152,15 +3154,15 @@ function renderSessions() {
       // real <button> and the archive action is its sibling, never nested.
       return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}">
         <button type="button" class="session-card ${state.current === s.sessionId ? 'current' : ''}" data-session-open="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}">
-        <span class="sc-title">${isPinned ? '<span class="sc-pin" aria-label="' + esc(t('sessions.pinned')) + '">📌</span> ' : ''}${esc(title)}</span>
+        <span class="sc-title">${esc(title)}</span>
         <span class="sc-meta">
           <span class="sc-workspace" title="${esc(workspace)}">${esc(workspaceTitle)}</span>
           <span>${fmtTime(sessionSortTime(s))}</span>
         </span>
-        ${dots.length || badge || queueBadge || pendingBadge || errorBadge ? `<span class="sc-status">
+        ${dots.length || badge || queueBadge || pendingBadge || errorBadge || pinnedBadge ? `<span class="sc-status">
           ${dots.length ? `<span class="sc-dot ${dots.join(' ')}"></span>` : ''}
           ${s.running ? '<span>' + t('sessions.running') + '</span>' : ''}
-          ${pendingBadge}${errorBadge}${badge}${queueBadge}
+          ${pinnedBadge}${pendingBadge}${errorBadge}${badge}${queueBadge}
         </span>` : ''}
         <span class="sc-arrow" aria-hidden="true">›</span>
         </button>
@@ -3472,7 +3474,7 @@ function renderSessionSub() {
   const workspace = s.cwd || ''
   const name = workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || workspace
   const shown = workspaceShortPath(workspace) || name
-  $('session-sub').textContent = '📁 ' + (shown || t('session.noWorkspace')) + '  ›'
+  $('session-sub').textContent = (shown || t('session.noWorkspace')) + '  ›'
   $('session-sub').title = workspace || t('session.noWorkspace')
   updateComposerPills()
 }
@@ -4045,16 +4047,16 @@ function eventHtml(entry, ctx = {}) {
   } else if (type === 'tool/call') {
     const name = data.name || data.toolName || t('tool.default')
     const step = (data.turn != null ? ` · turn ${data.turn}` : '') + (data.step != null ? `.${data.step}` : '')
-    inner = `<details class="tool" data-seq="${seq}"><summary>🔧 ${esc(name)}<span class="tool-meta-inline">${esc(step)}</span></summary><pre>${esc(safeJson(data.arguments ?? data.args ?? data.input ?? data))}</pre></details>`
+    inner = `<details class="tool" data-seq="${seq}"><summary>${esc(name)}<span class="tool-meta-inline">${esc(step)}</span></summary><pre>${esc(safeJson(data.arguments ?? data.args ?? data.input ?? data))}</pre></details>`
   } else if (type === 'tool/result') {
     const callId = data.callId || data.message?.source?.callId
     const name = (callId && ctx.toolNames?.get(callId)) || t('tool.result')
     const err = data.error || data.ok === false
-    inner = `<details class="tool result ${err ? 'error' : ''}" data-seq="${seq}"><summary>📦 ${esc(name)}<span class="tool-meta-inline">${t('tool.result')}</span></summary><pre>${esc(truncate(safeJson(data.result ?? data.output ?? data.message ?? data), 4000))}</pre></details>`
+    inner = `<details class="tool result ${err ? 'error' : ''}" data-seq="${seq}"><summary>${esc(name)}<span class="tool-meta-inline">${t('tool.result')}</span></summary><pre>${esc(truncate(safeJson(data.result ?? data.output ?? data.message ?? data), 4000))}</pre></details>`
   } else if (type === 'approval/asked') {
     const record = state.approvalRecords?.get(data.id)
     inner = record && window.DshApprovalRecords?.lineHtml(record, t)
-      || `<div class="approval-event">🔐 ${esc(data.toolName || t('tool.default'))}</div>`
+      || `<div class="approval-event">${esc(data.toolName || t('tool.default'))}</div>`
   } else if (type === 'agent/status') {
     const running = !!data.running
     inner = `<div class="event" data-seq="${seq}">${running ? t('event.taskStart') : t('event.taskEnd')}</div>`
@@ -4078,7 +4080,7 @@ function blockHtml(b,index=0,context={}) {
   }
   switch (b.type) {
     case 'text': return window.DshActivity.hasVisibleText(b.text) ? `<div class="md">${window.mdToHtml ? window.mdToHtml(b.text ?? '', { fileLinks: true, imageLabel: t('block.image'), copyCode: true, copyScope: window.DshChatCopy?.scope(state.history), copyCodeLabel: window.I18N?.lang === 'en' ? 'Copy code' : '复制代码' }) : esc(b.text ?? '')}</div>` : ''
-    case 'file': if (typeof window !== 'undefined' && window.DshChatFiles) return window.DshChatFiles.render(b); return `<div class="tool">📎 ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
+    case 'file': if (typeof window !== 'undefined' && window.DshChatFiles) return window.DshChatFiles.render(b); return `<div class="tool"><svg class="file-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg> ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
     case 'image': {
       if (b.attachment && window.DshImagePreview) return window.DshImagePreview.attachmentHtml(b.attachment, t('block.image'), state.current)
     const alt = b.name || b.filename || t('block.image')
@@ -4089,9 +4091,9 @@ function blockHtml(b,index=0,context={}) {
       return `<details class="tool"><summary>${t('block.thinking')}</summary><div class="tool-text">${esc(truncate(String(b.text ?? b.content ?? safeJson(b)), 6000))}</div></details>`
     case 'code': return window.DshChatCopy?.code(b.content ?? b.code ?? '', b.language || b.lang || '', { scope: window.DshChatCopy?.scope(state.history) }) || `<pre>${esc(b.content ?? b.code ?? '')}</pre>`
     case 'tool-call':
-      return `<details class="tool"><summary>🔧 ${esc(b.name || b.toolName || t('block.toolCall'))}</summary><pre>${esc(truncate(safeJson(b.arguments ?? b), 4000))}</pre></details>`
+      return `<details class="tool"><summary>${esc(b.name || b.toolName || t('block.toolCall'))}</summary><pre>${esc(truncate(safeJson(b.arguments ?? b), 4000))}</pre></details>`
     case 'tool-result':
-      return `<details class="tool result"><summary>📦 ${esc(b.name || b.toolName || t('block.toolResult'))}</summary><pre>${esc(truncate(safeJson(b.content ?? b), 4000))}</pre></details>`
+      return `<details class="tool result"><summary>${esc(b.name || b.toolName || t('block.toolResult'))}</summary><pre>${esc(truncate(safeJson(b.content ?? b), 4000))}</pre></details>`
     default: return `<details class="tool"><summary>${esc(t('block.unknown', { type: b.type || '?' }))}</summary><pre>${esc(truncate(safeJson(b), 2000))}</pre></details>`
   }
 }
@@ -5992,7 +5994,7 @@ function renderPending() {
       const dangerLabel = approvalDangerLabel(a)
       return `<div class="pending-card approval" data-approval="${esc(a.approvalId)}">
         <div class="pc-title">${esc(t('pending.approvalTitle', { tool: a.toolName || t('tool.default') }))}</div>
-        <div class="pc-desc">${esc(approvalDetail(a))}</div>${expiry ? `<div class="pc-expiry deck-expiry">${esc(expiry)}</div>` : ''}${dangerLabel ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
+        <div class="pc-desc">${esc(approvalDetail(a))}</div>${expiry ? `<div class="pc-expiry deck-expiry">${esc(expiry)}</div>` : ''}${dangerLabel ? `<div class="deck-review-warn" role="alert">${esc(t('pending.dangerWarn'))}</div>` : ''}
         <div class="pc-session">${esc(title)}</div>
         <div class="goal-actions"><button class="mini-btn${dangerLabel ? ' deck-decision-danger' : ''}" data-approve="1"${dangerLabel ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(dangerLabel)}"` : ''}>${t('pending.allow')}</button><button class="mini-btn" data-approve="0">${t('pending.reject')}</button></div>
       </div>`
@@ -6000,7 +6002,7 @@ function renderPending() {
     const q = it.q
     const title = titleOf(state.byId.get(q.sessionId))
     return `<div class="pending-card question" data-question="${esc(q.rpcId)}">
-      <div class="pc-title">❓ ${esc(q.questions?.[0]?.question || t('notify.questionTitle'))}</div>
+      <div class="pc-title">${esc(q.questions?.[0]?.question || t('notify.questionTitle'))}</div>
       <div class="pc-desc">${q.questions?.length > 1 ? t('pending.questionCount', { n: q.questions.length }) : ''}</div>
       <div class="pc-session">${esc(title)}</div>
       <div class="goal-actions"><button class="mini-btn" data-answer="1">${t('pending.answer')}</button></div>
@@ -6073,11 +6075,11 @@ function renderSessionPending() {
   box.innerHTML = `<div class="session-pending-head"><span>${esc(t('overview.attention'))}</span><span>${esc(t('pending.count', { n: items.length }))}</span></div><div class="session-pending-list">${items.map(({ kind, item }) => {
     if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, approvalDetail(item)) || `
       <div class="pc-title">${esc(item.toolName || t('tool.default'))}</div>
-      <div class="pc-desc">${esc(approvalDetail(item))}</div>${approvalExpiryText(item) ? `<div class="pc-expiry deck-expiry">${esc(approvalExpiryText(item))}</div>` : ''}${approvalDangerLabel(item) ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
+      <div class="pc-desc">${esc(approvalDetail(item))}</div>${approvalExpiryText(item) ? `<div class="pc-expiry deck-expiry">${esc(approvalExpiryText(item))}</div>` : ''}${approvalDangerLabel(item) ? `<div class="deck-review-warn" role="alert">${esc(t('pending.dangerWarn'))}</div>` : ''}
       <div class="goal-actions"><button type="button" class="mini-btn${approvalDangerLabel(item) ? ' deck-decision-danger' : ''}" data-session-approve="1"${approvalDangerLabel(item) ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(approvalDangerLabel(item))}"` : ''}>${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
     `}</article>`
     return `<button type="button" class="pending-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
-      <span class="question-card-head"><span class="pc-title">❓ ${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
+      <span class="question-card-head"><span class="pc-title">${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
       <span class="question-summary">${esc(questionSummary(item))}</span>
     </button>`
   }).join('')}</div>`

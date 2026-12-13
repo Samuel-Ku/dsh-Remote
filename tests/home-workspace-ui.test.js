@@ -125,6 +125,7 @@ test('HOME: New button in a workspace group header opens the create modal prefil
     captureConnection: () => ({ valid: () => true }),
     showView: () => {},
     prepareNewSessionForm: async (workspaceId) => { preferred.push(workspaceId); return true },
+    trapModalFocus: () => {}, // C1-10: focus trap engages on modal open
     $: () => ({ classList: { remove: () => { modalShown = true } } }),
   })
   vm.runInContext(

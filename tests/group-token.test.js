@@ -56,6 +56,7 @@ test('changing the current token updates every address in its group', () => {
     },
     LS: { set() {} },
     saveServers() {},
+    updateConnectHero() {}, // C1-09: hero visibility refresh on token change
   })
   vm.runInContext(extract('function groupServers(', 'function setCurrentAccessToken(') +
     '\n' + extract('function setCurrentAccessToken(', '/** 旧结构迁移'), context)

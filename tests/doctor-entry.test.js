@@ -93,7 +93,7 @@ test('blocked handoff storage reports failure instead of navigating to an unauth
 test('mobile bootstrap adopts the explicit diagnosis connection before choosing its initial view',async()=>{
  const f=handoffFixture();await f.options.openSession('new')
  Object.assign(f.c.location,{search:'?sessionId=new',pathname:'/'})
- Object.assign(f.c,{state:f.state,doctorSessionHandoff:false,LS:{get:()=>'',set(){}},loadServers(){},newServerId:()=> 'mobile-server',saveServers(){},$:()=>({}),t:key=>key})
+ Object.assign(f.c,{state:f.state,doctorSessionHandoff:false,LS:{get:()=>'',set(){}},loadServers(){},newServerId:()=> 'mobile-server',saveServers(){},updateConnectHero(){},$:()=>({}),t:key=>key})
  const source=read('public/app.js'),start=source.indexOf('function initToken()')
  vm.runInContext(source.slice(start,source.indexOf('let dshControlPollPromise',start)),f.c)
  f.c.initToken()

@@ -184,7 +184,10 @@ function fakeHost({ theme = 'fish', empty = true, emptyVisible = true, reduced =
   }
 }
 
-const blankTarget = () => fakeNode('div', ['history'], fakeNode('div', ['history-wrap']))
+/* C1-18: a triggering blank click must land inside the empty area itself
+ * (.history-empty in its ancestor chain), not just on a page showing one. */
+const blankTarget = () => fakeNode('div', ['history-empty-text'], fakeNode('div', ['history-empty'], fakeNode('div', ['history'], fakeNode('div', ['history-wrap']))))
+const outsideEmptyTarget = () => fakeNode('div', ['stat-strip'], fakeNode('div', ['history-wrap']))
 
 test('init: blank click in an empty fish state creates the whale once and plays; repeat click while playing is ignored', () => {
   const host = fakeHost()
@@ -224,6 +227,7 @@ test('init: blank click in an empty fish state creates the whale once and plays;
 
 test('init: control clicks, non-fish themes, non-empty states and reduced motion never create the whale', () => {
   const scenarios = [
+    { host: fakeHost(), target: outsideEmptyTarget() },
     { host: fakeHost(), target: fakeNode('span', [], fakeNode('button', [])) },
     { host: fakeHost(), target: fakeNode('div', ['composer'], fakeNode('div', [])) },
     { host: fakeHost({ theme: 'dark' }), target: blankTarget() },

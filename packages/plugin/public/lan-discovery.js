@@ -90,6 +90,9 @@
         input.value = ''; busy = true; clearTimeout(timer); tick()
       })
       modal.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); close() } })
+      /* C5-02: backdrop click closes like the other modals; the target
+       * check keeps clicks inside the card from closing. */
+      modal.addEventListener('click', event => { if (event.target === modal) close() })
       document.body.append(modal)
       if (typeof root.DshModalTrap?.trap === 'function') root.DshModalTrap.trap(modal, button)
       modal.querySelector('[data-lan-search]').focus(); search()

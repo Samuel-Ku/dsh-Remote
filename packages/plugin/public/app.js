@@ -2882,6 +2882,9 @@ function restoreComposerDraft(sessionId) {
 async function openSession(id) {
   globalThis.DshDiagnostics?.record('session.open',{phase:'start',sessionId:id,server:state.server})
   if (state.current && state.current !== id) {
+    // Cancel any active dictation first so interim text can neither leak
+    // into the next session nor be stashed as this session's draft.
+    if (typeof cancelActiveDictation === 'function') cancelActiveDictation()
     if (typeof stashComposerDraft === 'function') stashComposerDraft(state.current)
     // Attachments belong to the conversation that added them, never to the next one.
     if (typeof clearComposerImages === 'function') clearComposerImages()
@@ -4111,6 +4114,7 @@ async function sendSessionText(text) {
 }
 
 let composerSending = false
+let dictationController = null
 let composerTools = null
 let sessionSearchController = null
 let sessionSearchMount = null
@@ -4155,11 +4159,95 @@ function renderComposerSend() {
     node.dataset.phase = feedback?.phase || 'hint'
   }
   window.DshWorkflow?.update()
+  if (typeof syncDictationButton === 'function') syncDictationButton()
 }
 function setComposerSendFeedback(context, key, phase, message = '') {
   composerSendFeedback.set(context, { key, phase, message })
   if (composerSendFeedback.size > 100) composerSendFeedback.delete(composerSendFeedback.keys().next().value)
   renderComposerSend()
+}
+
+/* ---------------- 听写（dictation） ----------------
+ * State machine lives in public/dictation.js (window.DshDictation); this is
+ * only the composer hook: #btn-mic visibility/disabled sync, error toasts,
+ * draft stash after insert. Dictated text is never auto-sent. */
+function dictationLangTag() {
+  try { return navigator.languages?.[0] || navigator.language || document.documentElement.lang || 'zh-CN' }
+  catch { return 'zh-CN' }
+}
+function dictationSupportedNow() {
+  try {
+    if (!window.DshDictation?.readDictationEnabled?.(LS)) return false
+    return dictationController ? dictationController.supported() : window.DshDictation.isSupported()
+  } catch { return false }
+}
+function syncDictationButton() {
+  const button = $('btn-mic')
+  if (!button) return
+  let phaseNow = 'idle'
+  try { phaseNow = dictationController?.state().phase || 'idle' } catch {}
+  const supported = dictationSupportedNow()
+  button.classList.toggle('hidden', !supported)
+  const listening = phaseNow === 'listening'
+  button.disabled = !supported || composerSending || phaseNow === 'processing'
+  button.classList.toggle('active', listening)
+  button.classList.toggle('recording', listening)
+  button.setAttribute('aria-pressed', String(listening))
+  const label = t(listening ? 'composer.dictateStop' : 'composer.dictate')
+  button.title = label
+  button.setAttribute('aria-label', label)
+}
+function cancelActiveDictation() {
+  try { dictationController?.cancel() } catch {}
+}
+function initComposerDictation() {
+  const button = $('btn-mic')
+  if (!button) return
+  if (!window.DshDictation?.createController) { button.classList.add('hidden'); return }
+  dictationController = window.DshDictation.createController({
+    getInput: () => $('composer-input'),
+    getLang: dictationLangTag,
+    isSending: () => composerSending,
+    getCleanupConfig: () => window.DshDictation.readCleanupConfig(LS),
+    transcribeCore: window.TranscribeCore,
+    insertAt: window.DshComposerTools?.insertAt,
+    onState: () => syncDictationButton(),
+    onInserted: () => stashComposerDraft(state.current),
+    onError: detail => {
+      if (detail === 'unsupported') toast(t('composer.dictationUnsupported'), 'err')
+      else if (detail === 'busy') toast(t('composer.dictationBusy'), 'err')
+      else toast(t('composer.dictationError', { msg: detail }), 'err')
+    }
+  })
+  // Tap toggles listen/stop; long-press cancels and restores the pre-dictation draft.
+  let pressTimer = null
+  let longPressed = false
+  button.addEventListener('pointerdown', () => {
+    longPressed = false
+    pressTimer = setTimeout(() => {
+      pressTimer = null
+      if (dictationController?.state().active) {
+        longPressed = true
+        dictationController.cancel()
+        syncDictationButton()
+        toast(t('composer.dictationCancelled'))
+      }
+    }, 600)
+  })
+  for (const name of ['pointerup', 'pointerleave', 'pointercancel']) {
+    button.addEventListener(name, () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null } })
+  }
+  button.addEventListener('click', async () => {
+    if (longPressed) { longPressed = false; return }
+    if (composerSending) return
+    if (!window.DshDictation.readDictationEnabled(LS)) { toast(t('composer.dictationUnsupported'), 'err'); return }
+    await dictationController.toggle()
+    syncDictationButton()
+  })
+  $('composer-input')?.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && dictationController?.state().active) dictationController.cancel()
+  })
+  syncDictationButton()
 }
 // No preflight or automatic retry: an ambiguous timeout may already have delivered the message.
 async function sendPrompt(payload, context) {
@@ -4264,6 +4352,7 @@ async function sendSessionContent(text, images, requestedMode = 'queue', files =
   composerSending = true
   const buttons = [$('btn-send'), $('btn-fs-send')].filter(Boolean)
   buttons.forEach(button => { button.disabled = true })
+  if (typeof syncDictationButton === 'function') syncDictationButton()
   const pendingPrompts = state.pendingPrompts, sessionActivity = state.sessionActivity
   pendingPrompts.add(sessionId)
   try {
@@ -4339,6 +4428,9 @@ async function sendMessage(requestedMode) {
     toast(t('composer.compressingImage'), 'err')
     return
   }
+  // An explicit send ends any active dictation with its pre-dictation draft
+  // restored, so a late recognition result can never write after the send.
+  if (typeof cancelActiveDictation === 'function') cancelActiveDictation()
   const input = $('composer-input')
   if (typeof window !== 'undefined') window.DshSlashSuggestions?.close()
   const originalText = input.value
@@ -9358,6 +9450,7 @@ function bindUi() {
   bindComposerSend($('btn-fs-send'))
   $('btn-plus').addEventListener('click', toggleComposerMenu)
   $('btn-image').addEventListener('click', toggleComposerImageMenu)
+  initComposerDictation()
   state.composerFiles = window.DshChatFiles?.bindComposer?.({
     button: $('btn-chat-file'), input: $('composer-file-input'), list: $('composer-files'),
     allowed: () => !!state.current && !!state.token && state.byId.get(state.current)?.origin !== 'subagent' && activeGatewayCapability('chatFileUpload') === true,

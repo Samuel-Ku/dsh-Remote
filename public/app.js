@@ -2469,7 +2469,10 @@ function orderedWorkspaceItems(items) {
 function orderedWorkspaceSessions(workspaceId, items) {
   const { value } = workbenchOrderScopeValue()
   const pinned = new Set(state.wbPinned || [])
-  const ordered = orderedItems(items, value.sessionIds?.[String(workspaceId)], item => item.sessionId)
+  const cached = value.sessionIds?.[String(workspaceId)]
+  // Without a pre-response cache the host account order (sessionIds) is the manual order.
+  const hostIds = workspaceById(workspaceId)?.sessionIds
+  const ordered = orderedItems(items, Array.isArray(cached) ? cached : hostIds, item => item.sessionId)
   // Host pinning outranks the client-side manual order in every grouped view.
   return ordered.sort((a, b) => Number(pinned.has(b.sessionId)) - Number(pinned.has(a.sessionId)))
 }
@@ -2478,19 +2481,144 @@ function saveWorkbenchOrder(mutator) {
   mutator(value)
   cacheWrite(WORKBENCH_ORDER_CACHE_KEY, store)
 }
+function sameOrderedIds(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+    && a.every((id, index) => String(id) === String(b[index]))
+}
+function sameRelativeOrder(returnedIds, targetIds) {
+  const returned = uniqueOrderedIds(returnedIds)
+  const returnedSet = new Set(returned)
+  const targetSet = new Set(uniqueOrderedIds(targetIds))
+  return sameOrderedIds(
+    returned.filter(id => targetSet.has(id)),
+    uniqueOrderedIds(targetIds).filter(id => returnedSet.has(id)),
+  )
+}
+function uniqueOrderedIds(ids) {
+  const seen = new Set()
+  return (Array.isArray(ids) ? ids : []).map(String).filter(id => {
+    if (!id || seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
+}
+// Selection-style diff: each move inserts one id before the id currently
+// occupying its target slot (DOM insertBefore semantics on the host).
+function orderMoves(currentIds, targetIds) {
+  const simulated = uniqueOrderedIds(currentIds)
+  const target = uniqueOrderedIds(targetIds).filter(id => simulated.includes(id))
+  const moves = []
+  for (let index = 0; index < target.length; index++) {
+    const id = target[index]
+    if (simulated[index] === id) continue
+    const from = simulated.indexOf(id)
+    if (from === -1) continue
+    moves.push({ id, beforeId: simulated[index] })
+    simulated.splice(from, 1)
+    simulated.splice(index, 0, id)
+  }
+  return moves
+}
+function workspaceOrderHostMoves(targetIds) {
+  const known = new Set(workspaceItems().map(w => String(w.workspaceId)))
+  const target = uniqueOrderedIds(targetIds).filter(id => known.has(id))
+  const current = orderedWorkspaceItems(workspaceItems()).map(w => String(w.workspaceId))
+  return orderMoves(current, target)
+}
+function workspaceSessionOrderHostMoves(workspaceId, targetIds) {
+  const workspace = workspaceById(workspaceId)
+  if (!workspace) return []
+  const accounted = (workspace.sessionIds || []).map(String)
+  const known = new Set(accounted)
+  const target = uniqueOrderedIds(targetIds).filter(id => known.has(id))
+  return orderMoves(accounted, target)
+}
+function dropCachedWorkspaceOrder(targetIds) {
+  const { store, value } = workbenchOrderScopeValue()
+  if (!sameOrderedIds(value.workspaceIds, targetIds)) return false
+  delete value.workspaceIds
+  cacheWrite(WORKBENCH_ORDER_CACHE_KEY, store)
+  return true
+}
+function dropCachedWorkspaceSessionOrder(workspaceId, targetIds) {
+  const { store, value } = workbenchOrderScopeValue()
+  const key = String(workspaceId)
+  if (!value.sessionIds || !sameOrderedIds(value.sessionIds[key], targetIds)) return false
+  delete value.sessionIds[key]
+  cacheWrite(WORKBENCH_ORDER_CACHE_KEY, store)
+  return true
+}
+// Serialize host order writes: a later drag's moves are computed against the
+// order displayed when it commits, which a queued earlier write establishes.
+let workspaceOrderSyncChain = Promise.resolve()
+function enqueueWorkspaceOrderSync(task) {
+  const run = workspaceOrderSyncChain.then(task, task)
+  workspaceOrderSyncChain = run.catch(() => {})
+  return run
+}
+// The local order cache is written at commit time (pre-response overlay) and
+// dropped once the host confirms; on any host failure it stays as the honest
+// per-device fallback and this never throws into the drag handler.
+function persistWorkspaceOrderToHost(moves, targetIds) {
+  return enqueueWorkspaceOrderSync(async () => {
+    try {
+      let returnedIds = null
+      for (const move of moves) {
+        const value = await rpc('workspace.insertBefore', {
+          workspaceId: move.id,
+          ...(move.beforeId ? { beforeWorkspaceId: move.beforeId } : {}),
+        })
+        if (!Array.isArray(value?.workspaceIds)) throw new Error(t('err.badResponse'))
+        returnedIds = value.workspaceIds
+      }
+      if (moves.length && !sameRelativeOrder(returnedIds, targetIds)) throw new Error(t('err.badResponse'))
+      if (moves.length) await refreshWorkbench()
+      if (dropCachedWorkspaceOrder(targetIds)) { renderWorkbench(); renderSessions() }
+    } catch {}
+  })
+}
+function persistWorkspaceSessionOrderToHost(workspaceId, moves, targetIds) {
+  return enqueueWorkspaceOrderSync(async () => {
+    try {
+      let returnedIds = null
+      for (const move of moves) {
+        const value = await rpc('workspace.insertSessionBefore', {
+          workspaceId: String(workspaceId),
+          sessionId: move.id,
+          ...(move.beforeId ? { beforeSessionId: move.beforeId } : {}),
+        })
+        if (!value?.workspace || String(value.workspace.workspaceId) !== String(workspaceId) || !Array.isArray(value.workspace.sessionIds)) {
+          throw new Error(t('err.badResponse'))
+        }
+        returnedIds = value.workspace.sessionIds
+      }
+      if (moves.length && !sameRelativeOrder(returnedIds, targetIds)) throw new Error(t('err.badResponse'))
+      if (moves.length) await refreshWorkbench()
+      if (dropCachedWorkspaceSessionOrder(workspaceId, targetIds)) { renderWorkbench(); renderSessions() }
+    } catch {}
+  })
+}
 function commitWorkspaceOrder(order) {
-  saveWorkbenchOrder(value => { value.workspaceIds = order.map(String) })
+  const targetIds = uniqueOrderedIds(order)
+  const moves = workspaceOrderHostMoves(targetIds)
+  saveWorkbenchOrder(value => { value.workspaceIds = targetIds })
   renderWorkbench()
   toast(t('wb.orderSaved'), 'ok')
+  return persistWorkspaceOrderToHost(moves, targetIds)
 }
 function commitWorkspaceSessionOrder(workspaceId, order) {
-  if (!workspaceId) return
+  if (!workspaceId) return Promise.resolve()
+  const targetIds = uniqueOrderedIds(order)
+  const moves = workspaceSessionOrderHostMoves(workspaceId, targetIds)
   saveWorkbenchOrder(value => {
     value.sessionIds ||= {}
-    value.sessionIds[String(workspaceId)] = order.map(String)
+    value.sessionIds[String(workspaceId)] = targetIds
   })
   renderWorkbench()
   toast(t('wb.orderSaved'), 'ok')
+  // Ungrouped path groups have no host account: their order stays cache-only.
+  if (!workspaceById(workspaceId)) return Promise.resolve()
+  return persistWorkspaceSessionOrderToHost(workspaceId, moves, targetIds)
 }
 function workspaceById(workspaceId) {
   return workspaceItems().find(w => w.workspaceId === workspaceId) || null
@@ -2498,14 +2626,36 @@ function workspaceById(workspaceId) {
 function workspaceOwnsSession(workspace, session) {
   if (!workspace || !session?.sessionId) return false
   if (String(session.workspaceId || '') === workspace.workspaceId) return true
-  if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.some(id => String(id) === String(session.sessionId))) return true
-  const cwdKey = wbPathKey(sessionCwd(session))
-  const workspaceKey = wbPathKey(workspace.path)
-  return !!cwdKey && !!workspaceKey && (cwdKey === workspaceKey || cwdKey.startsWith(workspaceKey.endsWith('/') ? workspaceKey : workspaceKey + '/'))
+  return Array.isArray(workspace.sessionIds) && workspace.sessionIds.some(id => String(id) === String(session.sessionId))
 }
 function workspaceForSession(session) {
   if (!session) return null
-  return workspaceItems().find(workspace => workspaceOwnsSession(workspace, session)) || null
+  const items = workspaceItems()
+  const explicitId = typeof session.workspaceId === 'string' ? session.workspaceId : ''
+  if (explicitId) {
+    const explicit = items.find(w => w.workspaceId === explicitId)
+    if (explicit) return explicit
+  }
+  if (!session.sessionId) return null
+  const claimants = items.filter(w => Array.isArray(w.sessionIds) && w.sessionIds.some(id => String(id) === String(session.sessionId)))
+  if (!claimants.length) return null
+  if (claimants.length === 1) return claimants[0]
+  // Duplicate claims can only arise from stale snapshots of nested
+  // registrations: the longest registered ancestor path of the session
+  // working directory wins, never the first claimant in list order. The
+  // directory path only breaks ties between registry claimants — it never
+  // grants membership on its own.
+  const sessionPath = wbPathKey(sessionCwd(session))
+  let best = claimants[0]
+  let bestScore = -1
+  for (const claimant of claimants) {
+    const ancestorPath = wbPathKey(claimant.path)
+    if (!ancestorPath) continue
+    const inside = !!sessionPath && (sessionPath === ancestorPath || sessionPath.startsWith(ancestorPath.endsWith('/') ? ancestorPath : ancestorPath + '/'))
+    const score = inside ? ancestorPath.length : 0
+    if (score > bestScore) { best = claimant; bestScore = score }
+  }
+  return best
 }
 function workspaceName(workspace) {
   return String(workspace?.title || wbBaseName(workspace?.path) || workspace?.path || '').trim()
@@ -2722,23 +2872,42 @@ function sessionWorkspaceOrderKey(s) {
   return String(workspace?.workspaceId || 'path:' + (sessionWorkspaceLabel(s) || WORKSPACE_UNGROUPED))
 }
 function commitWorkspaceGroupOrder(order) {
-  saveWorkbenchOrder(value => { value.workspaceIds = order.map(String) })
+  const targetIds = uniqueOrderedIds(order)
+  const moves = workspaceOrderHostMoves(targetIds)
+  saveWorkbenchOrder(value => { value.workspaceIds = targetIds })
   renderSessions()
   renderWorkbench()
   toast(t('wb.orderSaved'), 'ok')
+  return persistWorkspaceOrderToHost(moves, targetIds)
 }
 function sortedSessions() {
   const items = topLevelSessions()
   const pinned = new Set(state.wbPinned || [])
   const pinRank = session => pinned.has(session.sessionId) ? 0 : 1
   if (state.sessionSort === 'workspace') {
+    // Group order follows the host workspace order (workspaceItems() with
+    // only the pre-response cache overlay), never the session cwd string.
+    // Sessions without a registered workspace sort after all groups.
+    const hostRank = new Map(orderedWorkspaceItems(workspaceItems()).map((w, index) => [w.workspaceId, index]))
+    const ungroupedRank = hostRank.size
+    const rankOf = new Map(items.map(session => {
+      const workspace = workspaceForSession(session)
+      return [session, {
+        rank: workspace ? (hostRank.get(workspace.workspaceId) ?? ungroupedRank) : ungroupedRank + 1,
+        grouped: !!workspace,
+      }]
+    }))
     return items.sort((a, b) => {
       const byPin = pinRank(a) - pinRank(b)
       if (byPin) return byPin
-      const aw = sessionCwd(a) || '\uffff'
-      const bw = sessionCwd(b) || '\uffff'
-      const byWorkspace = aw.localeCompare(bw, undefined, { numeric: true, sensitivity: 'base' })
-      return byWorkspace || (sessionSortTime(b) - sessionSortTime(a))
+      const ka = rankOf.get(a)
+      const kb = rankOf.get(b)
+      if (ka.rank !== kb.rank) return ka.rank - kb.rank
+      if (!ka.grouped && !kb.grouped) {
+        const byPath = (sessionCwd(a) || '\uffff').localeCompare(sessionCwd(b) || '\uffff', undefined, { numeric: true, sensitivity: 'base' })
+        if (byPath) return byPath
+      }
+      return sessionSortTime(b) - sessionSortTime(a)
     })
   }
   return items.sort((a, b) => pinRank(a) - pinRank(b) || sessionSortTime(b) - sessionSortTime(a))

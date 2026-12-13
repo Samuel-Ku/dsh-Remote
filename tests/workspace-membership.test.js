@@ -28,10 +28,11 @@ function owns(workspace, session) {
   return context.answer
 }
 
-test('会话工作区归属兼容 DSH 成员列表、显式 workspaceId 和子目录 cwd', () => {
+test('会话工作区归属只认 DSH 注册表：成员列表与显式 workspaceId，cwd 不授予归属', () => {
   const workspace = { workspaceId: 'ws-1', path: '/projects/alpha', sessionIds: ['member-session'] }
   assert.equal(owns(workspace, { sessionId: 'member-session', cwd: '/elsewhere' }), true)
   assert.equal(owns(workspace, { sessionId: 'explicit-session', workspaceId: 'ws-1', cwd: '/elsewhere' }), true)
-  assert.equal(owns(workspace, { sessionId: 'nested-session', cwd: '/projects/alpha/packages/mobile' }), true)
+  assert.equal(owns(workspace, { sessionId: 'nested-session', cwd: '/projects/alpha/packages/mobile' }), false)
   assert.equal(owns(workspace, { sessionId: 'sibling-session', cwd: '/projects/alpha-copy' }), false)
+  assert.equal(owns(workspace, { sessionId: 'cwd-less-session' }), false)
 })

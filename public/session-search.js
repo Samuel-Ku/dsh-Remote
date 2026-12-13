@@ -856,6 +856,13 @@
         workspaceMarkup = renderWorkspaceOptions(state)
         const select = element.querySelector?.('[data-dr-search-workspace]')
         if (select) options.enhanceWorkspaceSelect?.(select)
+        /* A second mount of the same controller (drawer + home, C1-02) must
+         * not duplicate the workspace select id/label pair. */
+        if (options.idSuffix) {
+          const suffix = String(options.idSuffix)
+          element.querySelectorAll?.('[id="session-search-workspace"]').forEach(el => { el.id = 'session-search-workspace' + suffix })
+          element.querySelectorAll?.('label[for="session-search-workspace"]').forEach(el => el.setAttribute('for', 'session-search-workspace' + suffix))
+        }
         return
       }
       // Keep the form attached while results arrive, including when a workspace

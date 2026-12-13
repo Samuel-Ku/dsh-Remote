@@ -131,8 +131,12 @@
 .mobile-ui #view-home .section-actions :is(select,.custom-select-trigger) { min-height:44px; }
 .mobile-ui #view-home #session-sort { max-width:none; }
 .mobile-ui #view-home #btn-new-session {
-  min-height:44px; padding-inline:14px; border:0; border-radius:var(--flow-control-radius);
-  background:var(--dsr-accent); color:var(--dsr-on-accent); font-size:14px; font-weight:650; box-shadow:none;
+  /* C1-12: labeled pill FAB pinned to the viewport bottom (same single
+   * header button, repositioned — it hides with the home view). */
+  position:fixed; right:calc(16px + var(--dsr-safe-b)); bottom:calc(16px + var(--dsr-safe-b)); z-index:45;
+  min-height:48px; padding:12px 20px; border:0; border-radius:999px;
+  background:var(--dsr-accent); color:var(--dsr-on-accent); font-size:14px; font-weight:650;
+  box-shadow:0 10px 24px var(--dsr-shadow);
 }
 .mobile-ui #session-list { gap:0; border-radius:var(--flow-radius); background:var(--dsr-panel); }
 .mobile-ui #session-list:not(:empty) { border:1px solid var(--dsr-divider); }

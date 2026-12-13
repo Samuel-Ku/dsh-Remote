@@ -107,6 +107,8 @@ const state = {
   approvalRecordsServer: null,
   questions: [],           // 待处理提问
   queues: {},              // sessionId -> queue items
+  sessionsLoaded: false,   // C1-19: first session.list response settled
+  sessionsLoading: true,
   compactionBootAt: Date.now(),
   compactions: {},         // sessionId -> {active, phase, startedAt, message, source}
   pendingCommands: {},     // sessionId -> command name; waits briefly before showing generic progress
@@ -151,6 +153,7 @@ for (const key of ['server', 'token']) {
       window.DshImagePreview?.reset?.()
       clearTimeout(state.refreshTimer); state.refreshTimer = null
       state.sessions = []; state.byId.clear(); state.pendingProjections.clear(); state.runtimeErrors = new Map()
+      state.sessionsLoaded = false; state.sessionsLoading = true
       state.hostInfo = null
       resetRealtimeConnection()
       if (typeof planReviewController !== 'undefined') planReviewController?.reset?.()
@@ -2174,6 +2177,7 @@ async function refreshAll() {
 async function refreshSessions() {
   if(typeof restoreCachedSessionList==='function')restoreCachedSessionList()
   const connection = captureConnection(), request = ++sessionsRequest
+  if (!state.sessionsLoaded) state.sessionsLoading = true
   const v = await safeRpc('session.list', {}, t('err.sessionList'))
   if (!connection.valid() || request !== sessionsRequest) return
   if (!v) {
@@ -2183,12 +2187,16 @@ async function refreshSessions() {
       if (Array.isArray(cached) && cached.length) {
         state.sessions = cached
         state.byId = new Map(cached.map(s => [s.sessionId, s]))
-        renderSessions()
         toast(t('sessions.cacheFallback'), 'ok')
       }
     }
+    // The first request settled (even as a failure): C1-19 skeleton stands
+    // down and the single empty block may show.
+    state.sessionsLoaded = true; state.sessionsLoading = false
+    renderSessions()
     return
   }
+  state.sessionsLoaded = true; state.sessionsLoading = false
   state.sessions = v.items || []
   state.byId = new Map(state.sessions.map(s => [s.sessionId, s]))
   for (const [id, child] of Object.entries(state.subagentSessions || {})) {
@@ -2201,6 +2209,7 @@ async function refreshSessions() {
   writeSessionCache(state.sessions)
   if(typeof window!=='undefined')window.DshDoctorEntry?.consumeSessionLink(openSession,state.byId)
   renderSessions()
+  if (typeof refreshSessionSearchMounts === 'function') refreshSessionSearchMounts()
   refreshWorkbench()
   if (typeof sessionManager !== 'undefined') sessionManager?.hydrate?.()
 }
@@ -2810,8 +2819,8 @@ function renderWorkbench() {
     const open = !!state.wbOpenProjects[id]
     const sessions = orderedWorkspaceSessions(id, (w.sessionIds || []).map(sid => state.byId.get(sid)).filter(isVisibleSession).filter(s => !archivedSet.has(s.sessionId)))
     const body = open ? `<div class="wb-sessions">${sessions.length ? sessions.map(s => `
-      <div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}" role="button" tabindex="0" aria-label="${esc(sessionLabelOf(s))}">
-        <button class="wb-session" type="button" data-wb-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}">
+      <div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}">
+        <button class="wb-session" type="button" data-wb-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}">
           <span class="wb-session-drag-handle" data-reorder-handle aria-hidden="true">⠿</span>
           <span class="wb-session-title">${esc(sessionLabelOf(s))}</span>
           <span class="wb-session-meta">${s.running ? esc(t('sessions.running')) : esc(fmtTime(sessionSortTime(s)))}</span>
@@ -2919,6 +2928,76 @@ function renderNeedsInputSection(items) {
     ${pending.map(s => `<button class="wb-session home-needs-input-row" type="button" data-needs-input-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
   </div>`
 }
+// C1-01/C1-03: home state sections from signals the client already holds —
+// needs = sessionNeedsInput, working = s.running, ready = a completed turn
+// that recorded file changes (diffstat > 0), done = the rest. The host
+// session list carries no per-session diffstat today, so Ready reads it
+// when the host provides one (s.diffstat / projections diffstat) and falls
+// back to the live turn-diff totals for the current session only.
+function sessionDiffstatOf(s) {
+  if (!s) return null
+  const raw = s.diffstat ?? s.projections?.values?.diffstat ?? null
+  const added = typeof raw === 'number' ? raw : Number(raw?.added) || 0
+  const deleted = typeof raw === 'number' ? 0 : Number(raw?.deleted) || 0
+  if (added > 0 || deleted > 0) return { added, deleted }
+  if (state.current === s.sessionId && typeof turnDiffController !== 'undefined' && turnDiffController?.isEnabled?.()
+    && typeof window !== 'undefined') {
+    const stats = window.DshTurnDiff?.sessionDiffstat?.(turnDiffController.view()?.turns)
+    if (stats) return stats
+  }
+  return null
+}
+function sessionHomeSection(s) {
+  if (sessionNeedsInput(s)) return 'needs'
+  if (s?.running) return 'working'
+  if (!s?.error && sessionDiffstatOf(s)) return 'ready'
+  return 'done'
+}
+function homeStateSections(items) {
+  const bySection = { ready: [], working: [], done: [] }
+  for (const session of Array.isArray(items) ? items : []) {
+    const section = sessionHomeSection(session)
+    if (bySection[section]) bySection[section].push(session)
+  }
+  // Empty sections are omitted entirely; needs-input sessions stay out of
+  // these three (their duplicate-show shortcut section renders above).
+  return ['ready', 'working', 'done']
+    .filter(key => bySection[key].length)
+    .map(key => ({ key, items: bySection[key] }))
+}
+const HOME_STATE_LABELS = { ready: 'home.readyToReview', working: 'home.working', done: 'home.done' }
+const HOME_STATE_ICONS = { ready: '✓', working: '●', done: '○' }
+function renderHomeStateSections(items) {
+  return homeStateSections(items).map(section => `<div class="home-state-section" data-home-state-section="${esc(section.key)}">
+    <div class="session-group-label home-state-label"><span class="session-group-icon" aria-hidden="true">${HOME_STATE_ICONS[section.key] || ''}</span><span class="session-group-name">${esc(t(HOME_STATE_LABELS[section.key]))}</span></div>
+    ${section.items.map(s => `<button class="wb-session home-state-row" type="button" data-home-state-session="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
+  </div>`).join('')
+}
+// C1-03: status is spoken text, never color alone. A recorded runtime error
+// reads Failed; s.error without one (turn ended in error) reads Interrupted,
+// mirroring the chat-head class in updateSessionStatus().
+function sessionStatusParts(s) {
+  const parts = []
+  if (!s) return parts
+  if (s.running) parts.push(t('sessions.running'))
+  if (sessionNeedsInput(s)) parts.push(t('sessions.statusPending'))
+  const queueN = (state.queues?.[s.sessionId] || []).filter(i => i.placement === 'queued').length
+  if (queueN) parts.push(t('sessions.queueBadge', { n: queueN }))
+  const goal = goalOf(s)
+  if (goal) parts.push(t('sessions.goalBadge', { phase: goal.phase || '?' }))
+  if (s.error) parts.push(state.runtimeErrors?.has?.(s.sessionId) ? t('sessions.statusFailed') : t('sessions.statusInterrupted'))
+  return parts
+}
+function sessionRowLabel(s) {
+  const title = sessionLabelOf(s)
+  const parts = sessionStatusParts(s)
+  return parts.length ? `${title}, ${parts.join(', ')}` : title
+}
+// C1-19: pending until the first session.list response settles; a restored
+// cache counts as content, so the skeleton never replaces real rows.
+function sessionsListPending() {
+  return !state.sessionsLoaded && !(state.sessions || []).length
+}
 function sortedSessions() {
   const items = topLevelSessions()
   const pinned = new Set(state.wbPinned || [])
@@ -2977,23 +3056,27 @@ function renderSessions() {
       if (pending) dots.push('pending')
       const badge = goal ? `<span class="sc-badge ${goal.phase === 'active' ? 'goal-active' : ''}">${esc(t('sessions.goalBadge', { phase: goal.phase || '?' }))}</span>` : ''
       const queueBadge = queueN ? `<span class="sc-badge">${esc(t('sessions.queueBadge', { n: queueN }))}</span>` : ''
+      const pendingBadge = pending ? `<span class="sc-badge pending">${esc(t('sessions.statusPending'))}</span>` : ''
+      const errorBadge = s.error ? `<span class="sc-badge error">${esc(state.runtimeErrors?.has?.(s.sessionId) ? t('sessions.statusFailed') : t('sessions.statusInterrupted'))}</span>` : ''
       const archiveButton = archivedSet.has(s.sessionId)
         ? `<button type="button" class="sc-archive-btn" data-unarchive-session="${esc(s.sessionId)}">${esc(t('session.unarchive'))}</button>`
         : `<button type="button" class="sc-archive-btn" data-archive-session="${esc(s.sessionId)}">${esc(t('session.archive'))}</button>`
-      return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}" role="button" tabindex="0" aria-label="${esc(sessionLabelOf(s))}">
-        <div class="session-card ${state.current === s.sessionId ? 'current' : ''}">
-        <div class="sc-title">${isPinned ? '<span class="sc-pin" aria-label="' + esc(t('sessions.pinned')) + '">📌</span> ' : ''}${esc(title)}</div>
-        <div class="sc-meta">
+      // C1-04: the swipe wrapper is inert (no role/tabindex); the card is a
+      // real <button> and the archive action is its sibling, never nested.
+      return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}">
+        <button type="button" class="session-card ${state.current === s.sessionId ? 'current' : ''}" data-session-open="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}">
+        <span class="sc-title">${isPinned ? '<span class="sc-pin" aria-label="' + esc(t('sessions.pinned')) + '">📌</span> ' : ''}${esc(title)}</span>
+        <span class="sc-meta">
           <span class="sc-workspace" title="${esc(workspace)}">${esc(workspaceTitle)}</span>
           <span>${fmtTime(sessionSortTime(s))}</span>
-        </div>
-        ${dots.length || badge || queueBadge ? `<div class="sc-status">
+        </span>
+        ${dots.length || badge || queueBadge || pendingBadge || errorBadge ? `<span class="sc-status">
           ${dots.length ? `<span class="sc-dot ${dots.join(' ')}"></span>` : ''}
           ${s.running ? '<span>' + t('sessions.running') + '</span>' : ''}
-          ${badge}${queueBadge}
-        </div>` : ''}
+          ${pendingBadge}${errorBadge}${badge}${queueBadge}
+        </span>` : ''}
         <span class="sc-arrow" aria-hidden="true">›</span>
-        </div>
+        </button>
         ${archiveButton}
       </div>`
   }
@@ -3004,14 +3087,17 @@ function renderSessions() {
     return orderedItems(groups, value.workspaceIds, group => group.key).map(group => {
       const open = state.homeGroupOpen?.[group.key] !== false
       return `<div class="session-workspace-group ${open ? 'open' : ''}" data-workspace-group="${esc(group.key)}" data-motion-key="${esc(group.key)}">
-      <div class="session-group-label" data-reorder-handle data-home-group-toggle="${esc(group.key)}" aria-expanded="${open}" title="${esc(group.path)}"><span class="session-group-drag-handle" aria-hidden="true">⠿</span><span class="session-group-chevron" aria-hidden="true">${open ? '▾' : '▸'}</span><span class="session-group-icon" aria-hidden="true">⌂</span><span class="session-group-name">${esc(group.label)}</span>${group.workspaceId ? `<button class="mini-btn session-group-new" type="button" data-home-new-workspace="${esc(group.workspaceId)}">＋ ${esc(t('wb.newSession'))}</button>` : ''}</div>
+      <div class="session-group-label" data-reorder-handle title="${esc(group.path)}"><span class="session-group-drag-handle" aria-hidden="true">⠿</span><button type="button" class="session-group-toggle" data-home-group-toggle="${esc(group.key)}" aria-expanded="${open}"><span class="session-group-chevron" aria-hidden="true">${open ? '▾' : '▸'}</span><span class="session-group-icon" aria-hidden="true">⌂</span><span class="session-group-name">${esc(group.label)}</span></button>${group.workspaceId ? `<button class="mini-btn session-group-new" type="button" data-home-new-workspace="${esc(group.workspaceId)}">＋ ${esc(t('wb.newSession'))}</button>` : ''}</div>
       ${open ? orderedWorkspaceSessions(group.key, group.items).map(renderSession).join('') : ''}
     </div>`
     }).join('')
   }
   const divider = archived.length ? `<button class="archived-toggle" type="button" data-archived-toggle>${esc(showArchived ? t('wb.archivedShown') : t('wb.archivedHidden'))}</button>` : ''
-  const rows = renderNeedsInputSection(main) + renderItems(main) + divider + (showArchived ? renderItems(archived) : '')
-  const renderList = () => { list.innerHTML = rows || `<div class="empty">${esc(t('home.empty'))}</div>` }
+  const pendingList = sessionsListPending()
+  const skeletonRows = Array.from({ length: 3 }, () => '<div class="session-skeleton" aria-hidden="true"><span></span></div>').join('')
+  const rows = pendingList ? '' : renderNeedsInputSection(main) + renderHomeStateSections(main) + renderItems(main) + divider + (showArchived ? renderItems(archived) : '')
+  if (pendingList) list.setAttribute('aria-busy', 'true'); else list.removeAttribute('aria-busy')
+  const renderList = () => { list.innerHTML = pendingList ? skeletonRows : rows }
   if (window.DshMotion?.relayout) window.DshMotion.relayout(list, '.session-swipe', renderList)
   else renderList()
   window.DshMotion?.bindLongPressReorder(list, '.session-workspace-group', {
@@ -3026,7 +3112,7 @@ function renderSessions() {
   list.classList.toggle('workspace-sorted', state.sessionSort === 'workspace')
   const sort = $('session-sort')
   if (sort) { sort.value = state.sessionSort; syncCustomSelect(sort) }
-  $('home-empty').classList.toggle('hidden', visible.length > 0)
+  $('home-empty').classList.toggle('hidden', visible.length > 0 || pendingList)
   const running = topLevelSessions().filter(s => s.running).length
   const pending = state.approvals.length + state.questions.length
   $('stat-strip').innerHTML = `
@@ -4318,6 +4404,7 @@ let dictationController = null
 let composerTools = null
 let sessionSearchController = null
 let sessionSearchMount = null
+let homeSessionSearchMount = null
 let sessionSearchConnection = null
 let sessionManager = null
 let workspaceAdminMount = null
@@ -4841,20 +4928,36 @@ function sessionSearchAdapter() {
 function initSessionSearchUi() {
   if (!window.DshSessionSearch) return
   $('group-drawer-search')?.classList.remove('hidden')
+  // C1-02: mount at boot so the home search field is there on first paint,
+  // not only after the drawer shortcut is tapped. Drawer host is kept.
+  refreshDrawerSearch()
+}
+
+function refreshSessionSearchMounts() {
+  if (!sessionSearchController) return
+  sessionSearchController.syncCatalog()
+  sessionSearchMount?.refresh()
+  homeSessionSearchMount?.refresh()
 }
 
 function refreshDrawerSearch() {
   if (!sessionSearchConnection?.valid()) {
     sessionSearchController?.cancelSearch()
     sessionSearchMount?.destroy()
+    sessionSearchMount = null
+    homeSessionSearchMount?.destroy()
+    homeSessionSearchMount = null
     sessionSearchConnection = captureConnection()
     sessionSearchController = window.DshSessionSearch.init(sessionSearchAdapter())
     sessionSearchMount = window.DshSessionSearch.mount($('session-search-host'), sessionSearchController, {
       enhanceWorkspaceSelect: enhanceCustomSelect,
     })
+    if ($('home-session-search-host')) homeSessionSearchMount = window.DshSessionSearch.mount($('home-session-search-host'), sessionSearchController, {
+      enhanceWorkspaceSelect: enhanceCustomSelect,
+      idSuffix: '-home',
+    })
   }
-  sessionSearchController.syncCatalog()
-  sessionSearchMount?.refresh()
+  refreshSessionSearchMounts()
 }
 
 function workspaceRemovalConfirmation(request) {
@@ -9577,11 +9680,8 @@ function bindUi() {
       if (first.matches('button')) first.focus({ preventScroll: true })
     }
   })
-  // 会话列表点击与键盘激活共享目标。
-  $('session-list').addEventListener('keydown', event => {
-    const card = event.target.closest('[data-session-swipe]')
-    if (card && event.target === card && ['Enter', ' '].includes(event.key)) { event.preventDefault(); void openSession(card.dataset.id) }
-  })
+  // 会话列表键盘激活: 卡片本身是原生 <button> (C1-04), Enter/Space 发出 click,
+  // 走与鼠标相同的委托处理; 同一委托先拦 Archive, Space 不会误触发归档。
   $('session-list').addEventListener('click', (e) => {
     if (swipeSuppressClickUntil > Date.now()) { swipeSuppressClickUntil = 0; return }
     if (e.target.closest('[data-archived-toggle]')) {
@@ -9610,6 +9710,11 @@ function bindUi() {
     const needsInput = e.target.closest('[data-needs-input-session]')
     if (needsInput) {
       openSession(needsInput.dataset.needsInputSession)
+      return
+    }
+    const stateSession = e.target.closest('[data-home-state-session]')
+    if (stateSession) {
+      openSession(stateSession.dataset.homeStateSession)
       return
     }
     const groupToggle = e.target.closest('[data-home-group-toggle]')
@@ -9698,6 +9803,7 @@ function bindUi() {
     else if (e.key === 'Escape' && isAppVersionWarningOpen()) closeAppVersionWarning(false)
   })
   $('btn-new-session').addEventListener('click', newSession)
+  $('home-empty-new')?.addEventListener('click', () => newSession())
   const workspaceActions = $('session-workspace-actions')
   document.addEventListener('click', event => {
     if (workspaceActions.open && (!workspaceActions.contains(event.target) || event.target.closest('button'))) {

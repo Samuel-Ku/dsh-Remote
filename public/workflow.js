@@ -443,7 +443,8 @@
       $('btn-plus').setAttribute('aria-label',label('指令与权限','Commands and permissions'))
       $('btn-plus').title=label('指令与权限','Commands and permissions')
     }
-    $('workflow-models')?.setAttribute('aria-label',label('模型与思考深度','Model and reasoning'))
+    const modelsPill=$('workflow-models'),modelsName=modelsPill?.querySelector('span')?.textContent?.trim()
+    if(modelsPill)modelsPill.setAttribute('aria-label',modelsName&&modelsName!=='Model'&&modelsName!=='模型'?label(`模型：${modelsName}`,`Model: ${modelsName}`):label('模型与思考深度','Model and reasoning'))
   }
   function update() {
     if(Date.now()-cacheReadAt>30000||cacheLanguage!==root.I18N?.lang)void refreshCacheSummary()

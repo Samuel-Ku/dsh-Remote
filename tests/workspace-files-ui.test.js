@@ -20,7 +20,7 @@ test('手机会话页提供工作区筛选，并在新会话中显示完整路�
   assert.match(app, /session\.create', \{ workspaceId:/)
   assert.match(app, /workspaceOwnsSession/)
   assert.match(app, /workspace\.sessionIds\.some/)
-  assert.match(app, /cwdKey\.startsWith/)
+  assert.doesNotMatch(app, /cwdKey === workspaceKey/, 'membership must not grant by cwd prefix')
   assert.match(app, /workspaceOwnsSession\(workspaceById\(state\.workspaceFilter\), s\)/)
   assert.match(app, /state\.wbProjects = state\.wbProjects\.filter\(w => !wbStrictInside/)
 })

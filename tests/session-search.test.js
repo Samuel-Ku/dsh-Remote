@@ -22,8 +22,8 @@ function fixture() {
     { sessionId: 's-blank', cwd: '/work/alpha', blank: true, projections: { values: { title: '空会话' } } },
   ]
   const workspaces = [
-    { workspaceId: 'ws-alpha', path: '/work/alpha', title: 'Alpha 项目', sessionIds: ['s-loaded', 's-remote'] },
-    { workspaceId: 'ws-beta', path: '/work/beta', title: 'Beta 项目', sessionIds: [] },
+    { workspaceId: 'ws-alpha', path: '/work/alpha', title: 'Alpha 项目', sessionIds: ['s-loaded', 's-remote', 's-archived', 's-pinned'] },
+    { workspaceId: 'ws-beta', path: '/work/beta', title: 'Beta 项目', sessionIds: ['s-beta'] },
   ]
   return { sessions, workspaces, archived: ['s-archived'], pinned: ['s-pinned'] }
 }

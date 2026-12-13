@@ -353,6 +353,11 @@ a.mini-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .session-list.workspace-sorted .sc-workspace { display: none; }
 .session-list.workspace-sorted .session-card { padding-top: 11px; padding-bottom: 11px; }
 }
+.session-group-chevron { flex: 0 0 auto; color: var(--dsr-muted); font-size: 11px; }
+.session-group-label .session-group-name { flex: 1; }
+.session-group-new { margin-left: auto; padding: 3px 9px; font-size: 12px; }
+.home-needs-input { display: flex; flex-direction: column; gap: 4px; }
+.home-needs-input-row { width: 100%; }
 .sc-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dsr-line); display: inline-block; }
 .sc-dot.running { background: var(--dsr-warning); box-shadow: 0 0 8px var(--dsr-warning-line); animation: pulse 1.6s infinite; }
 .sc-dot.pending { background: var(--dsr-accent-2); box-shadow: 0 0 8px var(--dsr-accent-2-line); }

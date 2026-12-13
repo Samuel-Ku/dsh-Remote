@@ -23,6 +23,8 @@
     <string name="task_result_test">通知测试，未执行真实任务</string>
     <string name="attention_approval">DSH Remote · 需要审批</string>
     <string name="attention_question">DSH Remote · 需要回答</string>
+    <string name="approval_allow">允许</string>
+    <string name="approval_deny">拒绝</string>
     <string name="bg_task_done_title">✅ 任务已完成</string>
     <string name="bg_task_done_text">点击查看</string>
     <string name="bg_task_done_session">会话 %1$s</string>

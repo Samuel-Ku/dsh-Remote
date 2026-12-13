@@ -193,6 +193,7 @@ public class MainActivity extends BridgeActivity {
       lanDiscovery = new LanDiscovery(this);
       bridge.getWebView().addJavascriptInterface(lanDiscovery, "NativeLan");
       bridge.getWebView().addJavascriptInterface(E2eeBridge.get(this), "NativeE2ee");
+      bridge.getWebView().addJavascriptInterface(new SpeechBridge(this, bridge.getWebView()), "NativeDictation");
     } catch (Throwable ignored) {
     }
   }

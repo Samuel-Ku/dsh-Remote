@@ -9873,6 +9873,93 @@ function bindUi() {
     toast(e.target.checked ? t('settings.toolsShown') : t('settings.toolsHidden'), 'ok')
   })
 
+  // 听写与 AI 整理设置 (Spec #1 T5): 值只保存在 WebUI localStorage (exploration §A),
+  // 不写原生 prefs; 听写模块 (T1) 消费这些键。密钥保存后永不回填明文, 只显示掩码。
+  const maskDictationCleanupKey = (key) => {
+    const value = String(key || '')
+    if (!value) return ''
+    const core = window.TranscribeCore
+    if (typeof core?.maskApiKey === 'function') {
+      try { return core.maskApiKey(value) } catch {}
+    }
+    return value.length <= 8 ? '****' + value.slice(-4) : value.slice(0, 4) + '****' + value.slice(-4)
+  }
+  const renderDictationCleanupKeyStatus = () => {
+    const status = $('dictation-cleanup-key-status')
+    const input = $('dictation-cleanup-key')
+    if (!status) return
+    const saved = LS.get('dictationCleanupKey', '')
+    if (saved) {
+      const masked = maskDictationCleanupKey(saved)
+      status.textContent = t('settings.dictationCleanupKeySaved', { key: masked })
+      if (input) input.placeholder = masked
+    } else {
+      status.textContent = t('settings.dictationCleanupKeyNotSet')
+      if (input) input.placeholder = t('settings.modelApiKeyPlaceholder')
+    }
+  }
+  const syncDictationCleanupFields = () => {
+    $('dictation-cleanup-fields')?.classList.toggle('hidden', !$('opt-dictation-cleanup')?.checked)
+  }
+  if ($('opt-dictation')) {
+    $('opt-dictation').checked = LS.get('dictationEnabled', '1') !== '0'
+    $('opt-dictation').addEventListener('change', (e) => {
+      LS.set('dictationEnabled', e.target.checked ? '1' : '0')
+    })
+  }
+  if ($('opt-dictation-cleanup')) {
+    $('opt-dictation-cleanup').checked = LS.get('dictationCleanupEnabled', '0') === '1'
+    $('opt-dictation-cleanup').addEventListener('change', (e) => {
+      LS.set('dictationCleanupEnabled', e.target.checked ? '1' : '0')
+      syncDictationCleanupFields()
+    })
+  }
+  if ($('dictation-cleanup-base')) $('dictation-cleanup-base').value = LS.get('dictationCleanupApiBase', '')
+  if ($('dictation-cleanup-model')) $('dictation-cleanup-model').value = LS.get('dictationCleanupModel', '')
+  renderDictationCleanupKeyStatus()
+  syncDictationCleanupFields()
+  $('btn-dictation-cleanup-save')?.addEventListener('click', () => {
+    const apiBase = ($('dictation-cleanup-base')?.value || '').trim().replace(/\/+$/, '')
+    const model = ($('dictation-cleanup-model')?.value || '').trim()
+    const key = ($('dictation-cleanup-key')?.value || '').trim()
+    let ok = LS.set('dictationCleanupApiBase', apiBase)
+    ok = LS.set('dictationCleanupModel', model) && ok
+    if (key) ok = LS.set('dictationCleanupKey', key) && ok
+    if ($('dictation-cleanup-key')) $('dictation-cleanup-key').value = ''
+    renderDictationCleanupKeyStatus()
+    toast(t(ok ? 'settings.dictationCleanupSaved' : 'settings.dictationCleanupSaveFailed'), ok ? 'ok' : 'err')
+  })
+
+  // 应用锁超时 (Spec #1 T5): 启用开关由 T4 提供 (NativeLock, exploration §C), 这里不重复;
+  // picker 只把 {enabled, timeoutMs} 同步给 NativeLock。无 bridge 时先写 LS
+  // (appLockEnabled 取现值, appLockTimeoutMs), T4 init 时再同步到原生。
+  const APP_LOCK_TIMEOUT_VALUES = ['0', '60000', '300000']
+  const syncAppLockConfig = () => {
+    const enabled = LS.get('appLockEnabled', '0') === '1'
+    const timeoutMs = Number($('app-lock-timeout')?.value || LS.get('appLockTimeoutMs', '0')) || 0
+    try {
+      window.NativeLock?.saveLockConfig?.(JSON.stringify({ enabled, timeoutMs }))
+    } catch {}
+  }
+  if ($('app-lock-timeout')) {
+    const savedTimeout = LS.get('appLockTimeoutMs', '0')
+    let initialTimeout = APP_LOCK_TIMEOUT_VALUES.includes(savedTimeout) ? savedTimeout : '0'
+    if (!APP_LOCK_TIMEOUT_VALUES.includes(savedTimeout)) {
+      try {
+        const nativeTimeout = JSON.parse(window.NativeLock?.getLockConfig?.() || '{}')?.timeoutMs
+        if (APP_LOCK_TIMEOUT_VALUES.includes(String(nativeTimeout))) initialTimeout = String(nativeTimeout)
+      } catch {}
+    }
+    $('app-lock-timeout').value = initialTimeout
+    $('app-lock-timeout').addEventListener('change', (e) => {
+      const value = APP_LOCK_TIMEOUT_VALUES.includes(e.target.value) ? e.target.value : '0'
+      e.target.value = value
+      LS.set('appLockEnabled', LS.get('appLockEnabled', '0') === '1' ? '1' : '0')
+      LS.set('appLockTimeoutMs', value)
+      syncAppLockConfig()
+    })
+  }
+
   // 文件页
   $('fs-up').addEventListener('click', fsUp)
   $('fs-new-workspace').addEventListener('click', openWorkspaceModal)

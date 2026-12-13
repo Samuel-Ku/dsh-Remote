@@ -10013,6 +10013,7 @@ async function boot() {
   initToken()
   bindUi()
   if (typeof initBcFeatures === 'function') initBcFeatures()
+  if (typeof window !== 'undefined') window.DshWhaleBreach?.init?.()
   syncBgConfig()
   renderAnnouncementBoard()
   renderLangBtn()

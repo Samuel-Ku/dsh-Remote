@@ -10,7 +10,9 @@
     let modal, timer, selected = '', hosts = [], signature = '', busy = false, open = false
     function status(value) { modal.querySelector('[data-lan-status]').textContent = value }
     function close() {
-      if (typeof root.DshModalTrap?.release === 'function') root.DshModalTrap.release()
+      /* C4-02: release this dialog's own trap entry by identity, so a
+       * buried LAN close never pops the modal stacked above it. */
+      if (modal && typeof root.DshModalTrap?.release === 'function') root.DshModalTrap.release(modal)
       open = false; clearTimeout(timer); bridge.cancel(); modal?.remove(); modal = null
       button.focus()
     }

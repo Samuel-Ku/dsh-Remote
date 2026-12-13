@@ -450,7 +450,10 @@ body.workflow-v8.in-session .history { padding-bottom:calc(var(--composer-height
 .workflow-v8 .workflow-subpage :is(.server-row,.ds-server-row) :is(.ds-mini,.server-edit,.server-del)::before { content:''; position:absolute; inset:-5px; }
 .workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name) { position:relative; }
 .workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name)::before { content:''; position:absolute; inset-block:-6px; inset-inline:0; }
-.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) { min-width:34px; min-height:20px; width:34px; height:20px; }
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) { position:relative; min-width:34px; min-height:20px; width:34px; height:20px; }
+/* C4-04: switch hit area 34x20 -> 44x44 (34+2*5, 20+2*12) via ::before;
+ * the slider visual above stays unchanged. */
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch)::before { content:''; position:absolute; inset-block:-12px; inset-inline:-5px; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) :is(.slider,.ds-slider) { top:0; bottom:0; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) :is(.slider,.ds-slider)::before { width:14px; height:14px; left:2px; top:2px; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) input:checked + :is(.slider,.ds-slider)::before { transform:translateX(14px); }

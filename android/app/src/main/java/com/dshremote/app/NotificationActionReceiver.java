@@ -213,24 +213,7 @@ public final class NotificationActionReceiver extends BroadcastReceiver {
   }
 
   private static String jsonQuote(String value) {
-    StringBuilder out = new StringBuilder("\"");
-    String text = value == null ? "" : value;
-    for (int i = 0; i < text.length(); i++) {
-      char c = text.charAt(i);
-      switch (c) {
-        case '"': out.append("\\\""); break;
-        case '\\': out.append("\\\\"); break;
-        case '\n': out.append("\\n"); break;
-        case '\r': out.append("\\r"); break;
-        case '\t': out.append("\\t"); break;
-        case '\b': out.append("\\b"); break;
-        case '\f': out.append("\\f"); break;
-        default:
-          if (c < 0x20) out.append(String.format(java.util.Locale.ROOT, "\\u%04x", (int) c));
-          else out.append(c);
-      }
-    }
-    return out.append('"').toString();
+    return JsonEscape.quote(value);
   }
 
   /**

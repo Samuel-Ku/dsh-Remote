@@ -10,6 +10,9 @@
     let modal, timer, selected = '', hosts = [], signature = '', busy = false, open = false
     function status(value) { modal.querySelector('[data-lan-status]').textContent = value }
     function close() {
+      /* C4-02: release this dialog's own trap entry by identity, so a
+       * buried LAN close never pops the modal stacked above it. */
+      if (modal && typeof root.DshModalTrap?.release === 'function') root.DshModalTrap.release(modal)
       open = false; clearTimeout(timer); bridge.cancel(); modal?.remove(); modal = null
       button.focus()
     }
@@ -70,7 +73,7 @@
     button.addEventListener('click', () => {
       if (open) return
       open = true
-      modal = document.createElement('div'); modal.className = 'modal'; modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true')
+      modal = document.createElement('div'); modal.className = 'modal'; modal.id = 'modal-lan-discovery'; modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true')
       modal.innerHTML = '<div class="modal-card lan-discovery-card"><div class="modal-title" data-lan-title></div><p data-lan-status role="status" aria-live="polite"></p><div data-lan-list class="lan-host-list"></div><div data-lan-pair class="hidden"><p data-lan-selected></p><label><span data-lan-label></span><input data-lan-code type="password" maxlength="24" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX"></label><button data-lan-connect class="btn primary" type="button"></button></div><div class="modal-actions"><button data-lan-search class="btn subtle" type="button"></button><button data-lan-close class="btn subtle" type="button"></button></div></div>'
       modal.querySelector('[data-lan-title]').textContent = text('搜索局域网电脑', 'Find a computer on Wi-Fi')
       modal.querySelector('[data-lan-label]').textContent = text('电脑端显示的限时配对码', 'One-time code shown on the computer')
@@ -87,7 +90,12 @@
         input.value = ''; busy = true; clearTimeout(timer); tick()
       })
       modal.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); close() } })
-      document.body.append(modal); modal.querySelector('[data-lan-search]').focus(); search()
+      /* C5-02: backdrop click closes like the other modals; the target
+       * check keeps clicks inside the card from closing. */
+      modal.addEventListener('click', event => { if (event.target === modal) close() })
+      document.body.append(modal)
+      if (typeof root.DshModalTrap?.trap === 'function') root.DshModalTrap.trap(modal, button)
+      modal.querySelector('[data-lan-search]').focus(); search()
     })
     document.addEventListener('visibilitychange', () => { if (document.hidden && open) close() })
   } }

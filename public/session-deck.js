@@ -37,6 +37,20 @@
     const view = taskView(items), status = value => ({ completed: text('已完成', 'Done'), in_progress: text('进行中', 'In progress'), pending: text('待开始', 'Pending') })[value] || value
     return `<div class="deck-context-head"><strong>${view.done}/${view.total} ${text('已完成', 'done')}</strong></div><div class="deck-summary-text">${view.current ? esc((view.current.status === 'in_progress' ? text('正在：', 'Now: ') : text('下一步：', 'Next: ')) + (view.current.content || text('未命名任务', 'Untitled task'))) : text('全部任务已完成', 'All tasks completed')}</div><details class="deck-more" data-deck-details="tasks"><summary>${text('全部任务', 'All tasks')}</summary><div class="deck-full-content">${items.map(item => `<p><span class="deck-task-state">${esc(status(item.status))}</span>${esc(item.content || '')}</p>`).join('')}</div></details>`
   }
+  function expiryMs(item) {
+    const value = item?.expiresAt ?? item?.deadline
+    if (value == null || value === '') return null
+    const ms = typeof value === 'number' ? value : Date.parse(value)
+    return Number.isFinite(ms) ? ms : null
+  }
+  function expiryText(item, now = Date.now()) {
+    const end = expiryMs(item)
+    if (end == null) return ''
+    if (end <= now) return text('已过期', 'Expired')
+    const seconds = Math.ceil((end - now) / 1000)
+    const mm = String(Math.floor(seconds / 60)).padStart(2, '0'), ss = String(seconds % 60).padStart(2, '0')
+    return text(`到期剩余 ${mm}:${ss}`, `Expires in ${mm}:${ss}`)
+  }
   function approvalHtml(item, fullDetail) {
     const info = root.DshApprovalRecords?.summary(item) || { kind: 'request', text: item.reason || '' }
     const reason = info.kind === 'auto' && root.I18N?.lang !== 'en' ? root.DshApprovalRecords?.chineseReference(info.text) || info.text : info.text
@@ -47,7 +61,10 @@
     if (args && typeof args === 'object') {
       for (const key of ['command', 'cmd', 'script', 'path', 'file_path', 'url']) if (typeof args[key] === 'string' && args[key]) { preview = (['command', 'cmd', 'script'].includes(key) ? text('命令', 'Command') : key === 'url' ? text('地址', 'URL') : text('路径', 'Path')) + ': ' + args[key]; break }
     } else if (typeof args === 'string') preview = args
-    return `<div class="deck-review-head"><strong>${esc(item.toolName || text('工具调用', 'Tool call'))}</strong>${badge ? `<span class="deck-review-badge">${esc(badge)}</span>` : ''}</div><p class="deck-review-reason">${esc(reason || text('主机未提供申请原因', 'The host provided no reason'))}</p>${preview ? `<div class="deck-argument-preview" title="${esc(preview)}">${esc(preview)}</div>` : ''}${root.DshApprovalSummary?.html(item) || ''}<div class="deck-review-footer"><button type="button" class="deck-decision primary" data-session-approve="1">${text('允许一次', 'Allow once')}</button><button type="button" class="deck-decision" data-session-approve="0">${text('拒绝', 'Reject')}</button><details class="deck-more" data-deck-details="approval"><summary>${text('完整请求', 'Full request')}</summary><pre class="deck-full-content">${esc(text('工具：', 'Tool: ') + (item.toolName || '') + '\n' + fullDetail)}</pre></details></div>`
+    const expiry = expiryMs(item), expiryLabel = expiryText(item)
+    const dangerLabel = info.target === 'danger-full-access' ? text('再次点击确认完整访问', 'Tap again to confirm full access') : info.kind === 'auto' ? text('再次点击确认允许', 'Tap again to confirm allow') : ''
+    const danger = !!dangerLabel
+    return `<div class="deck-review-head"><strong>${esc(item.toolName || text('工具调用', 'Tool call'))}</strong>${badge ? `<span class="deck-review-badge">${esc(badge)}</span>` : ''}</div><p class="deck-review-reason">${esc(reason || text('主机未提供申请原因', 'The host provided no reason'))}</p>${danger ? `<div class="deck-review-warn" role="alert">${esc(text('高风险操作：请先核对完整预览，再点击允许。', 'High risk: check the full preview before allowing.'))}</div>` : ''}${preview ? `<div class="deck-argument-preview${danger ? ' deck-argument-danger' : ''}" title="${esc(preview)}">${esc(preview)}</div>` : ''}${expiry != null ? `<div class="deck-expiry" data-deck-expiry="${expiry}">${esc(expiryLabel)}</div>` : ''}${root.DshApprovalSummary?.html(item) || ''}<div class="deck-review-footer"><button type="button" class="deck-decision primary${danger ? ' deck-decision-danger' : ''}" data-session-approve="1"${danger ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(dangerLabel)}"` : ''}>${text('允许一次', 'Allow once')}</button><button type="button" class="deck-decision" data-session-approve="0">${text('拒绝', 'Reject')}</button><details class="deck-more" data-deck-details="approval"><summary>${text('完整请求', 'Full request')}</summary><pre class="deck-full-content">${esc(text('工具：', 'Tool: ') + (item.toolName || '') + '\n' + fullDetail)}</pre></details></div>`
   }
   let instance
   function mount(config) {
@@ -65,7 +82,14 @@
     const fold = control(text('收起卡片', 'Collapse cards'), '⌃', () => { folded = !folded; paint() }); fold.setAttribute('aria-controls', 'session-deck-stage')
     controls.append(previous, count, next, fold); header.append(tabs, controls); deck.prepend(header, notice)
     deck.setAttribute('role', 'region'); deck.setAttribute('aria-label', text('会话卡片，可左右切换', 'Conversation cards, switch left or right')); stage.tabIndex = 0
-    let folded = false, lastScope = '', lastTabs = '', destroyed = false, queued = false, gesture = null, suppressClickUntil = 0
+    let folded = false, lastScope = '', lastTabs = '', destroyed = false, queued = false, gesture = null, suppressClickUntil = 0, expiryTimer = null
+    const tickExpiry = () => {
+      if (destroyed || deck.hidden) return
+      for (const el of deck.querySelectorAll('[data-deck-expiry]')) {
+        const ms = Number(el.dataset.deckExpiry)
+        if (Number.isFinite(ms)) el.textContent = expiryText({ expiresAt: ms })
+      }
+    }
     const disclosures = new Map()
     const visibleSource = el => el && !el.hidden && !el.classList.contains('hidden')
     function collect() {
@@ -166,15 +190,16 @@
     const observer = new root.MutationObserver(() => { if (!queued) { queued = true; root.queueMicrotask(() => { queued = false; refresh() }) } })
     for (const source of sources) observer.observe(source, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class'], characterData: true })
     stage.addEventListener('pointerdown', down); stage.addEventListener('pointermove', drag); stage.addEventListener('pointerup', up); stage.addEventListener('pointercancel', cancelGesture); stage.addEventListener('click', click, true); stage.addEventListener('toggle', disclosure, true); deck.addEventListener('keydown', key)
+    if (typeof root.setInterval === 'function') expiryTimer = root.setInterval(tickExpiry, 1000)
     deck.dataset.mounted = 'true'
     instance = { refresh, reset() { selection.reset(); disclosures.clear(); lastScope = ''; lastTabs = ''; folded = false; cancelGesture(); deck.hidden = true }, destroy() {
-      destroyed = true; observer.disconnect(); cancelGesture(); header.remove(); notice.remove(); delete deck.dataset.mounted
+      destroyed = true; observer.disconnect(); cancelGesture(); if (expiryTimer != null) root.clearInterval(expiryTimer); expiryTimer = null; header.remove(); notice.remove(); delete deck.dataset.mounted
       for (const row of selection.rows) { delete row.el.dataset.deckCard; delete row.el.dataset.deckActive; row.el.inert = false; row.el.removeAttribute('aria-hidden') }
       for (const [name, handler] of [['pointerdown', down], ['pointermove', drag], ['pointerup', up], ['pointercancel', cancelGesture]]) stage.removeEventListener(name, handler)
       stage.removeEventListener('click', click, true); stage.removeEventListener('toggle', disclosure, true); deck.removeEventListener('keydown', key); stage.hidden = false; instance = null
     } }
     refresh(); return instance
   }
-  root.DshSessionDeck = { createSelection, goalState, taskView, taskHtml, approvalHtml, mount, refresh: () => instance?.refresh(), reset: () => instance?.reset() }
+  root.DshSessionDeck = { createSelection, goalState, taskView, taskHtml, approvalHtml, expiryMs, expiryText, mount, refresh: () => instance?.refresh(), reset: () => instance?.reset() }
   if (typeof module !== 'undefined') module.exports = root.DshSessionDeck
 })(typeof window !== 'undefined' ? window : globalThis)

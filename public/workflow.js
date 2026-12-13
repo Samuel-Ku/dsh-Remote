@@ -296,6 +296,7 @@
       content.hidden=true;document.body.append(content)
       const controls=element('div','workflow-composer-config')
       const models=button('模型','Model',()=>{content.hidden=false;openModels()});models.id='workflow-models';models.prepend(icon('model'));controls.append(models)
+      const permission=button('权限','Permission',()=>config.permission?.());permission.id='workflow-permission';permission.classList.add('workflow-permission-pill');permission.hidden=true;controls.append(permission)
       // The context ring belongs beside the model selector, not between the input and image button.
       const contextRing=$('context-ring');if(contextRing)controls.append(contextRing)
       $('composer-wrap')?.querySelector('.composer')?.append(controls)
@@ -442,7 +443,8 @@
       $('btn-plus').setAttribute('aria-label',label('指令与权限','Commands and permissions'))
       $('btn-plus').title=label('指令与权限','Commands and permissions')
     }
-    $('workflow-models')?.setAttribute('aria-label',label('模型与思考深度','Model and reasoning'))
+    const modelsPill=$('workflow-models'),modelsName=modelsPill?.querySelector('span')?.textContent?.trim()
+    if(modelsPill)modelsPill.setAttribute('aria-label',modelsName&&modelsName!=='Model'&&modelsName!=='模型'?label(`模型：${modelsName}`,`Model: ${modelsName}`):label('模型与思考深度','Model and reasoning'))
   }
   function update() {
     if(Date.now()-cacheReadAt>30000||cacheLanguage!==root.I18N?.lang)void refreshCacheSummary()

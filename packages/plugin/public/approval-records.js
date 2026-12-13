@@ -238,7 +238,7 @@
     const whyKey = WHY[record?.kind === 'auto-deny' ? 'auto-deny' : outcome] || WHY.pending
     const time = record.decidedAt || record.askedAt
     return `<article class="approval-record${isPending(record) ? ' is-pending' : ''}" data-approval-record="${esc(record.id)}">
-      <div class="approval-record-head"><span class="approval-record-title">🔐 ${esc(record.toolName || t('tool.default'))}</span><span class="approval-record-badge ${esc(outcome)}">${esc(t(badgeKey))}</span></div>
+      <div class="approval-record-head"><span class="approval-record-title">${esc(record.toolName || t('tool.default'))}</span><span class="approval-record-badge ${esc(outcome)}">${esc(t(badgeKey))}</span></div>
       ${reasonHtml(record, t)}
       <div class="approval-record-why">${esc(t(whyKey))}</div>
       <div class="approval-record-meta">${session ? esc(session) + ' · ' : ''}${esc(relTime(time, t, now))}</div>
@@ -250,7 +250,7 @@
     const badgeKey = outcomeKey(outcome)
     const whyKey = WHY[record?.kind === 'auto-deny' ? 'auto-deny' : outcome] || WHY.pending
     return `<details class="approval-event${isPending(record) ? ' is-pending' : ''}" data-approval-event="${esc(record.id)}">
-      <summary>🔐 ${esc(record.toolName || t('tool.default'))}<span class="approval-event-badge ${esc(outcome)}">${esc(t(badgeKey))}</span><span class="approval-event-time">${esc(relTime(record.decidedAt || record.askedAt, t, now))}</span></summary>
+      <summary>${esc(record.toolName || t('tool.default'))}<span class="approval-event-badge ${esc(outcome)}">${esc(t(badgeKey))}</span><span class="approval-event-time">${esc(relTime(record.decidedAt || record.askedAt, t, now))}</span></summary>
       ${reasonHtml(record, t)}
       <div class="approval-record-why">${esc(t(whyKey))}</div>
     </details>`

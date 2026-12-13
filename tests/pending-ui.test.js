@@ -8,7 +8,7 @@ for(const file of ['public/app.js','public/desktop/desktop.js']){
   const question={rpcId:'rpc-long',sessionId:'S',questions:[{id:'choice',header:'选择能力',question:'**完整的问题** [差异表](团队/差异表.md)\n'+('长说明 '.repeat(300))+'<img src=x onerror=bad>',multiSelect:true,options:[{label:'能力一',description:'详细说明'},{label:'能力二'}]}]}
   const button={dataset:{sessionQuestion:'rpc-long'},addEventListener:(event,fn)=>button[event]=fn},els=new Map()
   const $=id=>{if(!els.has(id))els.set(id,{innerHTML:'',scrollTop:12,classList:{toggle(){},remove(){},add(){}},querySelectorAll:selector=>selector==='[data-session-question]'?[button]:[]});return els.get(id)}
-  const ctx=vm.createContext({state:{current:'S',approvals:[],questions:[question]},$,window:{mdToHtml:md},esc:s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),t:key=>key,fitQuestionViewport(){}})
+  const ctx=vm.createContext({state:{current:'S',approvals:[],questions:[question]},$,window:{mdToHtml:md},esc:s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),t:key=>key,fitQuestionViewport(){},trapModalFocus(){}})
   for(const fn of ['function questionSummary(','function questionMarkup(','function openQuestionModal(',desktop?'function renderSessionPendingDesktop(':'function renderSessionPending('])vm.runInContext(section(source,fn),ctx)
   ctx[desktop?'renderSessionPendingDesktop':'renderSessionPending']()
   const card=$('session-pending').innerHTML
@@ -26,7 +26,7 @@ test('question Markdown keeps embedded HTML/UI fences as source',()=>{
 })
 test('a question resolved on another device closes only that question dialog',()=>{
  const source=fs.readFileSync('public/app.js','utf8').replaceAll('\r\n','\n'),hidden=[]
- const ctx=vm.createContext({state:{questions:[{rpcId:'old'},{rpcId:'new'}],questionModal:{rpcId:'new'}},$:id=>({classList:{add:()=>hidden.push(id)}}),clearPendingNotification(){},renderPending(){}})
+ const ctx=vm.createContext({state:{questions:[{rpcId:'old'},{rpcId:'new'}],questionModal:{rpcId:'new'}},$:id=>({classList:{add:()=>hidden.push(id)}}),clearPendingNotification(){},renderPending(){},closeQuestionModal:()=>hidden.push('modal-question')})
  vm.runInContext(section(source,'function onMuxFrame('),ctx)
  ctx.onMuxFrame({payload:{type:'question/resolved',questionRpcId:'old'}});assert.equal(hidden.length,0);assert.equal(ctx.state.questions.length,1)
  ctx.onMuxFrame({payload:{type:'question/resolved',questionRpcId:'new'}});assert.deepEqual(hidden,['modal-question']);assert.equal(ctx.state.questionModal,null)

@@ -48,7 +48,7 @@ files.push('slash-suggestions.js', 'slash-suggestions.css')
 files.push('host-queue.js', 'host-schedule.js', 'host-state.css')
 files.push('composer-tools.js', 'composer-tools.css', 'session-search.js', 'session-search.css',
   'session-management.js', 'session-management.css', 'plan-review.js', 'plan-review.css',
-  'turn-diff.js', 'turn-diff.css', 'bc-integration.css')
+  'turn-diff.js', 'turn-diff.css', 'whale-breach.js', 'bc-integration.css')
 const dirs = ['desktop', 'skins', 'vendor']
 
 await mkdir(dst, { recursive: true })

@@ -87,7 +87,7 @@ const state = {
   gatewayHealth: {},      // url -> /health 协议版本与能力声明
   selectingServer: false, // 防重入: 测速/切换中
   sessions: [],
-  sessionSort: LS.get('sessionSort', 'time') === 'workspace' ? 'workspace' : 'time',
+  sessionSort: LS.get('sessionSort', 'workspace') === 'time' ? 'time' : 'workspace',
   workspaceFilter: LS.get('workspaceFilterV1', ''),
   byId: new Map(),
   current: null,           // 当前打开的 sessionId
@@ -107,6 +107,8 @@ const state = {
   approvalRecordsServer: null,
   questions: [],           // 待处理提问
   queues: {},              // sessionId -> queue items
+  sessionsLoaded: false,   // C1-19: first session.list response settled
+  sessionsLoading: true,
   compactionBootAt: Date.now(),
   compactions: {},         // sessionId -> {active, phase, startedAt, message, source}
   pendingCommands: {},     // sessionId -> command name; waits briefly before showing generic progress
@@ -132,6 +134,7 @@ const state = {
   wbPinned: [],
   wbOpen: false,
   wbOpenProjects: {},
+  homeGroupOpen: {},
   subagentSessions: {}
 }
 
@@ -150,6 +153,7 @@ for (const key of ['server', 'token']) {
       window.DshImagePreview?.reset?.()
       clearTimeout(state.refreshTimer); state.refreshTimer = null
       state.sessions = []; state.byId.clear(); state.pendingProjections.clear(); state.runtimeErrors = new Map()
+      state.sessionsLoaded = false; state.sessionsLoading = true
       state.hostInfo = null
       resetRealtimeConnection()
       if (typeof planReviewController !== 'undefined') planReviewController?.reset?.()
@@ -186,6 +190,9 @@ for (const key of ['server', 'token']) {
       if (typeof document !== 'undefined') {
         document.getElementById('modal-workspace')?.classList.add('hidden')
         for (const id of ['modal-question', 'modal-new-session', 'modal-rename', 'modal-archive', 'modal-goal']) document.getElementById(id)?.classList.add('hidden')
+        /* C4-02: no blind release here. The trap observer drains each
+         * hidden modal by identity; a visible modal outside this list
+         * (e.g. file-preview) keeps its trap. */
         if (typeof renderPending === 'function') renderPending()
         if (typeof renderModelSettings === 'function') renderModelSettings()
         const generation = connectionGeneration
@@ -220,6 +227,7 @@ function toast(text, kind = '') {
 const CUSTOM_SELECT_TITLES = {
   'session-workspace-filter': 'workspace.select',
   'session-search-workspace': 'workspace.select',
+  'session-search-workspace-home': 'workspace.select',
   'session-sort': 'sessions.sortLabel',
   'fs-workspace': 'workspace.select',
   'mobile-enter-action': 'settings.mobileEnterTitle',
@@ -241,12 +249,44 @@ function syncCustomSelect(select) {
   trigger.setAttribute('aria-expanded', customSelectCurrent?.select === select ? 'true' : 'false')
 }
 
+/* The custom-select sheet can open above a focus-trapped modal or the group
+ * drawer. Snapshot whatever inert/aria-hidden state the backdrop+sheet carry
+ * at open, clear it while the sheet is up (options must stay clickable and
+ * focusable), and put the snapshot back on close. */
+function inertSnapshot(el) {
+  if (!el) return null
+  return {
+    el,
+    inert: 'inert' in el ? el.inert : undefined,
+    ariaHidden: typeof el.getAttribute === 'function' ? el.getAttribute('aria-hidden') : undefined,
+  }
+}
+
+function clearInert(el) {
+  if (!el) return
+  try {
+    if ('inert' in el) el.inert = false
+    else if (typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+  } catch {}
+}
+
+function restoreInertSnapshot(snapshot) {
+  if (!snapshot?.el) return
+  const el = snapshot.el
+  try {
+    if (snapshot.inert !== undefined) el.inert = snapshot.inert
+    else if (snapshot.ariaHidden == null && typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+    else if (snapshot.ariaHidden != null && typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', snapshot.ariaHidden)
+  } catch {}
+}
+
 function closeCustomSelect({ restoreFocus = true } = {}) {
   if (!$('custom-select-sheet')) return
   const previous = customSelectCurrent
   customSelectCurrent = null
   $('custom-select-backdrop').classList.add('hidden')
   $('custom-select-sheet').classList.add('hidden')
+  for (const snapshot of previous?.inertSnapshots || []) restoreInertSnapshot(snapshot)
   if (previous?.select) syncCustomSelect(previous.select)
   if (restoreFocus) previous?.trigger?.focus?.({ preventScroll: true })
 }
@@ -273,7 +313,12 @@ function openCustomSelect(select) {
   const trigger = select?._customSelectTrigger
   if (!select || !trigger || select.disabled) return
   syncCustomSelect(select)
-  customSelectCurrent = { select, trigger }
+  const backdrop = $('custom-select-backdrop')
+  const sheet = $('custom-select-sheet')
+  const inertSnapshots = [inertSnapshot(backdrop), inertSnapshot(sheet)].filter(Boolean)
+  clearInert(backdrop)
+  clearInert(sheet)
+  customSelectCurrent = { select, trigger, inertSnapshots }
   const titleKey = CUSTOM_SELECT_TITLES[select.id]
   $('custom-select-title').textContent = t(titleKey || 'select.choose')
   const options = $('custom-select-options')
@@ -862,6 +907,7 @@ function setCurrentAccessToken(value) {
   state.token = token
   LS.set('token', token)
   saveServers()
+  updateConnectHero()
   return true
 }
 
@@ -1408,6 +1454,327 @@ function keepGroupDrawerFocus(event) {
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
 }
 
+/* Hidden-opened .modal dialogs (C1-10, coverage C2-09, round-3 C3-01/C3-07):
+ * shared focus trap, mirroring the drawer trap above. Tab cycles inside the
+ * open modal, the background is inerted where the platform supports it
+ * (aria-hidden fallback), Escape closes through the modal's own close
+ * function, and closing returns focus to the element that opened the modal.
+ * Every .modal is covered: an observer traps on hidden->visible and
+ * releases on visible->hidden, so open sites that only toggle the class are
+ * trapped too. A body childList watcher attaches modals created at runtime
+ * (workspace-admin, LAN discovery) the moment they are appended, and
+ * releases them when their node is removed. Traps form an explicit stack:
+ * trapModalFocus pushes, releaseModalFocus(modal) removes that entry by
+ * identity (blind pop only as the no-argument fallback) and re-traps the
+ * modal underneath, so with three stacked dialogs closing C re-traps B (the
+ * actual modal below it), never the earliest id in the static list.
+ * The custom-select backdrop/sheet stay out of the inert list (like toast):
+ * the sheet opens above a trapped modal and must remain interactive. */
+const MODAL_TRAP_IDS = ['modal-approval', 'modal-question', 'modal-feedback', 'modal-feedback-success', 'modal-workspace', 'modal-new-session', 'modal-file-preview', 'modal-archive', 'modal-rename', 'modal-goal', 'modal-stats', 'modal-donate', 'modal-app-version-warning', 'modal-scan-live', 'modal-notes', 'modal-announcement', 'modal-announcement-history', 'modal-workspace-admin', 'modal-lan-discovery']
+const MODAL_TRAP_EXEMPT_IDS = new Set(['toast', 'custom-select-backdrop', 'custom-select-sheet'])
+let modalTrapReturnFocus = null
+let modalTrapActiveId = null
+let modalTrapBackground = []
+const modalTrapStack = []
+let modalTrapObserverStarted = false
+
+/* Each modal closes through its own path on Escape. Force-announcements
+ * refuse Escape dismissal, mirroring the Android back handler. */
+const MODAL_ESCAPE_CLOSERS = {
+  'modal-new-session': () => closeNewSessionModal(),
+  'modal-file-preview': () => closeFsPreview(),
+  'modal-question': () => closeQuestionModal(),
+  'modal-archive': () => closeArchiveConfirm(),
+  'modal-feedback': () => closeFeedbackModal(),
+  'modal-feedback-success': () => closeFeedbackSuccess(),
+  'modal-workspace': () => closeWorkspaceModal(),
+  'modal-workspace-admin': () => closeWorkspaceAdminModal(),
+  'modal-rename': () => closeRenameSession(),
+  'modal-goal': () => { $('modal-goal').classList.add('hidden') },
+  'modal-stats': () => { $('modal-stats').classList.add('hidden') },
+  'modal-donate': () => { $('modal-donate').classList.add('hidden') },
+  'modal-app-version-warning': () => closeAppVersionWarning(false),
+  'modal-scan-live': () => closeLiveScan(''),
+  'modal-notes': () => closeNotesModal(),
+  'modal-announcement': () => { if (!state.announcementItems.some(item => item.force)) closeAnnouncement(false) },
+  'modal-announcement-history': () => closeAnnouncementHistory(),
+  'modal-approval': () => { $('modal-approval').classList.add('hidden') },
+  /* C5-02: LAN discovery exposes no public close API (only mount(); its
+   * close() is private to the mount closure), so Escape delegates through
+   * the existing [data-lan-close] button seam - its click runs the full
+   * LAN cleanup (bridge cancel, identity trap release, node removal,
+   * focus back to the trigger). Needed when focus sits outside the modal
+   * (e.g. after a backdrop click), where LAN's own keydown never fires. */
+  'modal-lan-discovery': () => $('modal-lan-discovery')?.querySelector?.('[data-lan-close]')?.click?.(),
+}
+
+function modalFocusableElements(container) {
+  if (!container || typeof container.querySelectorAll !== 'function') return []
+  return [...container.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(element => typeof element.getClientRects !== 'function' || element.getClientRects().length)
+}
+
+function trapModalVisible(modal) {
+  return !!modal && modal.isConnected !== false && !modal.classList?.contains?.('hidden')
+}
+
+function modalTrapEntryIndex(modal) {
+  return modalTrapStack.findIndex(entry => entry.modal === modal || (modal?.id && entry.modal?.id === modal.id))
+}
+
+function syncModalTrapMirrors() {
+  const top = modalTrapStack[modalTrapStack.length - 1]
+  modalTrapActiveId = top?.modal?.id || null
+  modalTrapReturnFocus = top?.returnFocus || null
+}
+
+function focusTrapElement(element) {
+  if (element && typeof element.focus === 'function') { try { element.focus({ preventScroll: true }) } catch {} }
+}
+
+function restoreModalTrapBackground() {
+  for (const record of modalTrapBackground) {
+    const el = record.el
+    try {
+      if (record.inert !== undefined) el.inert = record.inert
+      else if (record.ariaHidden == null && typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+      else if (record.ariaHidden != null && typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', record.ariaHidden)
+    } catch {}
+  }
+  modalTrapBackground = []
+}
+
+function applyModalTrapBackground(modal) {
+  /* Restore first so every snapshot records the pre-trap state, then inert
+   * everything except the trapped modal (modals underneath stay inert). */
+  restoreModalTrapBackground()
+  const background = document.body?.children ? [...document.body.children] : []
+  for (const el of background) {
+    if (!el || el === modal || MODAL_TRAP_EXEMPT_IDS.has(el.id)) continue
+    modalTrapBackground.push({
+      el,
+      inert: 'inert' in el ? el.inert : undefined,
+      ariaHidden: typeof el.getAttribute === 'function' ? el.getAttribute('aria-hidden') : undefined,
+    })
+    try {
+      if ('inert' in el) el.inert = true
+      else if (typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', 'true')
+    } catch {}
+  }
+}
+
+function trappedModal() {
+  /* Stack order only: the topmost visible entry is the trapped modal.
+   * Every .modal reaches the stack (observer sync, childList attach, or
+   * an explicit trap at open), so no static list scan is needed - and a
+   * scan would route Tab/Escape into a visible-but-untrapped modal
+   * underneath the real top (C3-07). */
+  for (let index = modalTrapStack.length - 1; index >= 0; index -= 1) {
+    const modal = modalTrapStack[index].modal
+    if (trapModalVisible(modal)) return modal
+  }
+  return null
+}
+
+function trapModalFocus(modal, trigger = null) {
+  if (!modal) return
+  const existingIndex = modalTrapEntryIndex(modal)
+  if (existingIndex >= 0 && existingIndex === modalTrapStack.length - 1) {
+    /* Already the top trap (explicit open + observer drive): keep the
+     * original return element and the focus already placed inside. */
+    syncModalTrapMirrors()
+    return
+  }
+  let entry
+  if (existingIndex >= 0) {
+    /* Re-opened while buried underneath: promote to the top, preserving
+     * the entry's original return element. */
+    entry = modalTrapStack.splice(existingIndex, 1)[0]
+    if (trigger) entry.returnFocus = trigger
+  } else {
+    let returnFocus = trigger || null
+    if (!returnFocus) {
+      const active = document.activeElement
+      const inside = active && typeof modal.contains === 'function' ? modal.contains(active) : false
+      if (active && active !== document.body && !inside) returnFocus = active
+    }
+    if (!returnFocus && modalTrapStack.length) returnFocus = modalTrapStack[modalTrapStack.length - 1].returnFocus
+    entry = { modal, returnFocus }
+  }
+  modalTrapStack.push(entry)
+  syncModalTrapMirrors()
+  applyModalTrapBackground(modal)
+  focusTrapElement(modalFocusableElements(modal)[0] || modal)
+}
+
+/* C4-02: release by identity when the modal is known -
+ * releaseModalFocus(modal) removes exactly that entry wherever it sits
+ * in the stack and never pops a different modal on top of it. The
+ * no-argument / options-only form remains as a blind pop of the top for
+ * compatible call sites (named closers that hid their own modal). */
+function releaseModalFocus(modalOrOptions = null, optionsArg = null) {
+  let modal = null
+  let options = optionsArg && typeof optionsArg === 'object' ? optionsArg : {}
+  if (modalOrOptions && typeof modalOrOptions === 'object'
+    && !modalOrOptions.classList && !modalOrOptions.nodeType
+    && typeof modalOrOptions.querySelectorAll !== 'function' && modalOrOptions.id === undefined) {
+    options = modalOrOptions
+  } else if (modalOrOptions) modal = modalOrOptions
+  const { restoreFocus = true } = options
+  const hadTrap = modalTrapStack.length > 0 || modalTrapBackground.length > 0
+  let entry = null
+  if (modal) {
+    const entryIndex = modalTrapEntryIndex(modal)
+    if (entryIndex < 0) return false
+    entry = modalTrapStack.splice(entryIndex, 1)[0]
+    if (entryIndex < modalTrapStack.length) {
+      /* Buried entry: drop it silently; the top trap and its focus stay. */
+      syncModalTrapMirrors()
+      const top = modalTrapStack[modalTrapStack.length - 1]
+      if (top) applyModalTrapBackground(top.modal)
+      return true
+    }
+  } else {
+    entry = modalTrapStack.pop() || null
+  }
+  /* Entries already hidden (bulk-hide reset paths, class closes the
+   * observer has not processed yet) must not resurrect a trap. */
+  while (modalTrapStack.length && !trapModalVisible(modalTrapStack[modalTrapStack.length - 1].modal)) modalTrapStack.pop()
+  syncModalTrapMirrors()
+  if (modalTrapStack.length) {
+    const top = modalTrapStack[modalTrapStack.length - 1]
+    applyModalTrapBackground(top.modal)
+    const returned = restoreFocus && entry?.returnFocus && typeof top.modal.contains === 'function' && top.modal.contains(entry.returnFocus)
+      ? entry.returnFocus : null
+    focusTrapElement(returned || modalFocusableElements(top.modal)[0] || top.modal)
+  } else {
+    restoreModalTrapBackground()
+    if (restoreFocus) focusTrapElement(entry?.returnFocus)
+  }
+  return hadTrap
+}
+
+/* Page-level seam for separately loaded scripts whose modals are created
+ * at runtime (lan-discovery.js): every consumer guards its absence. */
+if (typeof window !== 'undefined' && window) window.DshModalTrap = { trap: trapModalFocus, release: releaseModalFocus }
+
+function trapTabInContainer(event, container) {
+  const targets = modalFocusableElements(container)
+  if (!targets.length) { event.preventDefault(); return }
+  const active = document.activeElement
+  const inside = active && typeof container.contains === 'function' ? container.contains(active) : targets.includes(active)
+  const first = targets[0]
+  const last = targets[targets.length - 1]
+  if (event.shiftKey && (!inside || active === first)) { event.preventDefault(); last.focus({ preventScroll: true }) }
+  else if (!event.shiftKey && (!inside || active === last)) { event.preventDefault(); first.focus({ preventScroll: true }) }
+}
+
+function keepTrappedModalFocus(event) {
+  /* The custom-select sheet sits above the trapped modal (or the drawer):
+   * Tab cycles inside the sheet only. Escape stays with the sheet's own
+   * handler, which closes the sheet without touching the modal underneath. */
+  if (customSelectCurrent) {
+    if (event.key === 'Tab') trapTabInContainer(event, $('custom-select-sheet'))
+    return
+  }
+  /* A modal that already handled the key itself (LAN discovery closes on
+   * its own Escape and preventDefaults) must not cascade into the modal
+   * underneath once its trap entry is released. */
+  if (event.defaultPrevented) return
+  const modal = trappedModal()
+  if (!modal) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    MODAL_ESCAPE_CLOSERS[modal.id]?.()
+    return
+  }
+  if (event.key !== 'Tab') return
+  trapTabInContainer(event, modal)
+}
+
+function syncModalTrap(modal) {
+  if (!modal || !modal.id || typeof modal.classList?.contains !== 'function') return
+  const visible = !modal.classList.contains('hidden')
+  const entryIndex = modalTrapEntryIndex(modal)
+  if (visible) {
+    if (entryIndex >= 0 && entryIndex === modalTrapStack.length - 1) return
+    /* The group drawer can host the new-session card outside the modal
+     * element; the drawer trap owns focus in that mounting. */
+    if (modal.id === 'modal-new-session') {
+      const card = typeof $ === 'function' ? $('new-session-card') : null
+      if (card && typeof modal.contains === 'function' && !modal.contains(card)) return
+    }
+    trapModalFocus(modal)
+    return
+  }
+  if (entryIndex < 0) return
+  if (entryIndex === modalTrapStack.length - 1) {
+    const returnFocus = modalTrapStack[entryIndex].returnFocus
+    releaseModalFocus(modal, { restoreFocus: false })
+    /* Final close (nothing underneath) returns focus even though the
+     * internal release suppressed it to re-trap a modal underneath. */
+    if (!modalTrapStack.length) focusTrapElement(returnFocus)
+    return
+  }
+  /* A buried modal hid while a top modal stayed open: drop its entry
+   * silently and keep the top trap (and its inert background) intact. */
+  modalTrapStack.splice(entryIndex, 1)
+  syncModalTrapMirrors()
+  const top = modalTrapStack[modalTrapStack.length - 1]
+  if (top) applyModalTrapBackground(top.modal)
+}
+
+function collectModalRoots(node) {
+  if (!node || node.nodeType !== 1) return []
+  if (typeof node.classList?.contains === 'function' && node.classList.contains('modal')) return [node]
+  if (typeof node.querySelectorAll !== 'function') return []
+  try { return [...node.querySelectorAll('.modal')] } catch { return [] }
+}
+
+function handleRemovedTrappedModal(modal) {
+  const entryIndex = modalTrapEntryIndex(modal)
+  if (entryIndex < 0) return
+  if (entryIndex === modalTrapStack.length - 1) { releaseModalFocus(modal, { restoreFocus: true }); return }
+  modalTrapStack.splice(entryIndex, 1)
+  syncModalTrapMirrors()
+  const top = modalTrapStack[modalTrapStack.length - 1]
+  if (top) applyModalTrapBackground(top.modal)
+}
+
+function initModalTrapObserver() {
+  if (modalTrapObserverStarted || typeof MutationObserver !== 'function' || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return
+  modalTrapObserverStarted = true
+  const observer = new MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === 'attributes' && record.attributeName === 'class') syncModalTrap(record.target)
+      else if (record.type === 'childList') {
+        /* Modals created at runtime (workspace-admin, LAN discovery) are
+         * appended after init: attach them when they appear. Removal of a
+         * trapped modal (LAN close removes its node) releases its entry. */
+        for (const node of record.addedNodes || []) {
+          for (const modal of collectModalRoots(node)) {
+            observer.observe(modal, { attributes: true, attributeFilter: ['class'] })
+            syncModalTrap(modal)
+          }
+        }
+        for (const node of record.removedNodes || []) {
+          for (const modal of collectModalRoots(node)) {
+            /* C4-03: drop the observer's strong reference to the detached
+             * node (runtime modals like LAN discovery are recreated per
+             * opening), then release its trap entry. */
+            if (typeof observer.unobserve === 'function') observer.unobserve(modal)
+            handleRemovedTrappedModal(modal)
+          }
+        }
+      }
+    }
+  })
+  const modals = [...document.querySelectorAll('.modal')]
+  for (const modal of modals) observer.observe(modal, { attributes: true, attributeFilter: ['class'] })
+  if (document.body) observer.observe(document.body, { childList: true, subtree: true })
+  for (const modal of modals) syncModalTrap(modal)
+}
+
 function renderServers() {
   const box = $('server-list')
   if (!box) return
@@ -1423,7 +1790,7 @@ function renderServers() {
       <div class="srv-group-head">
         <button class="srv-group-name" data-group-name="${esc(g)}"><span class="srv-group-label">${g === state.activeGroup ? '▾' : '▸'} ${esc(g)}</span><span class="srv-group-count">${list.length}</span></button>
         ${mixedToken ? `<button class="srv-group-sync mini-btn" data-sync-group="${esc(g)}" title="${I18N.lang === 'en' ? 'This group has mixed tokens; use the current connection token for all addresses' : '本组地址令牌不一致，点击用当前连接令牌统一'}">${I18N.lang === 'en' ? 'Sync token' : '统一令牌'}</button>` : ''}
-        <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" title="${t('groups.speedTest')}">⚡</button>
+        <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" title="${t('groups.speedTest')}" aria-label="${esc(t('groups.speedTest'))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg></button>
         <label class="switch small" title="${t('groups.autoSelect')}">
           <input type="checkbox" data-auto-group="${esc(g)}" ${auto ? 'checked' : ''}>
           <span class="slider"></span>
@@ -1952,7 +2319,7 @@ function onMuxFrame(full) {
   if (f.type === 'question/resolved') {
     clearPendingNotification(f)
     state.questions = state.questions.filter(q => q.rpcId !== f.questionRpcId)
-    if (state.questionModal?.rpcId === f.questionRpcId) { $('modal-question').classList.add('hidden'); state.questionModal = null }
+    if (state.questionModal?.rpcId === f.questionRpcId) { closeQuestionModal(); state.questionModal = null }
     renderPending(); if (typeof refreshPlanReview === 'function') refreshPlanReview(); return
   }
   if (f.type === 'session/queue') {
@@ -2138,6 +2505,7 @@ function onSessionEvent(sessionId, event, meta = {}) {
       if (state.current === sessionId) { updateCancelBtn(); renderSessionSub(); updateSessionStatus() }
     }
     noteSessionTurnTime(sessionId, event)
+    if (event.type === 'turn/end') persistLiveSessionDiffstat(sessionId)
     renderSessions()
     if (event.type === 'turn/start') state.runtimeErrors?.delete(sessionId)
     if (event.type === 'turn/end' && !meta.replay) scheduleSessionSync(sessionId)
@@ -2173,6 +2541,7 @@ async function refreshAll() {
 async function refreshSessions() {
   if(typeof restoreCachedSessionList==='function')restoreCachedSessionList()
   const connection = captureConnection(), request = ++sessionsRequest
+  if (!state.sessionsLoaded) state.sessionsLoading = true
   const v = await safeRpc('session.list', {}, t('err.sessionList'))
   if (!connection.valid() || request !== sessionsRequest) return
   if (!v) {
@@ -2182,12 +2551,16 @@ async function refreshSessions() {
       if (Array.isArray(cached) && cached.length) {
         state.sessions = cached
         state.byId = new Map(cached.map(s => [s.sessionId, s]))
-        renderSessions()
         toast(t('sessions.cacheFallback'), 'ok')
       }
     }
+    // The first request settled (even as a failure): C1-19 skeleton stands
+    // down and the single empty block may show.
+    state.sessionsLoaded = true; state.sessionsLoading = false
+    renderSessions()
     return
   }
+  state.sessionsLoaded = true; state.sessionsLoading = false
   state.sessions = v.items || []
   state.byId = new Map(state.sessions.map(s => [s.sessionId, s]))
   for (const [id, child] of Object.entries(state.subagentSessions || {})) {
@@ -2200,6 +2573,7 @@ async function refreshSessions() {
   writeSessionCache(state.sessions)
   if(typeof window!=='undefined')window.DshDoctorEntry?.consumeSessionLink(openSession,state.byId)
   renderSessions()
+  if (typeof refreshSessionSearchMounts === 'function') refreshSessionSearchMounts()
   refreshWorkbench()
   if (typeof sessionManager !== 'undefined') sessionManager?.hydrate?.()
 }
@@ -2469,7 +2843,10 @@ function orderedWorkspaceItems(items) {
 function orderedWorkspaceSessions(workspaceId, items) {
   const { value } = workbenchOrderScopeValue()
   const pinned = new Set(state.wbPinned || [])
-  const ordered = orderedItems(items, value.sessionIds?.[String(workspaceId)], item => item.sessionId)
+  const cached = value.sessionIds?.[String(workspaceId)]
+  // Without a pre-response cache the host account order (sessionIds) is the manual order.
+  const hostIds = workspaceById(workspaceId)?.sessionIds
+  const ordered = orderedItems(items, Array.isArray(cached) ? cached : hostIds, item => item.sessionId)
   // Host pinning outranks the client-side manual order in every grouped view.
   return ordered.sort((a, b) => Number(pinned.has(b.sessionId)) - Number(pinned.has(a.sessionId)))
 }
@@ -2478,19 +2855,144 @@ function saveWorkbenchOrder(mutator) {
   mutator(value)
   cacheWrite(WORKBENCH_ORDER_CACHE_KEY, store)
 }
+function sameOrderedIds(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+    && a.every((id, index) => String(id) === String(b[index]))
+}
+function sameRelativeOrder(returnedIds, targetIds) {
+  const returned = uniqueOrderedIds(returnedIds)
+  const returnedSet = new Set(returned)
+  const targetSet = new Set(uniqueOrderedIds(targetIds))
+  return sameOrderedIds(
+    returned.filter(id => targetSet.has(id)),
+    uniqueOrderedIds(targetIds).filter(id => returnedSet.has(id)),
+  )
+}
+function uniqueOrderedIds(ids) {
+  const seen = new Set()
+  return (Array.isArray(ids) ? ids : []).map(String).filter(id => {
+    if (!id || seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
+}
+// Selection-style diff: each move inserts one id before the id currently
+// occupying its target slot (DOM insertBefore semantics on the host).
+function orderMoves(currentIds, targetIds) {
+  const simulated = uniqueOrderedIds(currentIds)
+  const target = uniqueOrderedIds(targetIds).filter(id => simulated.includes(id))
+  const moves = []
+  for (let index = 0; index < target.length; index++) {
+    const id = target[index]
+    if (simulated[index] === id) continue
+    const from = simulated.indexOf(id)
+    if (from === -1) continue
+    moves.push({ id, beforeId: simulated[index] })
+    simulated.splice(from, 1)
+    simulated.splice(index, 0, id)
+  }
+  return moves
+}
+function workspaceOrderHostMoves(targetIds) {
+  const known = new Set(workspaceItems().map(w => String(w.workspaceId)))
+  const target = uniqueOrderedIds(targetIds).filter(id => known.has(id))
+  const current = orderedWorkspaceItems(workspaceItems()).map(w => String(w.workspaceId))
+  return orderMoves(current, target)
+}
+function workspaceSessionOrderHostMoves(workspaceId, targetIds) {
+  const workspace = workspaceById(workspaceId)
+  if (!workspace) return []
+  const accounted = (workspace.sessionIds || []).map(String)
+  const known = new Set(accounted)
+  const target = uniqueOrderedIds(targetIds).filter(id => known.has(id))
+  return orderMoves(accounted, target)
+}
+function dropCachedWorkspaceOrder(targetIds) {
+  const { store, value } = workbenchOrderScopeValue()
+  if (!sameOrderedIds(value.workspaceIds, targetIds)) return false
+  delete value.workspaceIds
+  cacheWrite(WORKBENCH_ORDER_CACHE_KEY, store)
+  return true
+}
+function dropCachedWorkspaceSessionOrder(workspaceId, targetIds) {
+  const { store, value } = workbenchOrderScopeValue()
+  const key = String(workspaceId)
+  if (!value.sessionIds || !sameOrderedIds(value.sessionIds[key], targetIds)) return false
+  delete value.sessionIds[key]
+  cacheWrite(WORKBENCH_ORDER_CACHE_KEY, store)
+  return true
+}
+// Serialize host order writes: a later drag's moves are computed against the
+// order displayed when it commits, which a queued earlier write establishes.
+let workspaceOrderSyncChain = Promise.resolve()
+function enqueueWorkspaceOrderSync(task) {
+  const run = workspaceOrderSyncChain.then(task, task)
+  workspaceOrderSyncChain = run.catch(() => {})
+  return run
+}
+// The local order cache is written at commit time (pre-response overlay) and
+// dropped once the host confirms; on any host failure it stays as the honest
+// per-device fallback and this never throws into the drag handler.
+function persistWorkspaceOrderToHost(moves, targetIds) {
+  return enqueueWorkspaceOrderSync(async () => {
+    try {
+      let returnedIds = null
+      for (const move of moves) {
+        const value = await rpc('workspace.insertBefore', {
+          workspaceId: move.id,
+          ...(move.beforeId ? { beforeWorkspaceId: move.beforeId } : {}),
+        })
+        if (!Array.isArray(value?.workspaceIds)) throw new Error(t('err.badResponse'))
+        returnedIds = value.workspaceIds
+      }
+      if (moves.length && !sameRelativeOrder(returnedIds, targetIds)) throw new Error(t('err.badResponse'))
+      if (moves.length) await refreshWorkbench()
+      if (dropCachedWorkspaceOrder(targetIds)) { renderWorkbench(); renderSessions() }
+    } catch {}
+  })
+}
+function persistWorkspaceSessionOrderToHost(workspaceId, moves, targetIds) {
+  return enqueueWorkspaceOrderSync(async () => {
+    try {
+      let returnedIds = null
+      for (const move of moves) {
+        const value = await rpc('workspace.insertSessionBefore', {
+          workspaceId: String(workspaceId),
+          sessionId: move.id,
+          ...(move.beforeId ? { beforeSessionId: move.beforeId } : {}),
+        })
+        if (!value?.workspace || String(value.workspace.workspaceId) !== String(workspaceId) || !Array.isArray(value.workspace.sessionIds)) {
+          throw new Error(t('err.badResponse'))
+        }
+        returnedIds = value.workspace.sessionIds
+      }
+      if (moves.length && !sameRelativeOrder(returnedIds, targetIds)) throw new Error(t('err.badResponse'))
+      if (moves.length) await refreshWorkbench()
+      if (dropCachedWorkspaceSessionOrder(workspaceId, targetIds)) { renderWorkbench(); renderSessions() }
+    } catch {}
+  })
+}
 function commitWorkspaceOrder(order) {
-  saveWorkbenchOrder(value => { value.workspaceIds = order.map(String) })
+  const targetIds = uniqueOrderedIds(order)
+  const moves = workspaceOrderHostMoves(targetIds)
+  saveWorkbenchOrder(value => { value.workspaceIds = targetIds })
   renderWorkbench()
   toast(t('wb.orderSaved'), 'ok')
+  return persistWorkspaceOrderToHost(moves, targetIds)
 }
 function commitWorkspaceSessionOrder(workspaceId, order) {
-  if (!workspaceId) return
+  if (!workspaceId) return Promise.resolve()
+  const targetIds = uniqueOrderedIds(order)
+  const moves = workspaceSessionOrderHostMoves(workspaceId, targetIds)
   saveWorkbenchOrder(value => {
     value.sessionIds ||= {}
-    value.sessionIds[String(workspaceId)] = order.map(String)
+    value.sessionIds[String(workspaceId)] = targetIds
   })
   renderWorkbench()
   toast(t('wb.orderSaved'), 'ok')
+  // Ungrouped path groups have no host account: their order stays cache-only.
+  if (!workspaceById(workspaceId)) return Promise.resolve()
+  return persistWorkspaceSessionOrderToHost(workspaceId, moves, targetIds)
 }
 function workspaceById(workspaceId) {
   return workspaceItems().find(w => w.workspaceId === workspaceId) || null
@@ -2498,14 +3000,36 @@ function workspaceById(workspaceId) {
 function workspaceOwnsSession(workspace, session) {
   if (!workspace || !session?.sessionId) return false
   if (String(session.workspaceId || '') === workspace.workspaceId) return true
-  if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.some(id => String(id) === String(session.sessionId))) return true
-  const cwdKey = wbPathKey(sessionCwd(session))
-  const workspaceKey = wbPathKey(workspace.path)
-  return !!cwdKey && !!workspaceKey && (cwdKey === workspaceKey || cwdKey.startsWith(workspaceKey.endsWith('/') ? workspaceKey : workspaceKey + '/'))
+  return Array.isArray(workspace.sessionIds) && workspace.sessionIds.some(id => String(id) === String(session.sessionId))
 }
 function workspaceForSession(session) {
   if (!session) return null
-  return workspaceItems().find(workspace => workspaceOwnsSession(workspace, session)) || null
+  const items = workspaceItems()
+  const explicitId = typeof session.workspaceId === 'string' ? session.workspaceId : ''
+  if (explicitId) {
+    const explicit = items.find(w => w.workspaceId === explicitId)
+    if (explicit) return explicit
+  }
+  if (!session.sessionId) return null
+  const claimants = items.filter(w => Array.isArray(w.sessionIds) && w.sessionIds.some(id => String(id) === String(session.sessionId)))
+  if (!claimants.length) return null
+  if (claimants.length === 1) return claimants[0]
+  // Duplicate claims can only arise from stale snapshots of nested
+  // registrations: the longest registered ancestor path of the session
+  // working directory wins, never the first claimant in list order. The
+  // directory path only breaks ties between registry claimants — it never
+  // grants membership on its own.
+  const sessionPath = wbPathKey(sessionCwd(session))
+  let best = claimants[0]
+  let bestScore = -1
+  for (const claimant of claimants) {
+    const ancestorPath = wbPathKey(claimant.path)
+    if (!ancestorPath) continue
+    const inside = !!sessionPath && (sessionPath === ancestorPath || sessionPath.startsWith(ancestorPath.endsWith('/') ? ancestorPath : ancestorPath + '/'))
+    const score = inside ? ancestorPath.length : 0
+    if (score > bestScore) { best = claimant; bestScore = score }
+  }
+  return best
 }
 function workspaceName(workspace) {
   return String(workspace?.title || wbBaseName(workspace?.path) || workspace?.path || '').trim()
@@ -2659,8 +3183,8 @@ function renderWorkbench() {
     const open = !!state.wbOpenProjects[id]
     const sessions = orderedWorkspaceSessions(id, (w.sessionIds || []).map(sid => state.byId.get(sid)).filter(isVisibleSession).filter(s => !archivedSet.has(s.sessionId)))
     const body = open ? `<div class="wb-sessions">${sessions.length ? sessions.map(s => `
-      <div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}" role="button" tabindex="0" aria-label="${esc(sessionLabelOf(s))}">
-        <button class="wb-session" type="button" data-wb-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}">
+      <div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}">
+        <button class="wb-session" type="button" data-wb-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}">
           <span class="wb-session-drag-handle" data-reorder-handle aria-hidden="true">⠿</span>
           <span class="wb-session-title">${esc(sessionLabelOf(s))}</span>
           <span class="wb-session-meta">${s.running ? esc(t('sessions.running')) : esc(fmtTime(sessionSortTime(s)))}</span>
@@ -2722,23 +3246,209 @@ function sessionWorkspaceOrderKey(s) {
   return String(workspace?.workspaceId || 'path:' + (sessionWorkspaceLabel(s) || WORKSPACE_UNGROUPED))
 }
 function commitWorkspaceGroupOrder(order) {
-  saveWorkbenchOrder(value => { value.workspaceIds = order.map(String) })
+  const targetIds = uniqueOrderedIds(order)
+  const moves = workspaceOrderHostMoves(targetIds)
+  saveWorkbenchOrder(value => { value.workspaceIds = targetIds })
   renderSessions()
   renderWorkbench()
   toast(t('wb.orderSaved'), 'ok')
+  return persistWorkspaceOrderToHost(moves, targetIds)
+}
+// HOME (UI-01/UI-03): pending approval/question is the one state that must
+// outrank every workspace group. Ownership itself stays with
+// workspaceForSession() — WS1 owns its semantics; this layer only renders it.
+function sessionNeedsInput(s) {
+  return !!s && (state.approvals.some(a => a.sessionId === s.sessionId) || state.questions.some(q => q.sessionId === s.sessionId))
+}
+function needsInputSessions(items) {
+  return (Array.isArray(items) ? items : []).filter(sessionNeedsInput)
+}
+function sessionHomeGroups(items) {
+  const groups = []
+  const byKey = new Map()
+  for (const session of Array.isArray(items) ? items : []) {
+    const workspace = workspaceForSession(session)
+    const key = workspace?.workspaceId || WORKSPACE_UNGROUPED
+    let group = byKey.get(key)
+    if (!group) {
+      group = workspace
+        ? { key, label: sessionWorkspaceName(session), path: sessionWorkspaceLabel(session), workspaceId: workspace.workspaceId, items: [] }
+        : { key, label: t('workspace.ungrouped'), path: sessionWorkspaceLabel(session), workspaceId: null, items: [] }
+      byKey.set(key, group)
+      groups.push(group)
+    }
+    group.items.push(session)
+  }
+  return groups
+}
+// Duplicate-show by decision: pending sessions get a compact shortcut section
+// at the top AND stay in their workspace groups below. Seeing/acting on what
+// waits for the user beats avoiding a repeated row (Paseo-style sidebar).
+function renderNeedsInputSection(items) {
+  const pending = needsInputSessions(items)
+  if (!pending.length) return ''
+  return `<div class="home-needs-input" data-needs-input-section>
+    <div class="session-group-label home-needs-input-label"><span class="session-group-icon" aria-hidden="true">●</span><span class="session-group-name">${esc(t('home.needsInput'))}</span></div>
+    ${pending.map(s => `<button class="wb-session home-needs-input-row" type="button" data-needs-input-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
+  </div>`
+}
+// C3-06: the host session list carries no per-session diffstat, so Ready
+// reads the last totals this client computed for each session. They are
+// persisted in localStorage (sessionDiffstatV1) whenever a session's
+// turn-diff view renders (updateComposerDiffstat) or its turn ends
+// (persistLiveSessionDiffstat), using the same totals
+// DshTurnDiff.sessionDiffstat returns for the live view.
+// Limitation: the map is capped at 50 sessions; recording a new one evicts
+// the least-recently-recorded entry, which then falls back to Done until
+// it is opened again. A session never opened on this client has no entry
+// until its turn-diff view renders once.
+function readPersistedDiffstats() {
+  if (typeof LS === 'undefined' || typeof LS.get !== 'function') return {}
+  try {
+    const parsed = JSON.parse(LS.get('sessionDiffstatV1', '') || '{}')
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch { return {} }
+}
+function persistedSessionDiffstat(sessionId) {
+  if (!sessionId) return null
+  const entry = readPersistedDiffstats()[sessionId]
+  const added = Number(entry?.added) || 0
+  const deleted = Number(entry?.deleted) || 0
+  return (added > 0 || deleted > 0) ? { added, deleted } : null
+}
+function persistSessionDiffstat(sessionId, stats) {
+  if (!sessionId || typeof LS === 'undefined' || typeof LS.set !== 'function') return false
+  const added = Number(stats?.added) || 0
+  const deleted = Number(stats?.deleted) || 0
+  if (!(added > 0 || deleted > 0)) return false
+  const map = readPersistedDiffstats()
+  delete map[sessionId]
+  map[sessionId] = { added, deleted }
+  const keys = Object.keys(map)
+  while (keys.length > 50) delete map[keys.shift()]
+  try { return LS.set('sessionDiffstatV1', JSON.stringify(map)) !== false } catch { return false }
+}
+function persistLiveSessionDiffstat(sessionId) {
+  /* C4-01: the live totals belong to the current session's view. A
+   * background session's turn/end must not record them under its own id. */
+  if (!sessionId || typeof state === 'undefined' || sessionId !== state.current
+    || typeof turnDiffController === 'undefined' || !turnDiffController?.isEnabled?.()
+    || typeof window === 'undefined') return false
+  const stats = window.DshTurnDiff?.sessionDiffstat?.(turnDiffController.view()?.turns)
+  return stats ? persistSessionDiffstat(sessionId, stats) : false
+}
+// C1-01/C1-03: home state sections from signals the client already holds —
+// needs = sessionNeedsInput, working = s.running, ready = a completed turn
+// that recorded file changes (diffstat > 0), done = the rest. Ready reads,
+// in order: a host-provided diffstat (s.diffstat / projections diffstat),
+// the persisted per-session totals above (so membership no longer depends
+// on state.current), then the live turn-diff totals for the current session.
+function sessionDiffstatOf(s) {
+  if (!s) return null
+  const raw = s.diffstat ?? s.projections?.values?.diffstat ?? null
+  const added = typeof raw === 'number' ? raw : Number(raw?.added) || 0
+  const deleted = typeof raw === 'number' ? 0 : Number(raw?.deleted) || 0
+  if (added > 0 || deleted > 0) return { added, deleted }
+  const persisted = persistedSessionDiffstat(s.sessionId)
+  if (persisted) return persisted
+  if (state.current === s.sessionId && typeof turnDiffController !== 'undefined' && turnDiffController?.isEnabled?.()
+    && typeof window !== 'undefined') {
+    const stats = window.DshTurnDiff?.sessionDiffstat?.(turnDiffController.view()?.turns)
+    if (stats) return stats
+  }
+  return null
+}
+function sessionHomeSection(s) {
+  if (sessionNeedsInput(s)) return 'needs'
+  if (s?.running) return 'working'
+  if (!s?.error && sessionDiffstatOf(s)) return 'ready'
+  return 'done'
+}
+function homeStateSections(items) {
+  const bySection = { ready: [], working: [], done: [] }
+  for (const session of Array.isArray(items) ? items : []) {
+    const section = sessionHomeSection(session)
+    if (bySection[section]) bySection[section].push(session)
+  }
+  // Empty sections are omitted entirely; needs-input sessions stay out of
+  // these three (their duplicate-show shortcut section renders above).
+  return ['ready', 'working', 'done']
+    .filter(key => bySection[key].length)
+    .map(key => ({ key, items: bySection[key] }))
+}
+const HOME_STATE_LABELS = { ready: 'home.readyToReview', working: 'home.working', done: 'home.done' }
+const HOME_STATE_ICONS = { ready: '✓', working: '●', done: '○' }
+function renderHomeStateSections(items) {
+  return homeStateSections(items).map(section => `<div class="home-state-section" data-home-state-section="${esc(section.key)}">
+    <div class="session-group-label home-state-label"><span class="session-group-icon" aria-hidden="true">${HOME_STATE_ICONS[section.key] || ''}</span><span class="session-group-name">${esc(t(HOME_STATE_LABELS[section.key]))}</span></div>
+    ${section.items.map(s => `<button class="wb-session home-state-row" type="button" data-home-state-session="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
+  </div>`).join('')
+}
+// C2-03: the state sections above are the single representation for
+// ready/working/done sessions. Only needs-input sessions keep workspace-group
+// membership below (their shortcut section is the deliberate duplicate-show),
+// so every session appears exactly once besides that shortcut.
+function homeMembershipSessions(items) {
+  const placed = new Set()
+  for (const section of homeStateSections(items)) {
+    for (const session of section.items) if (session?.sessionId) placed.add(session.sessionId)
+  }
+  return (Array.isArray(items) ? items : []).filter(session => !session?.sessionId || !placed.has(session.sessionId))
+}
+// C1-03: status is spoken text, never color alone. A recorded runtime error
+// reads Failed; s.error without one (turn ended in error) reads Interrupted,
+// mirroring the chat-head class in updateSessionStatus().
+function sessionStatusParts(s) {
+  const parts = []
+  if (!s) return parts
+  if ((state.wbPinned || []).includes(s.sessionId)) parts.push(t('sessions.pinned'))
+  if (s.running) parts.push(t('sessions.running'))
+  if (sessionNeedsInput(s)) parts.push(t('sessions.statusPending'))
+  const queueN = (state.queues?.[s.sessionId] || []).filter(i => i.placement === 'queued').length
+  if (queueN) parts.push(t('sessions.queueBadge', { n: queueN }))
+  const goal = goalOf(s)
+  if (goal) parts.push(t('sessions.goalBadge', { phase: goal.phase || '?' }))
+  if (s.error) parts.push(state.runtimeErrors?.has?.(s.sessionId) ? t('sessions.statusFailed') : t('sessions.statusInterrupted'))
+  return parts
+}
+function sessionRowLabel(s) {
+  const title = sessionLabelOf(s)
+  const parts = sessionStatusParts(s)
+  return parts.length ? `${title}, ${parts.join(', ')}` : title
+}
+// C1-19: pending until the first session.list response settles; a restored
+// cache counts as content, so the skeleton never replaces real rows.
+function sessionsListPending() {
+  return !state.sessionsLoaded && !(state.sessions || []).length
 }
 function sortedSessions() {
   const items = topLevelSessions()
   const pinned = new Set(state.wbPinned || [])
   const pinRank = session => pinned.has(session.sessionId) ? 0 : 1
   if (state.sessionSort === 'workspace') {
+    // Group order follows the host workspace order (workspaceItems() with
+    // only the pre-response cache overlay), never the session cwd string.
+    // Sessions without a registered workspace sort after all groups.
+    const hostRank = new Map(orderedWorkspaceItems(workspaceItems()).map((w, index) => [w.workspaceId, index]))
+    const ungroupedRank = hostRank.size
+    const rankOf = new Map(items.map(session => {
+      const workspace = workspaceForSession(session)
+      return [session, {
+        rank: workspace ? (hostRank.get(workspace.workspaceId) ?? ungroupedRank) : ungroupedRank + 1,
+        grouped: !!workspace,
+      }]
+    }))
     return items.sort((a, b) => {
       const byPin = pinRank(a) - pinRank(b)
       if (byPin) return byPin
-      const aw = sessionCwd(a) || '\uffff'
-      const bw = sessionCwd(b) || '\uffff'
-      const byWorkspace = aw.localeCompare(bw, undefined, { numeric: true, sensitivity: 'base' })
-      return byWorkspace || (sessionSortTime(b) - sessionSortTime(a))
+      const ka = rankOf.get(a)
+      const kb = rankOf.get(b)
+      if (ka.rank !== kb.rank) return ka.rank - kb.rank
+      if (!ka.grouped && !kb.grouped) {
+        const byPath = (sessionCwd(a) || '\uffff').localeCompare(sessionCwd(b) || '\uffff', undefined, { numeric: true, sensitivity: 'base' })
+        if (byPath) return byPath
+      }
+      return sessionSortTime(b) - sessionSortTime(a)
     })
   }
   return items.sort((a, b) => pinRank(a) - pinRank(b) || sessionSortTime(b) - sessionSortTime(a))
@@ -2762,56 +3472,56 @@ function renderSessions() {
       const title = sessionLabelOf(s)
       const isPinned = pinnedSet.has(s.sessionId)
       const goal = goalOf(s)
-      const pending = (state.approvals.some(a => a.sessionId === s.sessionId) || state.questions.some(q => q.sessionId === s.sessionId)) ? 'pending' : ''
+      const pending = sessionNeedsInput(s) ? 'pending' : ''
       const queueN = (state.queues[s.sessionId] || []).filter(i => i.placement === 'queued').length
       const dots = []
       if (s.running) dots.push('running')
       if (pending) dots.push('pending')
       const badge = goal ? `<span class="sc-badge ${goal.phase === 'active' ? 'goal-active' : ''}">${esc(t('sessions.goalBadge', { phase: goal.phase || '?' }))}</span>` : ''
       const queueBadge = queueN ? `<span class="sc-badge">${esc(t('sessions.queueBadge', { n: queueN }))}</span>` : ''
+      const pendingBadge = pending ? `<span class="sc-badge pending">${esc(t('sessions.statusPending'))}</span>` : ''
+      const errorBadge = s.error ? `<span class="sc-badge error">${esc(state.runtimeErrors?.has?.(s.sessionId) ? t('sessions.statusFailed') : t('sessions.statusInterrupted'))}</span>` : ''
+      const pinnedBadge = isPinned ? `<span class="sc-badge pinned">${esc(t('sessions.pinned'))}</span>` : ''
       const archiveButton = archivedSet.has(s.sessionId)
         ? `<button type="button" class="sc-archive-btn" data-unarchive-session="${esc(s.sessionId)}">${esc(t('session.unarchive'))}</button>`
         : `<button type="button" class="sc-archive-btn" data-archive-session="${esc(s.sessionId)}">${esc(t('session.archive'))}</button>`
-      return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}" role="button" tabindex="0" aria-label="${esc(sessionLabelOf(s))}">
-        <div class="session-card ${state.current === s.sessionId ? 'current' : ''}">
-        <div class="sc-title">${isPinned ? '<span class="sc-pin" aria-label="' + esc(t('sessions.pinned')) + '">📌</span> ' : ''}${esc(title)}</div>
-        <div class="sc-meta">
+      // C1-04: the swipe wrapper is inert (no role/tabindex); the card is a
+      // real <button> and the archive action is its sibling, never nested.
+      return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}">
+        <button type="button" class="session-card ${state.current === s.sessionId ? 'current' : ''}" data-session-open="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}">
+        <span class="sc-title">${esc(title)}</span>
+        <span class="sc-meta">
           <span class="sc-workspace" title="${esc(workspace)}">${esc(workspaceTitle)}</span>
           <span>${fmtTime(sessionSortTime(s))}</span>
-        </div>
-        ${dots.length || badge || queueBadge ? `<div class="sc-status">
+        </span>
+        ${dots.length || badge || queueBadge || pendingBadge || errorBadge || pinnedBadge ? `<span class="sc-status">
           ${dots.length ? `<span class="sc-dot ${dots.join(' ')}"></span>` : ''}
           ${s.running ? '<span>' + t('sessions.running') + '</span>' : ''}
-          ${badge}${queueBadge}
-        </div>` : ''}
+          ${pinnedBadge}${pendingBadge}${errorBadge}${badge}${queueBadge}
+        </span>` : ''}
         <span class="sc-arrow" aria-hidden="true">›</span>
-        </div>
+        </button>
         ${archiveButton}
       </div>`
   }
   const renderItems = (items) => {
     if (state.sessionSort !== 'workspace') return items.map(renderSession).join('')
-    const groups = []
-    const byKey = new Map()
-    for (const session of items) {
-      const key = sessionWorkspaceOrderKey(session)
-      let group = byKey.get(key)
-      if (!group) {
-        group = { key, label: sessionWorkspaceName(session), path: sessionWorkspaceLabel(session), items: [] }
-        byKey.set(key, group)
-        groups.push(group)
-      }
-      group.items.push(session)
-    }
+    const groups = sessionHomeGroups(items)
     const { value } = workbenchOrderScopeValue()
-    return orderedItems(groups, value.workspaceIds, group => group.key).map(group => `<div class="session-workspace-group" data-workspace-group="${esc(group.key)}" data-motion-key="${esc(group.key)}">
-      <div class="session-group-label" data-reorder-handle title="${esc(group.path)}"><span class="session-group-drag-handle" aria-hidden="true">⠿</span><span class="session-group-icon" aria-hidden="true">⌂</span><span class="session-group-name">${esc(group.label)}</span></div>
-      ${orderedWorkspaceSessions(group.key, group.items).map(renderSession).join('')}
-    </div>`).join('')
+    return orderedItems(groups, value.workspaceIds, group => group.key).map(group => {
+      const open = state.homeGroupOpen?.[group.key] !== false
+      return `<div class="session-workspace-group ${open ? 'open' : ''}" data-workspace-group="${esc(group.key)}" data-motion-key="${esc(group.key)}">
+      <div class="session-group-label" data-reorder-handle title="${esc(group.path)}"><span class="session-group-drag-handle" aria-hidden="true">⠿</span><button type="button" class="session-group-toggle" data-home-group-toggle="${esc(group.key)}" aria-expanded="${open}"><span class="session-group-chevron" aria-hidden="true">${open ? '▾' : '▸'}</span><span class="session-group-icon" aria-hidden="true">⌂</span><span class="session-group-name">${esc(group.label)}</span></button>${group.workspaceId ? `<button class="mini-btn session-group-new" type="button" data-home-new-workspace="${esc(group.workspaceId)}">＋ ${esc(t('wb.newSession'))}</button>` : ''}</div>
+      ${open ? orderedWorkspaceSessions(group.key, group.items).map(renderSession).join('') : ''}
+    </div>`
+    }).join('')
   }
   const divider = archived.length ? `<button class="archived-toggle" type="button" data-archived-toggle>${esc(showArchived ? t('wb.archivedShown') : t('wb.archivedHidden'))}</button>` : ''
-  const rows = renderItems(main) + divider + (showArchived ? renderItems(archived) : '')
-  const renderList = () => { list.innerHTML = rows || `<div class="empty">${esc(t('home.empty'))}</div>` }
+  const pendingList = sessionsListPending()
+  const skeletonRows = Array.from({ length: 3 }, () => '<div class="session-skeleton" aria-hidden="true"><span></span></div>').join('')
+  const rows = pendingList ? '' : renderNeedsInputSection(main) + renderHomeStateSections(main) + renderItems(homeMembershipSessions(main)) + divider + (showArchived ? renderItems(archived) : '')
+  if (pendingList) list.setAttribute('aria-busy', 'true'); else list.removeAttribute('aria-busy')
+  const renderList = () => { list.innerHTML = pendingList ? skeletonRows : rows }
   if (window.DshMotion?.relayout) window.DshMotion.relayout(list, '.session-swipe', renderList)
   else renderList()
   window.DshMotion?.bindLongPressReorder(list, '.session-workspace-group', {
@@ -2826,7 +3536,7 @@ function renderSessions() {
   list.classList.toggle('workspace-sorted', state.sessionSort === 'workspace')
   const sort = $('session-sort')
   if (sort) { sort.value = state.sessionSort; syncCustomSelect(sort) }
-  $('home-empty').classList.toggle('hidden', visible.length > 0)
+  $('home-empty').classList.toggle('hidden', visible.length > 0 || pendingList)
   const running = topLevelSessions().filter(s => s.running).length
   const pending = state.approvals.length + state.questions.length
   $('stat-strip').innerHTML = `
@@ -2908,6 +3618,11 @@ async function openSession(id) {
   $('btn-archive-session').classList.toggle('hidden', (state.wbArchived || []).includes(id))
   $('session-cards').innerHTML = ''
   renderSessionTitle(); renderSessionSub(); updateCancelBtn(); updateSessionStatus()
+  if (state.models && state.models.sessionId !== id) {
+    state.models.loaded = false; state.models.current = null; state.models.groups = []; state.models.sessionId = id
+    if (typeof updateComposerPills === 'function') updateComposerPills()
+  }
+  if (state.models && !state.models.loaded && !state.models.loading && typeof loadSessionModels === 'function') void loadSessionModels()
   renderSessionCards()
   $('history').innerHTML = '<div class="empty">' + t('history.loading') + '</div>'
   renderQueue()
@@ -3015,7 +3730,7 @@ function bindNativeBack() {
       const dialog = document.querySelector('dialog[open]')
       if (dialog) { dialog.close(); return }
       const openModal = [...document.querySelectorAll('.modal')].find(m => !m.classList.contains('hidden'))
-      if (openModal) { if (openModal.id === 'modal-notes') closeNotesModal(); else if (openModal.id === 'modal-archive') closeArchiveConfirm(); else if (openModal.id === 'modal-rename') closeRenameSession(); else if (openModal.id === 'modal-app-version-warning') closeAppVersionWarning(false); else if (openModal.id === 'modal-scan-live') closeLiveScan(''); else if (openModal.id === 'modal-announcement') { if (state.announcementItems.some(item => item.force)) return; closeAnnouncement(false); return } else openModal.classList.add('hidden'); return }   // 先关弹窗
+      if (openModal) { if (openModal.id === 'modal-notes') closeNotesModal(); else if (openModal.id === 'modal-archive') closeArchiveConfirm(); else if (openModal.id === 'modal-rename') closeRenameSession(); else if (openModal.id === 'modal-app-version-warning') closeAppVersionWarning(false); else if (openModal.id === 'modal-scan-live') closeLiveScan(''); else if (openModal.id === 'modal-question') closeQuestionModal(); else if (openModal.id === 'modal-new-session') closeNewSessionModal(); else if (openModal.id === 'modal-file-preview') closeFsPreview(); else if (openModal.id === 'modal-announcement') { if (state.announcementItems.some(item => item.force)) return; closeAnnouncement(false); return } else openModal.classList.add('hidden'); return }   // 先关弹窗
       if (!$('view-settings').classList.contains('hidden')) {
         if ($('settings-home').classList.contains('hidden')) showSettingsHome()
         else showView('view-home')
@@ -3079,13 +3794,24 @@ function updateContextRing() {
   ring.setAttribute('aria-label', detail)
 }
 
+/** Shortened workspace path for the chat header: last three segments, basename included. */
+function workspaceShortPath(path) {
+  const clean = String(path || '').replace(/[\\/]+$/, '')
+  if (!clean) return ''
+  const parts = clean.split(/[\\/]/).filter(Boolean)
+  if (parts.length <= 3) return clean.replace(/\\/g, '/')
+  return '…/' + parts.slice(-3).join('/')
+}
+
 function renderSessionSub() {
   const s = state.byId.get(state.current)
-  if (!s) { $('session-sub').textContent = ''; return }
+  if (!s) { $('session-sub').textContent = ''; $('session-sub').title = ''; updateComposerPills(); return }
   const workspace = s.cwd || ''
   const name = workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || workspace
-  $('session-sub').textContent = '📁 ' + (name || t('session.noWorkspace')) + '  ›'
+  const shown = workspaceShortPath(workspace) || name
+  $('session-sub').textContent = (shown || t('session.noWorkspace')) + '  ›'
   $('session-sub').title = workspace || t('session.noWorkspace')
+  updateComposerPills()
 }
 
 /** 顶栏状态: 运行中=蓝色流动渐变, 中断/出错=橙红渐变, 空闲=原样式 */
@@ -3656,16 +4382,16 @@ function eventHtml(entry, ctx = {}) {
   } else if (type === 'tool/call') {
     const name = data.name || data.toolName || t('tool.default')
     const step = (data.turn != null ? ` · turn ${data.turn}` : '') + (data.step != null ? `.${data.step}` : '')
-    inner = `<details class="tool" data-seq="${seq}"><summary>🔧 ${esc(name)}<span class="tool-meta-inline">${esc(step)}</span></summary><pre>${esc(safeJson(data.arguments ?? data.args ?? data.input ?? data))}</pre></details>`
+    inner = `<details class="tool" data-seq="${seq}"><summary>${esc(name)}<span class="tool-meta-inline">${esc(step)}</span></summary><pre>${esc(safeJson(data.arguments ?? data.args ?? data.input ?? data))}</pre></details>`
   } else if (type === 'tool/result') {
     const callId = data.callId || data.message?.source?.callId
     const name = (callId && ctx.toolNames?.get(callId)) || t('tool.result')
     const err = data.error || data.ok === false
-    inner = `<details class="tool result ${err ? 'error' : ''}" data-seq="${seq}"><summary>📦 ${esc(name)}<span class="tool-meta-inline">${t('tool.result')}</span></summary><pre>${esc(truncate(safeJson(data.result ?? data.output ?? data.message ?? data), 4000))}</pre></details>`
+    inner = `<details class="tool result ${err ? 'error' : ''}" data-seq="${seq}"><summary>${esc(name)}<span class="tool-meta-inline">${t('tool.result')}</span></summary><pre>${esc(truncate(safeJson(data.result ?? data.output ?? data.message ?? data), 4000))}</pre></details>`
   } else if (type === 'approval/asked') {
     const record = state.approvalRecords?.get(data.id)
     inner = record && window.DshApprovalRecords?.lineHtml(record, t)
-      || `<div class="approval-event">🔐 ${esc(data.toolName || t('tool.default'))}</div>`
+      || `<div class="approval-event">${esc(data.toolName || t('tool.default'))}</div>`
   } else if (type === 'agent/status') {
     const running = !!data.running
     inner = `<div class="event" data-seq="${seq}">${running ? t('event.taskStart') : t('event.taskEnd')}</div>`
@@ -3689,7 +4415,7 @@ function blockHtml(b,index=0,context={}) {
   }
   switch (b.type) {
     case 'text': return window.DshActivity.hasVisibleText(b.text) ? `<div class="md">${window.mdToHtml ? window.mdToHtml(b.text ?? '', { fileLinks: true, imageLabel: t('block.image'), copyCode: true, copyScope: window.DshChatCopy?.scope(state.history), copyCodeLabel: window.I18N?.lang === 'en' ? 'Copy code' : '复制代码' }) : esc(b.text ?? '')}</div>` : ''
-    case 'file': if (typeof window !== 'undefined' && window.DshChatFiles) return window.DshChatFiles.render(b); return `<div class="tool">📎 ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
+    case 'file': if (typeof window !== 'undefined' && window.DshChatFiles) return window.DshChatFiles.render(b); return `<div class="tool"><svg class="file-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg> ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
     case 'image': {
       if (b.attachment && window.DshImagePreview) return window.DshImagePreview.attachmentHtml(b.attachment, t('block.image'), state.current)
     const alt = b.name || b.filename || t('block.image')
@@ -3700,9 +4426,9 @@ function blockHtml(b,index=0,context={}) {
       return `<details class="tool"><summary>${t('block.thinking')}</summary><div class="tool-text">${esc(truncate(String(b.text ?? b.content ?? safeJson(b)), 6000))}</div></details>`
     case 'code': return window.DshChatCopy?.code(b.content ?? b.code ?? '', b.language || b.lang || '', { scope: window.DshChatCopy?.scope(state.history) }) || `<pre>${esc(b.content ?? b.code ?? '')}</pre>`
     case 'tool-call':
-      return `<details class="tool"><summary>🔧 ${esc(b.name || b.toolName || t('block.toolCall'))}</summary><pre>${esc(truncate(safeJson(b.arguments ?? b), 4000))}</pre></details>`
+      return `<details class="tool"><summary>${esc(b.name || b.toolName || t('block.toolCall'))}</summary><pre>${esc(truncate(safeJson(b.arguments ?? b), 4000))}</pre></details>`
     case 'tool-result':
-      return `<details class="tool result"><summary>📦 ${esc(b.name || b.toolName || t('block.toolResult'))}</summary><pre>${esc(truncate(safeJson(b.content ?? b), 4000))}</pre></details>`
+      return `<details class="tool result"><summary>${esc(b.name || b.toolName || t('block.toolResult'))}</summary><pre>${esc(truncate(safeJson(b.content ?? b), 4000))}</pre></details>`
     default: return `<details class="tool"><summary>${esc(t('block.unknown', { type: b.type || '?' }))}</summary><pre>${esc(truncate(safeJson(b), 2000))}</pre></details>`
   }
 }
@@ -4118,6 +4844,7 @@ let dictationController = null
 let composerTools = null
 let sessionSearchController = null
 let sessionSearchMount = null
+let homeSessionSearchMount = null
 let sessionSearchConnection = null
 let sessionManager = null
 let workspaceAdminMount = null
@@ -4641,20 +5368,36 @@ function sessionSearchAdapter() {
 function initSessionSearchUi() {
   if (!window.DshSessionSearch) return
   $('group-drawer-search')?.classList.remove('hidden')
+  // C1-02: mount at boot so the home search field is there on first paint,
+  // not only after the drawer shortcut is tapped. Drawer host is kept.
+  refreshDrawerSearch()
+}
+
+function refreshSessionSearchMounts() {
+  if (!sessionSearchController) return
+  sessionSearchController.syncCatalog()
+  sessionSearchMount?.refresh()
+  homeSessionSearchMount?.refresh()
 }
 
 function refreshDrawerSearch() {
   if (!sessionSearchConnection?.valid()) {
     sessionSearchController?.cancelSearch()
     sessionSearchMount?.destroy()
+    sessionSearchMount = null
+    homeSessionSearchMount?.destroy()
+    homeSessionSearchMount = null
     sessionSearchConnection = captureConnection()
     sessionSearchController = window.DshSessionSearch.init(sessionSearchAdapter())
     sessionSearchMount = window.DshSessionSearch.mount($('session-search-host'), sessionSearchController, {
       enhanceWorkspaceSelect: enhanceCustomSelect,
     })
+    if ($('home-session-search-host')) homeSessionSearchMount = window.DshSessionSearch.mount($('home-session-search-host'), sessionSearchController, {
+      enhanceWorkspaceSelect: enhanceCustomSelect,
+      idSuffix: '-home',
+    })
   }
-  sessionSearchController.syncCatalog()
-  sessionSearchMount?.refresh()
+  refreshSessionSearchMounts()
 }
 
 function workspaceRemovalConfirmation(request) {
@@ -4705,6 +5448,11 @@ function initSessionManagementUi() {
   updateBcControlLabels()
 }
 
+function closeWorkspaceAdminModal() {
+  $('modal-workspace-admin')?.classList.add('hidden')
+  releaseModalFocus()
+}
+
 function ensureWorkspaceAdminModal() {
   let modal = $('modal-workspace-admin')
   if (modal) return modal
@@ -4716,9 +5464,8 @@ function ensureWorkspaceAdminModal() {
   modal.setAttribute('aria-labelledby', 'workspace-admin-title')
   modal.innerHTML = `<div class="modal-card"><div id="workspace-admin-title" class="modal-title"></div><div class="modal-body" id="workspace-admin-host"></div><div class="modal-actions"><button type="button" class="btn subtle" data-workspace-admin-close></button></div></div>`
   document.body.append(modal)
-  const close = () => modal.classList.add('hidden')
   modal.addEventListener('click', event => {
-    if (event.target === modal || event.target.closest('[data-workspace-admin-close]')) close()
+    if (event.target === modal || event.target.closest('[data-workspace-admin-close]')) closeWorkspaceAdminModal()
   })
   modal.querySelector('[data-workspace-admin-close]').textContent = t('modal.close')
   modal.querySelector('#workspace-admin-title').textContent = t('workspace.manage')
@@ -4738,6 +5485,7 @@ function openWorkspaceAdmin() {
   modal.querySelector('#workspace-admin-title').textContent = t('workspace.manage')
   modal.querySelector('[data-workspace-admin-close]').textContent = t('modal.close')
   modal.classList.remove('hidden')
+  trapModalFocus(modal)
 }
 
 function refreshSessionAdminActions() {
@@ -4814,6 +5562,37 @@ function turnDiffHtmlFor(entry) {
   const turns = full.turns.filter(turn => turn.turn === turnNumber)
   if (!turns.length) return ''
   return `<div class="dr-diff-turn-slot" data-turn="${turnNumber}">${window.DshTurnDiff.viewHtml({ ...full, turns })}</div>`
+}
+
+function updateComposerDiffstat(view) {
+  const chip = $('composer-diffstat')
+  if (!chip || !turnDiffController) return null
+  const stats = turnDiffController.isEnabled()
+    ? window.DshTurnDiff?.sessionDiffstat?.((view || turnDiffController.view())?.turns)
+    : null
+  chip.classList.toggle('hidden', !stats)
+  if (!stats) return null
+  if (state.current) persistSessionDiffstat(state.current, stats)
+  const add = chip.querySelector('.composer-diffstat-add')
+  const del = chip.querySelector('.composer-diffstat-del')
+  if (add) add.textContent = '+' + stats.added
+  if (del) del.textContent = '−' + stats.deleted
+  chip.dataset.turn = String(stats.turn)
+  return stats
+}
+
+async function openLatestTurnDiff() {
+  if (!turnDiffController?.isEnabled()) return false
+  const stats = window.DshTurnDiff?.sessionDiffstat?.(turnDiffController.view()?.turns)
+  if (!stats) return false
+  const turn = stats.turn
+  const row = turnDiffController.view()?.turns.find(entry => entry.turn === turn)
+  if (row && !row.expanded) await turnDiffController.toggleTurn(turn)
+  if (state.current) renderHistory(false, 'keep')
+  requestAnimationFrame(() => {
+    document.querySelector(`.dr-diff-turn-slot[data-turn="${turn}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  })
+  return true
 }
 
 async function fetchHostChangesJson(path, query) {
@@ -4902,9 +5681,11 @@ function initReviewFeatures() {
         if (path && name) openFsPreview(path, name)
       },
       notify: (message, kind) => { if (message) toast(message, kind === 'err' ? 'err' : '') },
+      onView: view => updateComposerDiffstat(view),
     })
     turnDiffController.setEnabled(turnDiffEnabled())
     bindTurnDiffActions()
+    $('composer-diffstat')?.addEventListener('click', () => { void openLatestTurnDiff() })
   }
   initTurnDiffSetting()
 }
@@ -4950,6 +5731,41 @@ function currentPermissionPreset() {
   return typeof perms?.currentValue === 'string' ? perms.currentValue : ''
 }
 
+/** Display name of the current session model, '' until this session's models are loaded. */
+function currentModelLabel() {
+  const cur = state.models.current
+  if (!cur || (state.models.sessionId && state.models.sessionId !== state.current)) return ''
+  const provider = (state.models.groups || []).find(g => g.id === cur.provider)
+  const model = (provider?.models || []).find(m => m.id === cur.model)
+  return model?.name || cur.model || ''
+}
+
+/** Repaint the workflow composer pills (model + permission preset) from live state. */
+function updateComposerPills() {
+  const pill = $('workflow-models'), cap = pill?.querySelector('span')
+  if (pill && cap) {
+    const name = currentModelLabel()
+    cap.dataset.flowZh = name || '模型'
+    cap.dataset.flowEn = name || 'Model'
+    cap.textContent = name || (I18N.lang === 'en' ? 'Model' : '模型')
+    pill.title = name
+    /* SR must hear the actual model, not a generic label (C2-07). */
+    pill.setAttribute?.('aria-label', name
+      ? (I18N.lang === 'en' ? `Model: ${name}` : `模型：${name}`)
+      : (I18N.lang === 'en' ? 'Model and reasoning' : '模型与思考深度'))
+  }
+  const perm = $('workflow-permission'), pcap = perm?.querySelector('span')
+  if (perm && pcap) {
+    const value = currentPermissionPreset()
+    perm.hidden = !value
+    if (value) {
+      const label = value === 'auto' ? t('perm.autoLabel') : value
+      pcap.dataset.flowZh = label; pcap.dataset.flowEn = label; pcap.textContent = label
+      perm.title = t('perm.groupLabel') + ': ' + label
+    }
+  }
+}
+
 let permissionPresetRequest = 0
 function refreshPermissionPresets() {
   const submenu = $('permission-submenu')
@@ -4980,7 +5796,7 @@ function toggleComposerMenu() {
   $('btn-plus').classList.toggle('active', show)
   if (show) refreshPermissionPresets()
   if (show) void window.DshSlashSuggestions?.openPanel()
-  if (show && !state.models.loaded && !state.models.loading) loadSessionModels()
+  if (show && (!state.models.loaded || state.models.sessionId !== state.current) && !state.models.loading) loadSessionModels()
 }
 
 function isMobileDevice() {
@@ -5002,6 +5818,7 @@ async function loadSessionModels() {
     if (!valid()) return
     models.groups = v.groups || []
     models.current = v.current || null
+    models.sessionId = sessionId
     models.failures = v.failures || []
     models.loaded = true
   } catch (e) {
@@ -5014,6 +5831,7 @@ async function loadSessionModels() {
 }
 
 function renderModelMenu() {
+  updateComposerPills()
   const box = $('menu-models')
   if (!box) return
   if (state.models.loading) { box.innerHTML = '<span>' + t('models.loading') + '</span>'; return }
@@ -5036,6 +5854,7 @@ function renderModelMenu() {
   box.querySelectorAll('[data-model]').forEach(btn =>
     btn.addEventListener('click', () => selectSessionModel(btn.dataset.provider, btn.dataset.model)))
   renderEffortMenu()
+  updateComposerPills()
 }
 
 function renderEffortMenu() {
@@ -5087,6 +5906,7 @@ async function selectSessionEffort(effortId) {
   if (!connection.valid() || state.current !== sessionId || state.models !== models || models.request !== request) return
   if (v?.selected) {
     state.models.current = v.selected
+    models.sessionId = sessionId
     renderEffortMenu()
     toast(t('models.effortSwitched', { effort: effortId }), 'ok')
   }
@@ -5105,6 +5925,7 @@ async function selectSessionModel(provider, modelId) {
   if (!connection.valid() || state.current !== sessionId || state.models !== models || models.request !== request) return
   if (v?.selected) {
     state.models.current = v.selected
+    models.sessionId = sessionId
     renderModelMenu()
     toast(t('models.switched', { model: v.selected.model }), 'ok')
   }
@@ -5154,10 +5975,27 @@ async function confirmRenameSession() {
 function loadSessionPresets(prefix) {
   return window.DshSessionPresets.open({select:$(prefix+'-agent-preset'),hint:$(prefix+'-agent-preset-hint'),rpc,connection:captureConnection(),rendered:()=>syncCustomSelect($(prefix+'-agent-preset'))})
 }
+// Existing registrar (workflow "Use current folder"): register the folder the
+// Files view is already browsing. state.fs.path only ever holds a
+// gateway-normalized path inside the allowed roots (loadFs /fs/list), so it is
+// the payload as-is. Returns the registered workspace, or null on refusal.
+async function registerCurrentFolderAsWorkspace() {
+  const connection = captureConnection(), path = state.fs.path
+  if (!path) { toast(t('fs.registerNoFolder'), 'err'); return null }
+  try {
+    const value = await rpc('workspace.create', { path })
+    if (!connection.valid() || !value?.workspace) return null
+    state.wbProjects = [...state.wbProjects.filter(w => w.workspaceId !== value.workspace.workspaceId), value.workspace]
+    renderWorkspaceNavigation()
+    renderWorkbench()
+    renderSessions()
+    return value.workspace
+  } catch (error) { if (connection.valid()) toast(error.message, 'err'); return null }
+}
 async function newSession(preferredWorkspace = '') {
   if (!state.token) { showView('view-settings'); return }
   const connection = captureConnection()
-  if (await prepareNewSessionForm(preferredWorkspace, connection.valid)) $('modal-new-session').classList.remove('hidden')
+  if (await prepareNewSessionForm(preferredWorkspace, connection.valid)) { $('modal-new-session').classList.remove('hidden'); trapModalFocus($('modal-new-session')) }
 }
 async function prepareNewSessionForm(preferredWorkspace, current) {
   if (!workspaceItems().length) await refreshWorkbench()
@@ -5182,8 +6020,9 @@ function renderNewSessionWorkspace(preferredId = '') {
   $('new-session-create').disabled = !workspace
 }
 function closeNewSessionModal() {
-  if (isGroupDrawerPanel('new')) { setGroupDrawerPanel(''); return }
+  if (isGroupDrawerPanel('new')) { setGroupDrawerPanel(''); releaseModalFocus({ restoreFocus: false }); return }
   $('modal-new-session').classList.add('hidden')
+  releaseModalFocus()
 }
 async function createSessionInWorkspace() {
   if (createSessionInWorkspace.busy) return
@@ -5222,10 +6061,12 @@ function archiveSession(sessionId) {
   $('archive-session-title').textContent = titleOf(session)
   $('archive-session-workspace').textContent = sessionWorkspaceLabel(session)
   $('modal-archive').classList.remove('hidden')
+  trapModalFocus($('modal-archive'))
 }
 function closeArchiveConfirm() {
   archivePendingSessionId = null
   $('modal-archive').classList.add('hidden')
+  releaseModalFocus()
 }
 async function confirmArchiveSession() {
   const sessionId = archivePendingSessionId
@@ -5494,17 +6335,19 @@ function renderPending() {
     if (it.kind === 'approval') {
       const a = it.a
       const title = titleOf(state.byId.get(a.sessionId))
+      const expiry = approvalExpiryText(a)
+      const dangerLabel = approvalDangerLabel(a)
       return `<div class="pending-card approval" data-approval="${esc(a.approvalId)}">
         <div class="pc-title">${esc(t('pending.approvalTitle', { tool: a.toolName || t('tool.default') }))}</div>
-        <div class="pc-desc">${esc(approvalDetail(a))}</div>
+        <div class="pc-desc">${esc(approvalDetail(a))}</div>${expiry ? `<div class="pc-expiry deck-expiry" data-pc-expiry="${approvalExpiryMs(a)}">${esc(expiry)}</div>` : ''}${dangerLabel ? `<div class="deck-review-warn" role="alert">${esc(t('pending.dangerWarn'))}</div>` : ''}
         <div class="pc-session">${esc(title)}</div>
-        <div class="goal-actions"><button class="mini-btn" data-approve="1">${t('pending.allow')}</button><button class="mini-btn" data-approve="0">${t('pending.reject')}</button></div>
+        <div class="goal-actions"><button class="mini-btn${dangerLabel ? ' deck-decision-danger' : ''}" data-approve="1"${dangerLabel ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(dangerLabel)}"` : ''}>${t('pending.allow')}</button><button class="mini-btn" data-approve="0">${t('pending.reject')}</button></div>
       </div>`
     }
     const q = it.q
     const title = titleOf(state.byId.get(q.sessionId))
     return `<div class="pending-card question" data-question="${esc(q.rpcId)}">
-      <div class="pc-title">❓ ${esc(q.questions?.[0]?.question || t('notify.questionTitle'))}</div>
+      <div class="pc-title">${esc(q.questions?.[0]?.question || t('notify.questionTitle'))}</div>
       <div class="pc-desc">${q.questions?.length > 1 ? t('pending.questionCount', { n: q.questions.length }) : ''}</div>
       <div class="pc-session">${esc(title)}</div>
       <div class="goal-actions"><button class="mini-btn" data-answer="1">${t('pending.answer')}</button></div>
@@ -5512,7 +6355,7 @@ function renderPending() {
   }).join('') : '<div class="empty">' + t('pending.empty') + '</div>'
   list.querySelectorAll('[data-approve]').forEach(btn => {
     const card = btn.closest('[data-approval]')
-    btn.addEventListener('click', () => approveApproval(card?.dataset.approval || '', btn.dataset.approve === '1'))
+    btn.addEventListener('click', () => { if (btn.dataset.approve === '1' && armDangerousApproval(btn)) return; approveApproval(card?.dataset.approval || '', btn.dataset.approve === '1') })
   })
   list.querySelectorAll('[data-question]').forEach(btn =>
     btn.addEventListener('click', () => openQuestionModal(state.questions.find(q => q.rpcId === btn.dataset.question))))
@@ -5520,6 +6363,63 @@ function renderPending() {
   updatePendingBadge()
   renderGroupDrawerOperations()
   renderOverview()
+  if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker()
+}
+
+function approvalExpiryMs(item) {
+  const value = item?.expiresAt ?? item?.deadline
+  if (value == null || value === '') return null
+  const ms = typeof value === 'number' ? value : Date.parse(value)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function approvalExpiryText(item, now = Date.now()) {
+  const end = approvalExpiryMs(item)
+  if (end == null) return ''
+  if (end <= now) return t('pending.expired')
+  const seconds = Math.ceil((end - now) / 1000)
+  const mm = String(Math.floor(seconds / 60)).padStart(2, '0'), ss = String(seconds % 60).padStart(2, '0')
+  return t('pending.expiresIn', { time: mm + ':' + ss })
+}
+
+// C2-08: pending-card expiry counts down live (1s cadence, same pattern as
+// the deck ticker in session-deck.js). The interval exists only while a
+// [data-pc-expiry] row is in the DOM; past the deadline the label flips to
+// the existing pending.expired i18n text via approvalExpiryText.
+let pendingExpiryTimer = null
+function stopPendingExpiryTicker() {
+  if (pendingExpiryTimer != null) clearInterval(pendingExpiryTimer)
+  pendingExpiryTimer = null
+}
+function tickPendingExpiry() {
+  const els = document.querySelectorAll?.('[data-pc-expiry]') || []
+  if (!els.length) { stopPendingExpiryTicker(); return }
+  for (const el of els) {
+    const ms = Number(el.dataset?.pcExpiry)
+    if (Number.isFinite(ms)) el.textContent = approvalExpiryText({ expiresAt: ms })
+  }
+}
+function syncPendingExpiryTicker() {
+  if (document.querySelector?.('[data-pc-expiry]')) {
+    if (pendingExpiryTimer == null) pendingExpiryTimer = setInterval(tickPendingExpiry, 1000)
+  } else stopPendingExpiryTicker()
+}
+
+/** Confirmation label for high-risk approvals, or '' for ordinary one-tap approvals. */
+function approvalDangerLabel(a) {
+  const reason = String(a?.reason || '')
+  if (/^escalate sandbox to danger-full-access:/.test(reason)) return t('pending.confirmFullAccess')
+  if (/^Auto review (denied|rejected|failed)/.test(reason)) return t('pending.confirmDanger')
+  return ''
+}
+
+/** First tap on a dangerous approval only arms the button with its confirm label. */
+function armDangerousApproval(btn) {
+  if (!btn?.dataset?.deckConfirm || btn.dataset.deckArmed) return false
+  btn.dataset.deckArmed = '1'
+  btn.classList.add('is-armed')
+  btn.textContent = btn.dataset.deckConfirmLabel || btn.textContent
+  return true
 }
 
 function approvalDetail(a) {
@@ -5540,24 +6440,25 @@ function renderSessionPending() {
     ...state.questions.filter(q => q.sessionId === sessionId).map(q => ({ kind: 'question', item: q }))
   ]
   box.classList.toggle('hidden', !sessionId || !items.length)
-  if (!sessionId || !items.length) { box.innerHTML = ''; return }
+  if (!sessionId || !items.length) { box.innerHTML = ''; if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker(); return }
   box.innerHTML = `<div class="session-pending-head"><span>${esc(t('overview.attention'))}</span><span>${esc(t('pending.count', { n: items.length }))}</span></div><div class="session-pending-list">${items.map(({ kind, item }) => {
     if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, approvalDetail(item)) || `
       <div class="pc-title">${esc(item.toolName || t('tool.default'))}</div>
-      <div class="pc-desc">${esc(approvalDetail(item))}</div>
-      <div class="goal-actions"><button type="button" class="mini-btn" data-session-approve="1">${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
+      <div class="pc-desc">${esc(approvalDetail(item))}</div>${approvalExpiryText(item) ? `<div class="pc-expiry deck-expiry" data-pc-expiry="${approvalExpiryMs(item)}">${esc(approvalExpiryText(item))}</div>` : ''}${approvalDangerLabel(item) ? `<div class="deck-review-warn" role="alert">${esc(t('pending.dangerWarn'))}</div>` : ''}
+      <div class="goal-actions"><button type="button" class="mini-btn${approvalDangerLabel(item) ? ' deck-decision-danger' : ''}" data-session-approve="1"${approvalDangerLabel(item) ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(approvalDangerLabel(item))}"` : ''}>${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
     `}</article>`
     return `<button type="button" class="pending-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
-      <span class="question-card-head"><span class="pc-title">❓ ${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
+      <span class="question-card-head"><span class="pc-title">${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
       <span class="question-summary">${esc(questionSummary(item))}</span>
     </button>`
   }).join('')}</div>`
   box.querySelectorAll('[data-session-approve]').forEach(button => {
-    button.addEventListener('click', () => approveApproval(button.closest('[data-session-approval]')?.dataset.sessionApproval || '', button.dataset.sessionApprove === '1'))
+    button.addEventListener('click', () => { if (button.dataset.sessionApprove === '1' && armDangerousApproval(button)) return; approveApproval(button.closest('[data-session-approval]')?.dataset.sessionApproval || '', button.dataset.sessionApprove === '1') })
   })
   box.querySelectorAll('[data-session-question]').forEach(button => {
     button.addEventListener('click', () => openQuestionModal(state.questions.find(q => q.rpcId === button.dataset.sessionQuestion)))
   })
+  if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker()
 }
 
 async function approveApproval(id, allow) {
@@ -5633,6 +6534,12 @@ function openQuestionModal(q) {
   $('modal-question').classList.remove('hidden')
   $('question-body').scrollTop = 0
   fitQuestionViewport()
+  trapModalFocus($('modal-question'))
+}
+
+function closeQuestionModal() {
+  $('modal-question').classList.add('hidden')
+  releaseModalFocus()
 }
 
 async function submitQuestion() {
@@ -5672,7 +6579,7 @@ async function submitQuestion() {
     toast(t('question.stale'), 'err')
     state.questions = state.questions.filter(x => x.rpcId !== q.rpcId)
   }
-  if (state.questionModal === q) { $('modal-question').classList.add('hidden'); state.questionModal = null }
+  if (state.questionModal === q) { closeQuestionModal(); state.questionModal = null }
   renderPending()
 }
 
@@ -6056,6 +6963,13 @@ async function loadFs(dir, { silent = false, resetRoot = false } = {}) {
   }
 }
 
+/* Non-preview files download immediately on activation, so the row
+ * announces that action before it happens (C1-15). */
+function fsRowAriaLabel(name, isDir, preview) {
+  if (isDir || preview) return null
+  return t('fs.download') + ' ' + name
+}
+
 function renderFs(data) {
   $('fs-path').textContent = data.path || '~'
   const list = $('fs-list')
@@ -6066,14 +6980,15 @@ function renderFs(data) {
   list.innerHTML = data.entries.map(e => {
     const isDir = e.type === 'dir'
     const preview = !isDir && fsCanPreview(e.name, e.size)
-    return `<div class="fs-row" data-name="${esc(e.name)}" data-type="${esc(e.type)}" data-size="${Number(e.size) || 0}">
+    const rowLabel = fsRowAriaLabel(e.name, isDir, preview)
+    return `<button type="button" class="fs-row" data-name="${esc(e.name)}" data-type="${esc(e.type)}" data-size="${Number(e.size) || 0}"${rowLabel ? ` aria-label="${esc(rowLabel)}"` : ''}>
       <span class="fs-ico">${fsIconSvg(isDir)}</span>
       <span class="fs-meta">
         <span class="fs-name">${esc(e.name)}</span>
         <span class="fs-sub">${isDir ? t('fs.dir') : fmtSize(e.size)} · ${fmtFullTime(e.mtimeMs)}</span>
       </span>
       <span class="fs-arrow">${isDir || preview ? '›' : '↓'}</span>
-    </div>`
+    </button>`
   }).join('')
   list.querySelectorAll('.fs-row').forEach(row =>
     row.addEventListener('click', () => fsOpenEntry(row.dataset.name, row.dataset.type, Number(row.dataset.size))))
@@ -6136,6 +7051,7 @@ async function openFsPreview(pathValue, name) {
   $('file-preview-rendered').classList.add('hidden')
   $('file-preview-tabs').classList.add('hidden')
   $('modal-file-preview').classList.remove('hidden')
+  trapModalFocus($('modal-file-preview'))
   try {
     const res = await fetch(fsApiUrl('/preview', { path: pathValue }), { headers: fsHeaders() })
     if (res.status === 401) { closeFsPreview(); fsAuthError(401); return }
@@ -6172,21 +7088,41 @@ function closeFsPreview() {
   fsPreviewGeneration++
   state.fs.preview = null
   $('modal-file-preview').classList.add('hidden')
+  releaseModalFocus()
+}
+
+/* Progressbar semantics (C1-16): aria-valuenow tracks every update, while
+ * the polite live region repeats at most once per ~500ms so a fast upload
+ * does not flood screen readers. The visible text is not a live region. */
+let fsProgressLiveAt = 0
+function announceFsProgress(text, force = false) {
+  const live = $('fs-progress-live')
+  if (!live) return
+  const now = Date.now()
+  if (!force && now - fsProgressLiveAt < 500) return
+  fsProgressLiveAt = now
+  live.textContent = text
 }
 
 function showFsProgress(pct, loaded, total) {
+  const value = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)))
   $('fs-progress').classList.remove('hidden')
   $('fs-progress-bar').style.width = Math.max(2, Math.min(100, pct)) + '%'
-  $('fs-progress-text').textContent = `${pct}% · ${fmtSize(loaded)} / ${fmtSize(total)}`
+  $('fs-progress-track')?.setAttribute('aria-valuenow', String(value))
+  $('fs-progress-text').textContent = `${value}% · ${fmtSize(loaded)} / ${fmtSize(total)}`
+  announceFsProgress(value + '%')
 }
 
 function setFsProgressText(text) {
   $('fs-progress-text').textContent = text
+  announceFsProgress(text, true)
 }
 
 function hideFsProgress() {
   $('fs-progress').classList.add('hidden')
   $('fs-progress-bar').style.width = '0%'
+  $('fs-progress-track')?.setAttribute('aria-valuenow', '0')
+  fsProgressLiveAt = 0
 }
 
 function setFsButtons(show, paused = false) {
@@ -8417,6 +9353,14 @@ async function openModelConfigDocument() {
   if (value?.opened) toast(t('settings.modelOpenedConfig'), 'ok')
 }
 /* ---------------- 视图切换 ---------------- */
+/* First-run hero (C1-09): visible only while no token is stored. The
+ * buttons reuse the existing scanPair / pastePairLink actions verbatim. */
+function updateConnectHero() {
+  const hero = $('connect-hero')
+  if (!hero) return
+  hero.classList.toggle('hidden', !!state.token)
+}
+
 function showView(id, pluginRoute = 'manage') {
   state.composerFiles?.refresh()
   if (groupDrawerOpen()) closeGroupDrawer({ restoreFocus: false })
@@ -8450,6 +9394,7 @@ function showView(id, pluginRoute = 'manage') {
   if (id === 'view-plugins') openPluginPage(pluginRoute)
   else window.DshExtensions?.close()
   if (id === 'view-settings') showSettingsHome()
+  if (id === 'view-home') updateConnectHero()
   if(id==='view-activity')startOverviewDetection(true);else {overviewDetector?.pause();overviewPulse?.pause()}
 }
 
@@ -8473,6 +9418,94 @@ function showSettingsPage(name) {
   window.scrollTo(0, 0)
   if (name === 'model') void loadModelSettings()
   if (name === 'general' && typeof initTurnDiffSetting === 'function') initTurnDiffSetting()
+}
+
+/* Settings search (C1-08): the index is a live DOM scan taken when the
+ * search is used, covering settings-home and every settings-page-*
+ * subpage wherever workflow.js restructured the rows. The haystack keeps
+ * the rendered i18n name/description plus workflow's flowZh/flowEn pairs,
+ * so both languages match. Empty query -> no results, groups restored. */
+let settingsSearchRendered = []
+
+function settingsSearchText(el) {
+  const parts = [el.textContent || '']
+  if (el.dataset?.flowZh) parts.push(el.dataset.flowZh)
+  if (el.dataset?.flowEn) parts.push(el.dataset.flowEn)
+  el.querySelectorAll?.('[data-flow-zh],[data-flow-en]').forEach(node => {
+    if (node.dataset?.flowZh) parts.push(node.dataset.flowZh)
+    if (node.dataset?.flowEn) parts.push(node.dataset.flowEn)
+  })
+  return parts.join(' ').replace(/\s+/g, ' ')
+}
+
+function buildSettingsSearchIndex() {
+  const rows = document.querySelectorAll('#view-settings .setting-row, #view-settings .ds-setting-row, #view-settings .workflow-setting-link, #view-settings .workflow-button')
+  const entries = []
+  const seen = new Set()
+  for (const el of rows || []) {
+    if (!el || seen.has(el)) continue
+    seen.add(el)
+    if (el.hidden) continue
+    if (el.closest?.('#settings-search')) continue
+    if (el.closest?.('[data-settings-back]') || el.hasAttribute?.('data-settings-back')) continue
+    const title = el.querySelector?.('.setting-name,.ds-setting-name')?.textContent?.trim()
+      || el.textContent?.trim().split('\n')[0] || ''
+    if (!title) continue
+    const desc = el.querySelector?.('.setting-desc,.ds-setting-desc')?.textContent?.trim() || ''
+    const page = el.closest?.('[id^="settings-page-"]')
+    const group = el.dataset?.settingsGroup || (page?.id ? page.id.replace('settings-page-', '') : null)
+    entries.push({ el, title, desc, group, haystack: settingsSearchText(el).toLowerCase() })
+  }
+  return entries
+}
+
+function filterSettingsSearchEntries(entries, query) {
+  const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (!terms.length) return []
+  return (entries || []).filter(entry => {
+    const haystack = entry.haystack || `${entry.title || ''} ${entry.desc || ''}`.toLowerCase()
+    return terms.every(term => haystack.includes(term))
+  })
+}
+
+function clearSettingsSearchHighlight() {
+  document.querySelectorAll?.('.settings-search-highlight')?.forEach(el => el.classList?.remove('settings-search-highlight'))
+}
+
+function highlightSettingsSearchRow(el) {
+  clearSettingsSearchHighlight()
+  let node = el
+  while (node) {
+    if ('open' in node) node.open = true
+    node = node.parentElement
+  }
+  el.classList?.add('settings-search-highlight')
+  el.scrollIntoView?.({ block: 'center' })
+}
+
+function openSettingsSearchResult(entry) {
+  if (!entry?.el) return
+  clearSettingsSearchHighlight()
+  const group = entry.group
+  if (entry.el.dataset?.settingsGroup && group) { showSettingsPage(group); return }
+  if (group) showSettingsPage(group)
+  else showSettingsHome()
+  highlightSettingsSearchRow(entry.el)
+}
+
+function renderSettingsSearchResults(query) {
+  const box = $('settings-search-results')
+  const home = $('settings-home')
+  if (!box) return
+  const value = String(query || '').trim()
+  const entries = buildSettingsSearchIndex()
+  const matches = filterSettingsSearchEntries(entries, value).slice(0, 30)
+  settingsSearchRendered = matches
+  home?.classList.toggle('settings-search-active', !!value)
+  if (!value) { box.classList.add('hidden'); box.innerHTML = ''; return }
+  box.classList.remove('hidden')
+  if (!matches.length) { box.innerHTML = `<p class="settings-search-empty">${esc(t('settings.searchEmpty'))}</p>`; return }
+  box.innerHTML = matches.map((entry, index) => `<button type="button" class="settings-search-result" data-settings-search-result="${index}"><span class="settings-search-result-title">${esc(entry.title)}</span>${entry.desc ? `<span class="settings-search-result-desc">${esc(entry.desc)}</span>` : ''}</button>`).join('')
 }
 
 function updateConn() {
@@ -8635,10 +9668,25 @@ function applyPairUrl(url, options = {}) {
         if (relaySetupFor(connection) === setupId) void offerLocalRelayPairing(connection)
       })
     }
+    updateConnectHero()
     return true
   } catch {
     return false
   }
+}
+
+/* Paste-pair action shared by the settings row and the connect hero:
+ * clipboard text goes through the existing applyPairUrl path verbatim. */
+async function pastePairLink() {
+  let text = ''
+  try { text = (await navigator.clipboard?.readText?.()) || '' } catch {}
+  text = String(text).trim()
+  if (text && applyPairUrl(text, { confirmExisting: true })) {
+    toast(t('scan.paired'), 'ok')
+    openStreams(); refreshAll()
+    return
+  }
+  toast(t('settings.pastePairFailed'), 'err')
 }
 
 /** 拍照/相册得到的 dataUrl → 画到 canvas → jsQR 纯本地解码(不依赖任何谷歌服务) */
@@ -8963,6 +10011,7 @@ function initToken() {
   }
   if (globalThis.DSH_REMOTE_E2EE_DISABLED === true) disableE2eeState()
   $('token-desc').textContent = state.token ? t('token.savedLocal') : t('token.notSet')
+  updateConnectHero()
   $('server-desc').textContent = state.server || t('servers.defaultDesc')
 }
 
@@ -9298,6 +10347,7 @@ function bindUi() {
     if (state.current && typeof refreshPlanReview === 'function') refreshPlanReview()
     if (state.hostInfo) $('host-desc').textContent = hostDescriptionText(state.hostInfo)
     $('token-desc').textContent = state.token ? t('token.savedLocal') : t('token.notSet')
+    updateConnectHero()
   })
   $('btn-theme').addEventListener('click', openThemePanel)
   $('donate-close').addEventListener('click', () => $('modal-donate').classList.add('hidden'))
@@ -9328,11 +10378,8 @@ function bindUi() {
       if (first.matches('button')) first.focus({ preventScroll: true })
     }
   })
-  // 会话列表点击与键盘激活共享目标。
-  $('session-list').addEventListener('keydown', event => {
-    const card = event.target.closest('[data-session-swipe]')
-    if (card && event.target === card && ['Enter', ' '].includes(event.key)) { event.preventDefault(); void openSession(card.dataset.id) }
-  })
+  // 会话列表键盘激活: 卡片本身是原生 <button> (C1-04), Enter/Space 发出 click,
+  // 走与鼠标相同的委托处理; 同一委托先拦 Archive, Space 不会误触发归档。
   $('session-list').addEventListener('click', (e) => {
     if (swipeSuppressClickUntil > Date.now()) { swipeSuppressClickUntil = 0; return }
     if (e.target.closest('[data-archived-toggle]')) {
@@ -9350,6 +10397,30 @@ function bindUi() {
     if (unarchive) {
       e.stopPropagation()
       if (typeof unarchiveSessionFromList === 'function') void unarchiveSessionFromList(unarchive.dataset.unarchiveSession)
+      return
+    }
+    const groupNew = e.target.closest('[data-home-new-workspace]')
+    if (groupNew) {
+      e.stopPropagation()
+      void newSession(groupNew.dataset.homeNewWorkspace)
+      return
+    }
+    const needsInput = e.target.closest('[data-needs-input-session]')
+    if (needsInput) {
+      openSession(needsInput.dataset.needsInputSession)
+      return
+    }
+    const stateSession = e.target.closest('[data-home-state-session]')
+    if (stateSession) {
+      openSession(stateSession.dataset.homeStateSession)
+      return
+    }
+    const groupToggle = e.target.closest('[data-home-group-toggle]')
+    if (groupToggle) {
+      const key = groupToggle.dataset.homeGroupToggle
+      state.homeGroupOpen ||= {}
+      state.homeGroupOpen[key] = state.homeGroupOpen[key] === false ? true : false
+      renderSessions()
       return
     }
     const swipeRow = e.target.closest('[data-session-swipe]')
@@ -9430,6 +10501,7 @@ function bindUi() {
     else if (e.key === 'Escape' && isAppVersionWarningOpen()) closeAppVersionWarning(false)
   })
   $('btn-new-session').addEventListener('click', newSession)
+  $('home-empty-new')?.addEventListener('click', () => newSession())
   const workspaceActions = $('session-workspace-actions')
   document.addEventListener('click', event => {
     if (workspaceActions.open && (!workspaceActions.contains(event.target) || event.target.closest('button'))) {
@@ -9595,7 +10667,7 @@ function bindUi() {
   })
   // 提问
   $('question-submit').addEventListener('click', submitQuestion)
-  $('question-later').addEventListener('click', () => $('modal-question').classList.add('hidden'))
+  $('question-later').addEventListener('click', closeQuestionModal)
   window.visualViewport?.addEventListener('resize', fitQuestionViewport)
   window.visualViewport?.addEventListener('scroll', fitQuestionViewport)
   // goal
@@ -9649,12 +10721,22 @@ function bindUi() {
     if (group) { showSettingsPage(group.dataset.settingsGroup); return }
     if (e.target.closest('[data-settings-back]')) { showSettingsHome(); return }
   })
+  $('settings-search-input')?.addEventListener('focus', e => renderSettingsSearchResults(e.target.value))
+  $('settings-search-input')?.addEventListener('input', e => renderSettingsSearchResults(e.target.value))
+  $('settings-search-results')?.addEventListener('click', e => {
+    const result = e.target.closest('[data-settings-search-result]')
+    if (!result) return
+    openSettingsSearchResult(settingsSearchRendered[Number(result.dataset.settingsSearchResult)])
+  })
   $('btn-model-settings-refresh')?.addEventListener('click', () => loadModelSettings(true))
   $('btn-model-settings-open')?.addEventListener('click', openModelConfigDocument)
   $('model-settings-list')?.addEventListener('click', handleModelSettingsClick)
   $('model-settings-list')?.addEventListener('input', handleModelSettingsInput)
   $('btn-scan-camera').addEventListener('click', () => scanPair('CAMERA'))
   $('btn-scan-gallery').addEventListener('click', () => scanPair('PHOTOS'))
+  $('btn-paste-pair')?.addEventListener('click', () => pastePairLink())
+  $('connect-hero-scan')?.addEventListener('click', () => scanPair('CAMERA'))
+  $('connect-hero-paste')?.addEventListener('click', () => pastePairLink())
   $('scan-live-cancel')?.addEventListener('click', () => closeLiveScan(''))
   $('modal-scan-live')?.addEventListener('click', e => { if (e.target === $('modal-scan-live')) closeLiveScan('') })
   $('btn-change-token').addEventListener('click', () => {
@@ -9745,6 +10827,8 @@ function bindUi() {
     }
   })
   document.addEventListener('keydown', keepGroupDrawerFocus)
+  document.addEventListener('keydown', keepTrappedModalFocus)
+  initModalTrapObserver()
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#group-select')) closeGroupMenu()
   })
@@ -9970,6 +11054,9 @@ function bindUi() {
   // 文件页
   $('fs-up').addEventListener('click', fsUp)
   $('fs-new-workspace').addEventListener('click', openWorkspaceModal)
+  $('fs-register-workspace').addEventListener('click', async () => {
+    if (await registerCurrentFolderAsWorkspace()) toast(t('workspace.created'), 'ok')
+  })
   $('fs-refresh').addEventListener('click', () => { toast(t('common.refreshing')); loadFs() })
   $('fs-upload-btn').addEventListener('click', () => $('fs-file-input').click())
   $('fs-file-input').addEventListener('change', (e) => {
@@ -10013,6 +11100,7 @@ async function boot() {
   initToken()
   bindUi()
   if (typeof initBcFeatures === 'function') initBcFeatures()
+  if (typeof window !== 'undefined') window.DshWhaleBreach?.init?.()
   syncBgConfig()
   renderAnnouncementBoard()
   renderLangBtn()
@@ -10065,19 +11153,14 @@ function mountWorkflow() {
       pending: state.approvals.length + state.questions.length, busy: composerIsBusy(), sending: composerSending }),
     settings: name => { showView('view-settings'); showSettingsPage(name) },
     cloudRelayReady: () => pendingNavigationReady,
-    plugins: () => showView('view-plugins'), models: loadSessionModels, send: sendMessage,
+    plugins: () => showView('view-plugins'), models: loadSessionModels, permission: () => toggleComposerMenu(), send: sendMessage,
     feedback: openFeedbackModal,
     doctor: openDoctor,
     browse: () => { closeNewSessionModal(); showView('view-files') },
     register: async () => {
-      const connection=captureConnection(), path=state.fs.path
-      if(!path)return toast('请先选择主机目录','err')
-      try {
-        const value=await rpc('workspace.create',{path})
-        if(!connection.valid()||!value?.workspace)return
-        state.wbProjects=[...state.wbProjects.filter(w=>w.workspaceId!==value.workspace.workspaceId),value.workspace]
-        state.workspaceFilter=value.workspace.workspaceId;closeWorkspaceModal();await newSession()
-      }catch(error){if(connection.valid())toast(error.message,'err')}
+      const workspace = await registerCurrentFolderAsWorkspace()
+      if (!workspace) return
+      state.workspaceFilter = workspace.workspaceId; closeWorkspaceModal(); await newSession()
     },
     command: runSlashCommand, refresh: refreshAll, retry: () => { openStreams(); startOverviewDetection(true); void refreshAll() },
     operations: () => { const connection=captureConnection(); return { url:apiUrl,headers:{authorization:'Bearer '+connection.token},valid:connection.valid } },

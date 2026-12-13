@@ -1146,7 +1146,7 @@ function renderServers() {
       <div class="ds-srv-head">
         <button class="ds-srv-name" data-group-name="${esc(g)}" title="${t('ds.groupsSwitchHint')}"><span class="ds-srv-label">${g === state.activeGroup ? '▾' : '▸'} ${esc(g)}</span><span class="ds-srv-count">${list.length}</span></button>
         ${mixedToken ? `<button class="ds-mini" data-sync-group="${esc(g)}" title="${I18N.lang === 'en' ? 'This group has mixed tokens; use the current connection token for all addresses' : '本组地址令牌不一致，点击用当前连接令牌统一'}">${I18N.lang === 'en' ? 'Sync token' : '统一令牌'}</button>` : ''}
-        <button class="ds-mini" data-speed-group="${esc(g)}" title="${t('ds.speedTest')}">⚡</button>
+        <button class="ds-mini" data-speed-group="${esc(g)}" title="${t('ds.speedTest')}" aria-label="${esc(t('ds.speedTest'))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg></button>
         <label class="ds-switch" title="${t('ds.groupsAutoSelect')}"><input type="checkbox" data-auto-group="${esc(g)}" ${auto ? 'checked' : ''}><span class="ds-slider"></span></label>
         ${g !== '默认' ? `<button class="ds-mini" data-del-group="${esc(g)}" title="${t('ds.groupsDelete')}">✕</button>` : ''}
       </div>
@@ -2039,7 +2039,7 @@ function renderSessions() {
       const workspaceName = workspaceDisplayName(workspace)
       const title = sessionLabelOf(s)
       return `<button class="ds-session-item ${state.current === s.sessionId ? 'current' : ''}" data-id="${esc(s.sessionId)}">
-        <span class="ds-session-title">${pinnedSet.has(s.sessionId) ? '<span class="ds-session-pin" aria-label="' + esc(t('ds.pinnedSession')) + '">📌</span> ' : ''}${esc(title)}</span>
+        <span class="ds-session-title">${pinnedSet.has(s.sessionId) ? '<span class="ds-session-pin">' + esc(t('ds.pinnedSession')) + '</span> ' : ''}${esc(title)}</span>
         <span class="ds-session-workspace" title="${esc(workspace)}">⌂ ${esc(workspaceName)}</span>
         <span class="ds-session-meta"><span class="ds-session-dot ${s.running ? 'running' : ''}"></span>${fmtTime(sessionSortTime(s))}</span>
       </button>`
@@ -2463,10 +2463,10 @@ function blockHtml(b,index=0,context={}) {
   if (b.type === 'text') return window.DshActivity.hasVisibleText(b.text) ? `<div class="md">${window.mdToHtml ? window.mdToHtml(b.text ?? '', { fileLinks: true, imageLabel: t('block.image'), copyCode: true, copyScope: window.DshChatCopy?.scope(state.history), copyCodeLabel: window.I18N?.lang === 'en' ? 'Copy code' : '复制代码' }) : esc(b.text ?? '')}</div>` : ''
   if (b.type === 'code') return window.DshChatCopy?.code(b.content ?? b.code ?? '', b.language || b.lang || '', { scope: window.DshChatCopy?.scope(state.history) }) || `<pre><code>${esc(b.content ?? b.code ?? '')}</code></pre>`
   if (b.type === 'file' && typeof window !== 'undefined' && window.DshChatFiles) return window.DshChatFiles.render(b)
-  if (b.type === 'file') return `<div class="ds-tool">📎 ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
+  if (b.type === 'file') return `<div class="ds-tool"><svg class="file-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg> ${esc(b.attachment?.name || b.name || 'file')} <small>${esc(b.attachment?.bytes ?? b.bytes ?? '')} bytes</small></div>`
   if (b.type === 'thinking' || b.type === 'reasoning') return `<details><summary>${esc(t('block.thinking'))}</summary><div style="opacity:.82">${esc(b.text ?? b.content ?? '')}</div></details>`
-  if (b.type === 'tool-call') return `<div>🔧 ${esc(b.name || '')}</div>`
-  if (b.type === 'tool-result') return `<div>📦</div>`
+  if (b.type === 'tool-call') return `<div>${esc(b.name || '')}</div>`
+  if (b.type === 'tool-result') return `<div></div>`
   if (b.type === 'image') {
     if (b.attachment && window.DshImagePreview) return window.DshImagePreview.attachmentHtml(b.attachment, t('block.image'), state.current)
     const alt = b.name || b.filename || t('block.image')
@@ -2513,19 +2513,19 @@ function eventHtml(entry) {
   if (type === 'tool/call') {
     const name = data.name || data.toolName || t('ds.toolDefault')
     const step = (data.turn != null ? ` · turn ${data.turn}` : '') + (data.step != null ? `.${data.step}` : '')
-    return `<details class="ds-tool"><summary>🔧 ${esc(name)}${esc(step)}</summary><pre>${esc(safeJson(data.arguments ?? data.args ?? data.input ?? data))}</pre></details>`
+    return `<details class="ds-tool"><summary>${esc(name)}${esc(step)}</summary><pre>${esc(safeJson(data.arguments ?? data.args ?? data.input ?? data))}</pre></details>`
   }
   if (type === 'tool/result') {
     const callId = data.callId || data.message?.source?.callId || ''
     const text = data.text || data.content || safeJson(data.message?.content ?? data)
-    return `<details class="ds-tool"><summary>📦 ${esc(callId)}</summary><pre>${esc(safeJson(text))}</pre></details>`
+    return `<details class="ds-tool"><summary>${esc(callId)}</summary><pre>${esc(safeJson(text))}</pre></details>`
   }
   if (type === 'approval/asked') {
     const record = state.approvalRecords?.get(data.id)
     if (record && window.DshApprovalRecords) return window.DshApprovalRecords.lineHtml(record, t)
-    return `<div class="approval-event">🔐 ${esc(data.toolName || t('ds.toolDefault'))}</div>`
+    return `<div class="approval-event">${esc(data.toolName || t('ds.toolDefault'))}</div>`
   }
-  if (type === 'question/asked') return `<div class="ds-tool">❓ ${esc(data.question || '')}</div>`
+  if (type === 'question/asked') return `<div class="ds-tool">${esc(data.question || '')}</div>`
   return `<div class="ds-tool">${esc(type)}</div>`
 }
 function canForkTurnResult() {
@@ -3040,13 +3040,13 @@ function renderSessionPendingDesktop() {
   if (!sessionId || !items.length) { box.innerHTML = ''; return }
   box.innerHTML = `<div class="ds-session-pending-head"><span>${esc(t('ds.attention'))}</span><span>${items.length}</span></div><div class="ds-session-pending-list">${items.map(({ kind, item }) => {
     if (kind === 'approval') return `<article class="ds-notif-card" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, desktopApprovalDetail(item)) || `
-      <div class="ds-notif-head">🔐 ${t('ds.approvalTitle')}</div>
+      <div class="ds-notif-head">${t('ds.approvalTitle')}</div>
       <div class="ds-notif-title">${esc(item.toolName || t('ds.toolDefault'))}</div>
       <div class="ds-notif-body">${esc(desktopApprovalDetail(item))}</div>
       <div class="ds-notif-actions"><button type="button" class="ds-btn allow" data-session-approve="1">${t('ds.allow')}</button><button type="button" class="ds-btn reject" data-session-approve="0">${t('ds.reject')}</button></div>
     `}</article>`
     return `<button type="button" class="ds-notif-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
-      <span class="ds-question-card-head"><span class="ds-notif-head">❓ ${esc(item.questions?.[0]?.header || t('ds.questionNotify'))}</span><span class="ds-btn">${t('ds.submit')}</span></span>
+      <span class="ds-question-card-head"><span class="ds-notif-head">${esc(item.questions?.[0]?.header || t('ds.questionNotify'))}</span><span class="ds-btn">${t('ds.submit')}</span></span>
       <span class="ds-question-summary">${esc(questionSummary(item))}</span>
     </button>`
   }).join('')}</div>`
@@ -3116,7 +3116,7 @@ function renderNotifStack() {
       const a = it.a
       const reason = desktopApprovalDetail(a)
       return `<div class="ds-notif-card" data-approval="${esc(a.approvalId)}" tabindex="0">
-        <div class="ds-notif-head">🔐 ${t('ds.approvalTitle')} · ${esc(serverLabel())} · ${fmtTime(a.time || Date.now())}</div>
+        <div class="ds-notif-head">${t('ds.approvalTitle')} · ${esc(serverLabel())} · ${fmtTime(a.time || Date.now())}</div>
         <div class="ds-notif-title">${esc(a.toolName || t('ds.toolDefault'))}</div>
         <div class="ds-notif-body">${esc(reason.slice(0, 500))}</div>
         <div class="ds-notif-actions">
@@ -3129,7 +3129,7 @@ function renderNotifStack() {
     const q = it.q
     const text = q.questions?.map(x => x.question).join(' / ') || ''
     return `<div class="ds-notif-card question" data-question="${esc(q.rpcId)}" tabindex="0">
-      <div class="ds-notif-head">❓ ${t('ds.questionNotify')} · ${esc(serverLabel())} · ${fmtTime(q.time || Date.now())}</div>
+      <div class="ds-notif-head">${t('ds.questionNotify')} · ${esc(serverLabel())} · ${fmtTime(q.time || Date.now())}</div>
       <div class="ds-notif-title">${esc(text.slice(0, 120))}</div>
       <div class="ds-notif-actions">
         <button class="ds-btn" data-open-question>${t('ds.submit')}</button>
@@ -4659,7 +4659,7 @@ function updateSessionActions() {
     const s = state.byId.get(state.current)
     $('ds-title').textContent = s ? titleOf(s) : t('ds.sessions')
     const workspace = s?.cwd || ''
-    $('ds-workspace').textContent = '📁 ' + (workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || t('ds.noWorkspace')) + '  ›'
+    $('ds-workspace').textContent = (workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || t('ds.noWorkspace')) + '  ›'
     $('ds-workspace').title = workspace
     $('ds-workspace').classList.remove('hidden')
     $('ds-session-status').textContent = recoveryLabel()

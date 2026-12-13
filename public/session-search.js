@@ -101,18 +101,25 @@
       const match = workspaces.find(workspace => workspace.workspaceId === explicit)
       if (match) return match
     }
-    if (sessionId) {
-      const member = workspaces.find(workspace => workspace.sessionIds.some(id => id === sessionId))
-      if (member) return member
+    if (!sessionId) return null
+    const claimants = workspaces.filter(workspace => workspace.sessionIds.some(id => id === sessionId))
+    if (!claimants.length) return null
+    if (claimants.length === 1) return claimants[0]
+    // Duplicate claims can only arise from stale snapshots of nested
+    // registrations: the longest registered ancestor path of the session
+    // cwd wins, never the first claimant in list order. The cwd path only
+    // breaks ties between registry claimants — it never grants membership.
+    const sessionPath = pathKey(session.cwd)
+    let best = claimants[0]
+    let bestScore = -1
+    for (const claimant of claimants) {
+      const ancestorPath = pathKey(claimant.path)
+      if (!ancestorPath) continue
+      const inside = !!sessionPath && (sessionPath === ancestorPath || sessionPath.startsWith(ancestorPath.endsWith('/') ? ancestorPath : ancestorPath + '/'))
+      const score = inside ? ancestorPath.length : 0
+      if (score > bestScore) { best = claimant; bestScore = score }
     }
-    const cwdKey = pathKey(session.cwd)
-    if (!cwdKey) return null
-    for (const workspace of workspaces) {
-      const workspaceKey = pathKey(workspace.path)
-      if (!workspaceKey) continue
-      if (cwdKey === workspaceKey || cwdKey.startsWith(workspaceKey.endsWith('/') ? workspaceKey : workspaceKey + '/')) return workspace
-    }
-    return null
+    return best
   }
 
   /**
@@ -488,11 +495,16 @@
     return `${statusHtml(value)}${results}${footer}`
   }
 
-  /** Pure markup for the whole search panel; safe to render with innerHTML. */
-  function renderSearchHtml(state = {}) {
+  /** Pure markup for the whole search panel; safe to render with innerHTML.
+   * options.idSuffix uniquifies the workspace select id/label pair for a
+   * second mount of the same controller (drawer + home, C1-02/C2-20), so the
+   * final id is correct before enhanceWorkspaceSelect derives the custom
+   * trigger id and picker title from it. */
+  function renderSearchHtml(state = {}, options = {}) {
     const value = state || {}
     const status = value.status || STATUS.IDLE
     const archived = value.includeArchived === true
+    const workspaceSelectId = 'session-search-workspace' + (options.idSuffix ? String(options.idSuffix) : '')
     return `<section class="dr-search" data-dr-search data-status="${esc(status)}">
       <form class="dr-search-form" data-dr-search-form role="search" autocomplete="off">
         <label class="dr-search-field dr-search-query-field">
@@ -500,8 +512,8 @@
           <input class="dr-search-input" data-dr-search-input type="search" name="dr-search-query" maxlength="${MAX_QUERY_CHARS}" value="${esc(value.query || '')}" placeholder="${esc(text('标题、会话 ID 或历史正文', 'Title, session ID or history content'))}">
         </label>
         <div class="dr-search-field dr-search-workspace-field">
-          <label for="session-search-workspace" class="dr-search-label">${esc(text('工作区', 'Workspace'))}</label>
-          <select id="session-search-workspace" class="dr-search-workspace" data-dr-search-workspace>${renderWorkspaceOptions(value)}</select>
+          <label for="${esc(workspaceSelectId)}" class="dr-search-label">${esc(text('工作区', 'Workspace'))}</label>
+          <select id="${esc(workspaceSelectId)}" class="dr-search-workspace" data-dr-search-workspace>${renderWorkspaceOptions(value)}</select>
         </div>
         <label class="dr-search-check"><input type="checkbox" data-dr-search-archived${archived ? ' checked' : ''}> ${esc(text('包含归档', 'Include archived'))}</label>
         <button type="submit" class="dr-search-submit" data-dr-search-submit${status === STATUS.LOADING ? ' disabled' : ''}>${esc(searchButtonText(status))}</button>
@@ -845,7 +857,11 @@
       const workspace = element.querySelector?.('[data-dr-search-workspace]')
       if (!options.enhanceWorkspaceSelect || !workspace || english !== isEnglish()) {
         english = isEnglish()
-        element.innerHTML = renderSearchHtml(state)
+        /* C2-20: the idSuffix is baked into the template before enhance runs,
+         * so enhanceCustomSelect derives the trigger id and picker title from
+         * the final select id (renaming afterwards left duplicate trigger ids
+         * and the generic picker title on the home mount). */
+        element.innerHTML = renderSearchHtml(state, { idSuffix: options.idSuffix })
         workspaceMarkup = renderWorkspaceOptions(state)
         const select = element.querySelector?.('[data-dr-search-workspace]')
         if (select) options.enhanceWorkspaceSelect?.(select)

@@ -63,8 +63,8 @@
 .remote-admin .device-key-toggle-desc,.remote-admin .host-ip-desc,.remote-admin .token-row { font-size:13px; }
 .remote-admin .token-row { background:var(--dsr-bg-2); padding:12px; border-radius:9px; margin:0; }
 .remote-admin #token-full { font-size:13px; overflow-wrap:anywhere; user-select:all; }
-.remote-admin .mini-btn { min-height:38px; font-size:12px; padding:7px 11px; border-radius:8px; box-shadow:none; }
-.remote-admin .device-key-actions .mini-btn { min-height:38px; }
+.remote-admin .mini-btn { min-height:44px; font-size:12px; padding:7px 11px; border-radius:8px; box-shadow:none; }
+.remote-admin .device-key-actions .mini-btn { min-height:44px; }
 .remote-admin .gateway-port-row input { font-size:16px; min-height:42px; }
 .remote-admin .table-wrap { box-shadow:none; border-radius:12px; }
 .remote-admin .table-wrap td { font-size:12px; }
@@ -140,7 +140,7 @@
   .remote-admin .remote-task-actions { width:100%; }
   .remote-admin .remote-task-actions button { flex:1; }
   .remote-admin .device-key-card,.remote-admin .host-ip-card,.remote-admin .gateway-port-row,.remote-admin .stats-dash { padding:14px; }
-  .remote-admin .mini-btn { min-height:42px; }
+  .remote-admin .mini-btn { min-height:44px; }
   .remote-panel-body .plugin-shell { padding:16px; }
 }
 @media (prefers-reduced-motion:reduce) {

@@ -45,6 +45,41 @@ html[data-theme="fish"] body::before {
   background-size: 480px 720px, 640px 300px, 740px 340px; background-position: center top, right -180px bottom 30px, right -180px bottom 30px; background-repeat: no-repeat;
 }
 
+/* 鲸鱼跃水：单击空状态空白处触发一次 breach（回路见 whale-breach.js），
+ * 不持续上下摆动；其余主题下 display:none，永不显示。 */
+.whale-breach { display: none; }
+html[data-theme="fish"] .whale-breach {
+  position: fixed; left: 0; right: 0; bottom: 15%; z-index: -1;
+  display: flex; justify-content: center; pointer-events: none;
+  color: var(--dsr-accent);
+}
+html[data-theme="fish"] .whale-breach svg { width: min(74vw, 560px); height: auto; overflow: visible; opacity: 0; }
+html[data-theme="fish"] .whale-breach .whale-tail { transform-box: fill-box; transform-origin: 8% 50%; }
+html[data-theme="fish"] .whale-breach .whale-eye { fill: #F5FBFF; }
+@media (prefers-reduced-motion: no-preference) {
+  html[data-theme="fish"] .whale-breach.playing svg {
+    animation: whale-breach 5.4s cubic-bezier(.45, 0, .55, 1) 1 both;
+    filter: grayscale(1);
+    will-change: transform, opacity;
+  }
+  html[data-theme="fish"] .whale-breach.playing .whale-tail {
+    animation: whale-tail-wag 1.6s ease-in-out infinite;
+    will-change: transform;
+  }
+  @keyframes whale-breach {
+    0% { transform: translateY(16%) rotate(-6deg) scale(.94); opacity: 0; }
+    22% { opacity: .24; }
+    45% { transform: translateY(-14%) rotate(5deg) scale(1.02); opacity: .24; }
+    60% { opacity: .24; }
+    100% { transform: translateY(12%) rotate(-3deg) scale(.96); opacity: 0; }
+  }
+  @keyframes whale-tail-wag {
+    0%, 100% { transform: rotate(0deg); }
+    35% { transform: rotate(-7deg); }
+    75% { transform: rotate(6deg); }
+  }
+}
+
 /* 品牌与首页立绘有各自留白，连接入口不再被全身图压住。 */
 html[data-theme="fish"] :is(.brand-dot, .ds-logo, .plugin-brand-mark) { width: 35px; height: 30px; flex: none; border-radius: 0; background: url("face.png") center / contain no-repeat; box-shadow: none; }
 html[data-theme="fish"] .ds-logo { font-size: 0; line-height: 0; overflow: hidden; }

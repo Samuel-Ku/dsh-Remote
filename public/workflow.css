@@ -27,6 +27,10 @@
 .workflow-v8 .pill { box-shadow:none; }
 .mobile-ui:not(.in-session) #main { max-width:var(--mobile-page-width); padding:12px var(--mobile-page-gutter) 20px; }
 .mobile-ui:not(.in-session) { padding-bottom:calc(var(--mobile-nav-height) + var(--dsr-safe-b)); }
+/* C3-05: FAB clearance lives on the home view (48px FAB + 16px gap on top of
+ * the nav/safe padding above), never on body, so session view spacing is
+ * untouched. Matches the styles.css minimum (48+16) where no nav exists. */
+.mobile-ui:not(.in-session) #view-home { padding-bottom:calc(48px + 16px + var(--dsr-safe-b)); }
 .mobile-ui .topbar:has(#group-drawer-trigger) {
   gap:8px;
   padding-block:calc(5px + var(--dsr-safe-top)) 5px;
@@ -130,9 +134,14 @@
 .session-list-head h2 { margin:0; color:var(--dsr-text); font-size:14px; font-weight:650; }
 .mobile-ui #view-home .section-actions :is(select,.custom-select-trigger) { min-height:44px; }
 .mobile-ui #view-home #session-sort { max-width:none; }
-.mobile-ui #view-home #btn-new-session {
-  min-height:44px; padding-inline:14px; border:0; border-radius:var(--flow-control-radius);
-  background:var(--dsr-accent); color:var(--dsr-on-accent); font-size:14px; font-weight:650; box-shadow:none;
+.mobile-ui:not(.in-session) #view-home #btn-new-session {
+  /* C1-12: labeled pill FAB pinned above the bottom nav (same single
+   * header button, repositioned — it hides with the home view).
+   * C2-04: bottom clears the nav (visible only outside a session) by 16px. */
+  position:fixed; right:calc(16px + var(--dsr-safe-b)); bottom:calc(var(--mobile-nav-height) + 16px + var(--dsr-safe-b)); z-index:45;
+  min-height:48px; padding:12px 20px; border:0; border-radius:999px;
+  background:var(--dsr-accent); color:var(--dsr-on-accent); font-size:14px; font-weight:650;
+  box-shadow:0 10px 24px var(--dsr-shadow);
 }
 .mobile-ui #session-list { gap:0; border-radius:var(--flow-radius); background:var(--dsr-panel); }
 .mobile-ui #session-list:not(:empty) { border:1px solid var(--dsr-divider); }
@@ -243,7 +252,7 @@ html[data-theme] body.mobile-ui.workflow-v8:not(.in-session)::after { opacity:.0
 .workflow-v8 #btn-plus { width:auto; padding-inline:10px; font-size:12px; }
 .workflow-v8 .send-btn { width:auto; min-height:44px; min-width:60px; padding-inline:12px; border-radius:12px; background:var(--dsr-accent); color:var(--dsr-on-accent); font-size:13px; font-weight:600; white-space:nowrap; box-shadow:none; }
 .workflow-composer-config { display:flex; align-items:center; gap:4px; min-width:0; padding:0; }
-.workflow-composer-config .context-ring { flex:0 0 30px; margin:0; }
+.workflow-composer-config .context-ring { flex:0 0 44px; margin:0; }
 .workflow-composer-config .workflow-button { min-width:0; min-height:44px; padding:6px; border:0; border-radius:10px; background:transparent; color:var(--dsr-muted); font-size:12px; }
 .workflow-composer-config .workflow-button span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .workflow-v8 .workflow-steer { min-width:0; max-width:76px; padding-inline:10px; color:var(--dsr-accent-strong); }
@@ -255,7 +264,7 @@ html[data-theme] body.mobile-ui.workflow-v8:not(.in-session)::after { opacity:.0
 .composer-file > button:disabled { opacity:.5; cursor:default; }
 .composer-file-status { min-width:0; line-height:1.4; }
 .workflow-v8 .session-head { background:var(--dsr-bg); border-bottom:1px solid var(--dsr-divider); box-shadow:none; }
-.workflow-v8 #session-sub { border:0; border-radius:0; background:transparent; color:var(--dsr-muted); }
+.workflow-v8 #session-sub { border:0; border-radius:0; background:transparent; color:var(--dsr-muted); font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .workflow-v8 .msg { box-shadow:none; border-radius:16px; }
 .workflow-v8 .msg.assistant { max-width:100%; border:0; background:transparent; padding:8px 4px; line-height:1.75; }
 body.workflow-v8.in-session .history { padding-bottom:calc(var(--composer-height,140px) + 28px + var(--dsr-safe-b)); }
@@ -432,7 +441,27 @@ body.workflow-v8.in-session .history { padding-bottom:calc(var(--composer-height
 .workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name) { min-width:0; min-height:32px; }
 .workflow-v8 .workflow-subpage :is(.server-edit,.server-del) { min-width:34px; min-height:34px; }
 .workflow-v8 .workflow-subpage :is(.server-row,.ds-server-row) .ds-mini { min-width:34px; min-height:34px; width:34px; height:34px; padding:0; display:inline-grid; place-items:center; font-size:13px; }
-.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) { min-width:34px; min-height:20px; width:34px; height:20px; }
+/* C3-02: the compact visuals above stay, but the hit area reaches 44px via an
+ * invisible ::before extension (32+2*6 and 34+2*5; group name 32+2*6 tall),
+ * so the address rows keep their layout on narrow screens. */
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.srv-group-speed,.srv-group-del,.ds-mini) { position:relative; }
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.srv-group-speed,.srv-group-del,.ds-mini)::before { content:''; position:absolute; inset:-6px; }
+.workflow-v8 .workflow-subpage :is(.server-row,.ds-server-row) :is(.ds-mini,.server-edit,.server-del) { position:relative; }
+.workflow-v8 .workflow-subpage :is(.server-row,.ds-server-row) :is(.ds-mini,.server-edit,.server-del)::before { content:''; position:absolute; inset:-5px; }
+.workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name) { position:relative; }
+.workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name)::before { content:''; position:absolute; inset-block:-6px; inset-inline:0; }
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) { position:relative; min-width:34px; min-height:20px; width:34px; height:20px; }
+/* C4-04: switch hit area 34x20 -> 44x44 (34+2*5, 20+2*12) via ::before;
+ * the slider visual above stays unchanged.
+ * C5-01: z-index:1 lifts the switch ::before above the later delete
+ * ::before (both z-auto before: delete's -6px left strip stole the
+ * switch's right 5px; the switch label is already position:relative
+ * (C4-04), so the pseudo stacks within the head over its 44px box only).
+ * The head gap grows 6px -> 11px (= switch 5 + neighbour 6) so the
+ * strips no longer overlap at all: with z-index alone the switch would
+ * win the strip but speed/delete would each drop to 39px exclusive. */
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) { gap:11px; }
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch)::before { content:''; position:absolute; inset-block:-12px; inset-inline:-5px; z-index:1; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) :is(.slider,.ds-slider) { top:0; bottom:0; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) :is(.slider,.ds-slider)::before { width:14px; height:14px; left:2px; top:2px; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) input:checked + :is(.slider,.ds-slider)::before { transform:translateX(14px); }
@@ -594,7 +623,7 @@ body.workflow-v8.in-session .history { padding-bottom:calc(var(--composer-height
 }
 @media (max-width:360px) {
   /* 极窄屏：状态与操作各占一行，避免地址列被挤成竖排。 */
-  .workflow-v8 .workflow-subpage :is(.server-edit,.server-del) { min-width:30px; min-height:30px; width:30px; height:30px; font-size:12px; }
+  .workflow-v8 .workflow-subpage :is(.server-edit,.server-del) { min-width:44px; min-height:44px; width:44px; height:44px; font-size:12px; }
   .workflow-v8 .workflow-subpage .server-row { grid-template-columns:minmax(0,1fr) auto auto; grid-template-areas:"note badge badge" "url edit del"; gap:2px 6px; }
   .workflow-v8 .workflow-subpage .server-row .server-main { display:contents; }
   .workflow-v8 .workflow-subpage .server-row .server-note { grid-area:note; }

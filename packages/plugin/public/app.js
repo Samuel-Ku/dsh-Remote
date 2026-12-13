@@ -7674,6 +7674,52 @@ function syncBgConfig() {
   void syncPeakReminders()
 }
 
+/* ---------------- 应用锁（Android 原生门禁） ---------------- */
+/* Native contract (window.NativeLock): getLockConfig() -> {enabled, timeoutMs,
+   available, hasDeviceCredential}; saveLockConfig(JSON {enabled, timeoutMs});
+   lockNow(); isLocked(). LS is the staging source of truth at init
+   (appLockEnabled '1'/'0', appLockTimeoutMs '0'|'60000'|'300000', absent = '0')
+   and takes priority over the native config; the timeout picker UI itself
+   belongs to the settings-ui ticket — this code only syncs its value. */
+let appLockTimeoutMs = 0
+function lockBridge() { return window.NativeLock }
+function normalizeAppLockTimeoutMs(value) {
+  const n = Number(value)
+  return n === 60000 || n === 300000 ? n : 0
+}
+function readLockConfig() {
+  const b = lockBridge()
+  if (!b?.getLockConfig) return null
+  try { return JSON.parse(b.getLockConfig() || '{}') } catch { return null }
+}
+function applyLockConfigFromNative() {
+  const el = $('opt-app-lock')
+  if (!el) return
+  const stagedEnabled = LS.get('appLockEnabled', null)
+  const cfg = readLockConfig()
+  if (stagedEnabled !== null && stagedEnabled !== undefined) {
+    // LS staging wins over native at init (display state only, no native write).
+    el.checked = stagedEnabled === '1'
+    appLockTimeoutMs = normalizeAppLockTimeoutMs(LS.get('appLockTimeoutMs', '0'))
+  } else if (cfg) {
+    el.checked = !!cfg.enabled
+    appLockTimeoutMs = normalizeAppLockTimeoutMs(cfg.timeoutMs)
+    LS.set('appLockEnabled', el.checked ? '1' : '0')
+    LS.set('appLockTimeoutMs', String(appLockTimeoutMs))
+  } else {
+    el.checked = false
+    appLockTimeoutMs = normalizeAppLockTimeoutMs(LS.get('appLockTimeoutMs', '0'))
+  }
+  const picker = $('app-lock-timeout')
+  if (picker) {
+    picker.value = String(appLockTimeoutMs)
+    syncCustomSelect(picker)
+  }
+  // Deliberately no native write here: this init also runs behind the locked
+  // (invisible) WebView on a cold start, and any interactive change (toggle
+  // or timeout picker) already pushes the same LS state to NativeLock.
+}
+
 /* ---------------- 预设提示词 ---------------- */
 const PRESETS_KEY = 'dshPromptPresets'
 const PRESET_NAME_MAX = 20
@@ -9750,6 +9796,30 @@ function bindUi() {
     LS.set('notify', e.target.checked ? '1' : '0')
     window.NativeBackground?.setPendingNotificationsEnabled?.(e.target.checked)
   })
+  $('opt-app-lock').addEventListener('change', (e) => {
+    const want = e.target.checked
+    if (!CAP?.isNativePlatform?.() || !lockBridge()?.saveLockConfig) {
+      e.target.checked = false
+      return toast(t('settings.appLockNativeOnly'), 'err')
+    }
+    // Enable only when a biometric or the device credential can satisfy the
+    // prompt; the timeout comes from the picker staging (LS), fresh here.
+    appLockTimeoutMs = normalizeAppLockTimeoutMs(LS.get('appLockTimeoutMs', String(appLockTimeoutMs)))
+    if (want) {
+      const cfg = readLockConfig()
+      if (!(cfg?.available || cfg?.hasDeviceCredential)) {
+        e.target.checked = false
+        return toast(t('settings.appLockUnavailable'), 'err')
+      }
+    }
+    const saved = lockBridge().saveLockConfig(JSON.stringify({ enabled: want, timeoutMs: appLockTimeoutMs })) !== false
+    if (!saved) {
+      e.target.checked = !want
+      return toast(t('settings.appLockUnavailable'), 'err')
+    }
+    LS.set('appLockEnabled', want ? '1' : '0')
+    toast(t(want ? 'settings.appLockOn' : 'settings.appLockOff'), 'ok')
+  })
   $('btn-test-notify').addEventListener('click', sendTestNotification)
   $('btn-announcement-history').addEventListener('click', openAnnouncementHistory)
   // 启动时清理旧版 LocalNotifications 和前台提醒服务，提醒交给 dsh-cost-meter。
@@ -9765,6 +9835,7 @@ function bindUi() {
     await syncPeakReminders()
   })
   applyBgConfigFromNative()
+  applyLockConfigFromNative()
   $('opt-bg-poll').addEventListener('change', async (e) => {
     if (e.target.checked) {
       if (!CAP?.isNativePlatform?.() || !bgBridge()?.saveBackgroundConfig) {

@@ -108,6 +108,7 @@ public class MainActivity extends BridgeActivity {
   private volatile boolean lockAuthenticated;
   private volatile boolean lockResumed;
   private volatile boolean lockPromptShowing;
+  private volatile boolean lockUnavailableNotified;
   private volatile long lockBackgroundedAtMs;
   private volatile String pendingDiagnosticExport = "";
   private volatile String diagnosticExportStatus = "idle";
@@ -218,12 +219,16 @@ public class MainActivity extends BridgeActivity {
       applyLockVisuals(true);
       maybeShowLockPrompt();
     } catch (Throwable ignored) {
-      // The lock gate must never crash startup; fail open rather than brick.
-      try { applyLockVisuals(false); } catch (Throwable ignoredAgain) {}
+      // Fail closed: a gating failure must never expose content. Stay
+      // blocked (INVISIBLE + FLAG_SECURE) and let the next onResume /
+      // lockNow retry the gate. The AppLock probes swallow their own
+      // errors, so this only fires on unexpected framework failures.
+      applyLockVisuals(true);
     }
   }
 
   private void applyLockVisuals(boolean locked) {
+    if (!locked) lockUnavailableNotified = false;
     try {
       if (locked) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
       else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -274,14 +279,19 @@ public class MainActivity extends BridgeActivity {
         break;
       default:
         // No authenticator is usable right now (e.g. the device credential
-        // was removed after enabling). Fail open instead of trapping the
-        // user forever behind a prompt that can never succeed; enabling is
-        // gated on available||hasDeviceCredential, so this is unreachable
-        // through the settings toggle alone.
-        lockAuthenticated = true;
-        lockBackgroundedAtMs = 0;
-        applyLockVisuals(false);
-        Toast.makeText(this, R.string.app_lock_unavailable, Toast.LENGTH_LONG).show();
+        // was removed after enabling). Fail closed: content stays blocked
+        // behind INVISIBLE + FLAG_SECURE instead of failing open. The user
+        // can restore an authenticator in system settings (re-enroll a
+        // biometric / set a device credential); the scheduled retry — and
+        // every later resume/lockNow — re-runs selectAuthPath and proceeds
+        // as soon as one is usable again. Enabling is gated on
+        // available||hasDeviceCredential, so this needs a later removal.
+        applyLockVisuals(true);
+        if (!lockUnavailableNotified) {
+          lockUnavailableNotified = true;
+          Toast.makeText(this, R.string.app_lock_unavailable, Toast.LENGTH_LONG).show();
+        }
+        scheduleLockPromptRetry();
         break;
     }
   }
@@ -438,14 +448,15 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onPause() {
     lockResumed = false;
-    // Going to background clears authentication; onStart decides from the
-    // elapsed background time whether the timeout already expired. While a
-    // lock prompt itself is up (keyguard activity on top), leave the state
-    // alone: onActivityResult decides, and a cancelled prompt must not be
-    // converted into a grace-period unlock.
+    // Backgrounding only stamps the time. Session authentication survives
+    // the pause for grace timeouts (onStart/onResume then lock only once
+    // the timeout elapsed); only the immediate timeout expires it here.
+    // While a lock prompt itself is up (keyguard activity on top), leave
+    // the state alone: onActivityResult decides, and a cancelled prompt
+    // must not be converted into a grace-period unlock.
     if (!lockPromptShowing) {
       lockBackgroundedAtMs = SystemClock.elapsedRealtime();
-      lockAuthenticated = false;
+      if (AppLockPolicy.shouldExpireAuthenticationOnPause(AppLock.timeoutMs(this))) lockAuthenticated = false;
     }
     cloudRelayForeground = false;
     main.removeCallbacks(pollCloudRelay);

@@ -17,6 +17,25 @@ test('native receiver restores enabled settings at foreground entry and hands of
  assert.match(service,/pending=1/, 'incremental polls request the narrow pending replay')
 })
 
+test('app lock gate: pause keeps session auth for grace timeouts, gate failures stay blocked (fail-closed)',()=>{
+ const activity=fs.readFileSync(path.join(__dirname,'../android/app/src/main/java/com/dshremote/app/MainActivity.java'),'utf8')
+ const onPause=activity.slice(activity.indexOf('public void onPause()'),activity.indexOf('@Override public void onDestroy()'))
+ assert.match(onPause,/if \(!lockPromptShowing\)/,'pause under the lock prompt keeps its existing skip')
+ assert.match(onPause,/lockBackgroundedAtMs = SystemClock\.elapsedRealtime\(\)/)
+ assert.match(onPause,/shouldExpireAuthenticationOnPause\(AppLock\.timeoutMs\(this\)\)[\s\S]{0,120}lockAuthenticated = false/,'only the immediate timeout expires session auth on pause')
+ // NONE authenticator branch: stay blocked behind INVISIBLE+FLAG_SECURE, retry instead of failing open.
+ const noneBranch=activity.slice(activity.indexOf('default:'),activity.indexOf('private void showBiometricLockPrompt()'))
+ assert.match(noneBranch,/applyLockVisuals\(true\)/)
+ assert.doesNotMatch(noneBranch,/lockAuthenticated = true/)
+ assert.doesNotMatch(noneBranch,/applyLockVisuals\(false\)/)
+ assert.match(noneBranch,/scheduleLockPromptRetry\(\)/)
+ // enforceLock exception path: blocked, never visible WebView.
+ const enforce=activity.slice(activity.indexOf('private void enforceLock'),activity.indexOf('private void applyLockVisuals'))
+ const catchBlock=enforce.slice(enforce.indexOf('catch (Throwable ignored)'))
+ assert.match(catchBlock,/applyLockVisuals\(true\)/)
+ assert.doesNotMatch(catchBlock,/applyLockVisuals\(false\)/)
+})
+
 test('overlapping Android foreground events request exactly one recovery and preserve poll cursors', () => {
   const document = { hidden: false }, timers = new Map()
   const state = { token: 'fixture', pollSeq: { mux: 7, host: 13, muxEpoch: 'previous' } }

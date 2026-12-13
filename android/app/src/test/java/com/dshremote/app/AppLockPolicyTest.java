@@ -69,8 +69,30 @@ public class AppLockPolicyTest {
     public void resumeLocksWhenUnauthenticatedRegardlessOfGrace() {
         // backgroundedAt = 0 means "not a grace return" (cold / lockNow).
         assertTrue(AppLockPolicy.shouldLockOnResume(true, false, 0L, 1000L, 300000L));
-        // Even inside the grace window, a cleared authenticated flag locks.
+        // Never authenticated in this foreground session (or lockNow cleared
+        // the flag): locks even inside the measured grace window.
         assertTrue(AppLockPolicy.shouldLockOnResume(true, false, 1000L, 2000L, 300000L));
+    }
+
+    @Test
+    public void pauseExpiresAuthenticationOnlyForImmediateTimeout() {
+        // onPause preserves session authentication for grace timeouts; only
+        // the immediate timeout expires it at backgrounding time.
+        assertTrue(AppLockPolicy.shouldExpireAuthenticationOnPause(0L));
+        assertFalse(AppLockPolicy.shouldExpireAuthenticationOnPause(60000L));
+        assertFalse(AppLockPolicy.shouldExpireAuthenticationOnPause(300000L));
+        // Unknown values normalize to immediate, so they expire too.
+        assertTrue(AppLockPolicy.shouldExpireAuthenticationOnPause(12345L));
+    }
+
+    @Test
+    public void resumeJustBeforeTimeoutStaysUnlockedAtBoundary() {
+        // Authenticated session preserved across pause: 1 ms before the
+        // 1 min boundary stays unlocked, at the boundary it locks.
+        assertFalse(AppLockPolicy.shouldLockOnResume(true, true, 1000L, 60999L, 60000L));
+        assertTrue(AppLockPolicy.shouldLockOnResume(true, true, 1000L, 61000L, 60000L));
+        assertFalse(AppLockPolicy.shouldLockOnResume(true, true, 1000L, 300999L, 300000L));
+        assertTrue(AppLockPolicy.shouldLockOnResume(true, true, 1000L, 301000L, 300000L));
     }
 
     @Test

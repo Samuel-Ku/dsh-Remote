@@ -20,7 +20,11 @@ public final class AppLockPolicy {
         BIOMETRIC_PROMPT,
         /** KeyguardManager device-credential confirmation. */
         KEYGUARD_CREDENTIAL,
-        /** No authenticator currently usable; caller must not trap the user. */
+        /**
+         * No authenticator currently usable. Caller stays blocked
+         * (fail-closed) and retries: the authenticator can be restored
+         * outside the app, and a later prompt attempt then succeeds.
+         */
         NONE
     }
 
@@ -41,9 +45,26 @@ public final class AppLockPolicy {
     }
 
     /**
-     * Warm-return decision. {@code backgroundedAtMs <= 0} means the activity
-     * was not backgrounded through onPause (cold start, lockNow, or a grace
-     * restore already cleared it).
+     * Whether backgrounding (onPause) expires the session authentication
+     * right away. Only the immediate timeout does: for grace timeouts the
+     * authenticated flag survives the pause as the "authenticated in this
+     * foreground session" marker, and {@link #shouldLockOnResume} decides
+     * from the elapsed background time alone.
+     */
+    public static boolean shouldExpireAuthenticationOnPause(long timeoutMs) {
+        return normalizeTimeoutMs(timeoutMs) == TIMEOUT_IMMEDIATE_MS;
+    }
+
+    /**
+     * Warm-return decision. {@code authenticated} is the foreground-session
+     * marker: it is cleared on cold start, by lockNow, by a timeout lock,
+     * and by an immediate-timeout pause — never by a grace-timeout pause.
+     * So: never authenticated in this session locks regardless of any
+     * measured window; an authenticated session locks only once the
+     * configured timeout has elapsed since {@code backgroundedAtMs}.
+     * {@code backgroundedAtMs <= 0} means the activity was not backgrounded
+     * through onPause (cold start, lockNow, or a grace restore already
+     * cleared it).
      */
     public static boolean shouldLockOnResume(boolean enabled, boolean authenticated,
             long backgroundedAtMs, long nowMs, long timeoutMs) {

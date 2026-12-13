@@ -11,6 +11,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import org.json.JSONObject;
 
 /**
@@ -21,14 +24,34 @@ import org.json.JSONObject;
  * {@code POST /api/respond} the WebUI sends is replayed in a background
  * thread. A definitive gateway answer ({@code accepted} true or false) clears
  * the notification through the synthetic resolved frame — the existing
- * tombstone path in {@link PendingNotifications}. A network failure (or an
- * unauthorized/expired credential) leaves the notification in place with no
- * tombstone, so it can be retried or tapped to open the app.
+ * tombstone path in {@link PendingNotifications}. An unauthorized (401)
+ * answer opens the app like an identity mismatch so the user can
+ * re-authenticate there, with no tombstone. A network failure with no
+ * definitive answer leaves the notification in place with no tombstone, so
+ * it can be retried or tapped to open the app.
  */
 public final class NotificationActionReceiver extends BroadcastReceiver {
   static final String ACTION_ALLOW = "com.dshremote.app.APPROVAL_ALLOW";
   static final String ACTION_DENY = "com.dshremote.app.APPROVAL_DENY";
   private static final String BG_PREFS = "dsh_remote_bg";
+
+  /**
+   * Tags with an unfinished respond POST. A second tap on the same
+   * notification action while its POST is in flight is ignored (double-tap
+   * guard); the tag is released when the attempt completes, any result.
+   */
+  private static final Set<String> IN_PROGRESS =
+      Collections.synchronizedSet(new HashSet<String>());
+
+  /** Classification of one /api/respond attempt. */
+  enum RespondOutcome {
+    /** Gateway answered definitively (accepted true or false): clear + tombstone. */
+    DEFINITIVE,
+    /** HTTP 401: expired credential — open the app, never tombstone here. */
+    UNAUTHORIZED,
+    /** No definitive answer (network failure, junk): keep the notification. */
+    UNKNOWN
+  }
 
   @Override
   public void onReceive(Context context, Intent intent) {
@@ -49,14 +72,22 @@ public final class NotificationActionReceiver extends BroadcastReceiver {
           .getString("rpc:" + pendingIdentity + ":a:" + approvalId, "");
     }
     final String rpc = rpcId;
+    final String tag = actionTag(pendingIdentity, approvalId);
+    if (!tryBeginAction(tag)) return; // double tap while its POST is in flight
     final PendingResult pending = goAsync();
-    new Thread(() -> {
-      try {
-        resolve(app, pendingBase, pendingIdentity, rpc, approvalId, sessionId, outcome);
-      } finally {
-        pending.finish();
-      }
-    }, "DSH-notification-action").start();
+    try {
+      new Thread(() -> {
+        try {
+          resolve(app, pendingBase, pendingIdentity, rpc, approvalId, sessionId, outcome);
+        } finally {
+          endAction(tag);
+          pending.finish();
+        }
+      }, "DSH-notification-action").start();
+    } catch (RuntimeException error) {
+      endAction(tag);
+      pending.finish();
+    }
   }
 
   private static void resolve(Context context, String pendingBase, String pendingIdentity,
@@ -75,13 +106,21 @@ public final class NotificationActionReceiver extends BroadcastReceiver {
       openApp(context, pendingBase.isEmpty() ? base : pendingBase, pendingIdentity, sessionId, approvalId);
       return;
     }
-    Boolean accepted = postRespond(context, base, token, clientId, rpcId, sessionId, approvalId, outcome);
-    if (shouldClearNotification(accepted)) clearNotification(context, base, token, sessionId, approvalId);
-    // Otherwise the delivery is unknown: keep the notification, no tombstone.
+    RespondOutcome result = postRespond(context, base, token, clientId, rpcId, sessionId, approvalId, outcome);
+    if (shouldOpenAppOnOutcome(result)) {
+      // 401: the credential needs the user in the app. Open it exactly like
+      // the identity-mismatch branch above; do NOT tombstone — the user
+      // decides on the pending request once inside.
+      openApp(context, pendingBase.isEmpty() ? base : pendingBase, pendingIdentity, sessionId, approvalId);
+      return;
+    }
+    if (shouldClearForOutcome(result)) clearNotification(context, base, token, sessionId, approvalId);
+    // Otherwise the delivery is unknown (network failure): keep the
+    // notification, no tombstone, no forced app open.
   }
 
-  /** POST /api/respond exactly like the WebUI respond(): bearer token, client headers, client-response body. Returns the definitive accepted flag or null when no definitive answer arrived. */
-  private static Boolean postRespond(Context context, String base, String token, String clientId,
+  /** POST /api/respond exactly like the WebUI respond(): bearer token, client headers, client-response body. Classifies the attempt as definitive / unauthorized / unknown. */
+  private static RespondOutcome postRespond(Context context, String base, String token, String clientId,
       String rpcId, String sessionId, String approvalId, String outcome) {
     HttpURLConnection conn = null;
     try {
@@ -102,12 +141,12 @@ public final class NotificationActionReceiver extends BroadcastReceiver {
       out.write(body);
       out.close();
       int code = conn.getResponseCode();
-      if (code == 401) return null; // Expired credential: tap opens the app to re-authenticate.
+      if (code == 401) return RespondOutcome.UNAUTHORIZED;
       InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
       String text = in == null ? "" : readAll(in);
-      return parseAccepted(text);
+      return outcomeForHttp(code, text);
     } catch (Exception e) {
-      return null;
+      return RespondOutcome.UNKNOWN;
     } finally {
       if (conn != null) { E2eeBridge.release(conn); conn.disconnect(); }
     }
@@ -229,5 +268,39 @@ public final class NotificationActionReceiver extends BroadcastReceiver {
   /** accepted true or false both mean the host answered: clear the notification (tombstone). No definitive answer: keep it. */
   static boolean shouldClearNotification(Boolean accepted) {
     return accepted != null;
+  }
+
+  /** Pure HTTP-outcome classification: 401 wins over any body; otherwise a parsed accepted flag is definitive. */
+  static RespondOutcome outcomeForHttp(int code, String body) {
+    if (code == 401) return RespondOutcome.UNAUTHORIZED;
+    return shouldClearNotification(parseAccepted(body))
+        ? RespondOutcome.DEFINITIVE : RespondOutcome.UNKNOWN;
+  }
+
+  /** 401 opens the app (re-authentication is the user's call there); every other outcome stays in the shade. */
+  static boolean shouldOpenAppOnOutcome(RespondOutcome outcome) {
+    return outcome == RespondOutcome.UNAUTHORIZED;
+  }
+
+  /** Only a definitive gateway answer clears/tombstones the notification. */
+  static boolean shouldClearForOutcome(RespondOutcome outcome) {
+    return outcome == RespondOutcome.DEFINITIVE;
+  }
+
+  /** Notification tag for one approval under one identity (same composition openApp uses for its deep link). */
+  static String actionTag(String pendingIdentity, String approvalId) {
+    return pendingIdentity + ":a:" + approvalId;
+  }
+
+  /** Claims a tag for the double-tap guard; false when the same tag is already in flight. */
+  static synchronized boolean tryBeginAction(String tag) {
+    if (tag == null || tag.isEmpty()) return false;
+    return IN_PROGRESS.add(tag);
+  }
+
+  /** Releases a tag claimed by tryBeginAction (called on every completion path). */
+  static synchronized void endAction(String tag) {
+    if (tag == null) return;
+    IN_PROGRESS.remove(tag);
   }
 }

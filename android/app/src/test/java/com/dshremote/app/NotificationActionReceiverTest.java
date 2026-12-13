@@ -85,6 +85,67 @@ public class NotificationActionReceiverTest {
     }
 
     @Test
+    public void unauthorizedOpensAppWithoutTombstone() {
+        // HTTP 401 (expired credential): open the app like the
+        // identity-mismatch branch so the user re-authenticates there;
+        // never tombstone/clear from the receiver on a 401.
+        assertEquals(NotificationActionReceiver.RespondOutcome.UNAUTHORIZED,
+                NotificationActionReceiver.outcomeForHttp(401, ""));
+        assertEquals(NotificationActionReceiver.RespondOutcome.UNAUTHORIZED,
+                NotificationActionReceiver.outcomeForHttp(401, "{\"accepted\":false}"));
+        assertTrue(NotificationActionReceiver.shouldOpenAppOnOutcome(
+                NotificationActionReceiver.RespondOutcome.UNAUTHORIZED));
+        assertFalse(NotificationActionReceiver.shouldClearForOutcome(
+                NotificationActionReceiver.RespondOutcome.UNAUTHORIZED));
+    }
+
+    @Test
+    public void definitiveAndUnknownOutcomesStayDistinctFrom401() {
+        // A definitive gateway answer (accepted true or false) clears.
+        assertEquals(NotificationActionReceiver.RespondOutcome.DEFINITIVE,
+                NotificationActionReceiver.outcomeForHttp(200, "{\"accepted\":true}"));
+        assertEquals(NotificationActionReceiver.RespondOutcome.DEFINITIVE,
+                NotificationActionReceiver.outcomeForHttp(200, "{\"accepted\":false}"));
+        assertTrue(NotificationActionReceiver.shouldClearForOutcome(
+                NotificationActionReceiver.RespondOutcome.DEFINITIVE));
+        assertFalse(NotificationActionReceiver.shouldOpenAppOnOutcome(
+                NotificationActionReceiver.RespondOutcome.DEFINITIVE));
+        // No definitive answer (network failure, junk, other HTTP errors):
+        // keep the notification, do not open the app, no tombstone.
+        assertEquals(NotificationActionReceiver.RespondOutcome.UNKNOWN,
+                NotificationActionReceiver.outcomeForHttp(200, "{}"));
+        assertEquals(NotificationActionReceiver.RespondOutcome.UNKNOWN,
+                NotificationActionReceiver.outcomeForHttp(500, "boom"));
+        assertFalse(NotificationActionReceiver.shouldClearForOutcome(
+                NotificationActionReceiver.RespondOutcome.UNKNOWN));
+        assertFalse(NotificationActionReceiver.shouldOpenAppOnOutcome(
+                NotificationActionReceiver.RespondOutcome.UNKNOWN));
+    }
+
+    @Test
+    public void doubleTapGuardBlocksSameTagUntilCompletion() {
+        String tag = NotificationActionReceiver.actionTag("identity-1", "appr-1");
+        assertEquals("identity-1:a:appr-1", tag);
+        // First tap begins; a repeat tap on the same tag while the POST is
+        // in flight is ignored; a different approval is independent.
+        assertTrue(NotificationActionReceiver.tryBeginAction(tag));
+        try {
+            assertFalse(NotificationActionReceiver.tryBeginAction(tag));
+            assertTrue(NotificationActionReceiver.tryBeginAction(
+                    NotificationActionReceiver.actionTag("identity-1", "appr-2")));
+        } finally {
+            NotificationActionReceiver.endAction(
+                    NotificationActionReceiver.actionTag("identity-1", "appr-2"));
+            NotificationActionReceiver.endAction(tag);
+        }
+        // Guard cleared on completion (any result): the tag can begin again.
+        assertTrue(NotificationActionReceiver.tryBeginAction(tag));
+        NotificationActionReceiver.endAction(tag);
+        assertFalse(NotificationActionReceiver.tryBeginAction(""));
+        assertFalse(NotificationActionReceiver.tryBeginAction(null));
+    }
+
+    @Test
     public void shouldClearNotificationOnDefinitiveResponseOnly() {
         // accepted true or false both mean the host answered: clear + tombstone.
         assertTrue(NotificationActionReceiver.shouldClearNotification(Boolean.TRUE));

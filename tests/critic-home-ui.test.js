@@ -120,7 +120,7 @@ test('C1-01: empty sections are omitted from the DOM and order is Needs < Ready 
   const body = app.slice(renderStart, app.indexOf('\n/* ---------------- 会话详情', renderStart))
   const needsAt = body.indexOf('renderNeedsInputSection(main)')
   const stateAt = body.indexOf('renderHomeStateSections(main)')
-  const groupsAt = body.indexOf('renderItems(main)')
+  const groupsAt = body.indexOf('renderItems(homeMembershipSessions(main))')
   assert.ok(needsAt !== -1 && stateAt !== -1 && groupsAt !== -1)
   assert.ok(needsAt < stateAt && stateAt < groupsAt, 'state sections render above the workspace groups, Needs input first')
 })

@@ -495,11 +495,16 @@
     return `${statusHtml(value)}${results}${footer}`
   }
 
-  /** Pure markup for the whole search panel; safe to render with innerHTML. */
-  function renderSearchHtml(state = {}) {
+  /** Pure markup for the whole search panel; safe to render with innerHTML.
+   * options.idSuffix uniquifies the workspace select id/label pair for a
+   * second mount of the same controller (drawer + home, C1-02/C2-20), so the
+   * final id is correct before enhanceWorkspaceSelect derives the custom
+   * trigger id and picker title from it. */
+  function renderSearchHtml(state = {}, options = {}) {
     const value = state || {}
     const status = value.status || STATUS.IDLE
     const archived = value.includeArchived === true
+    const workspaceSelectId = 'session-search-workspace' + (options.idSuffix ? String(options.idSuffix) : '')
     return `<section class="dr-search" data-dr-search data-status="${esc(status)}">
       <form class="dr-search-form" data-dr-search-form role="search" autocomplete="off">
         <label class="dr-search-field dr-search-query-field">
@@ -507,8 +512,8 @@
           <input class="dr-search-input" data-dr-search-input type="search" name="dr-search-query" maxlength="${MAX_QUERY_CHARS}" value="${esc(value.query || '')}" placeholder="${esc(text('标题、会话 ID 或历史正文', 'Title, session ID or history content'))}">
         </label>
         <div class="dr-search-field dr-search-workspace-field">
-          <label for="session-search-workspace" class="dr-search-label">${esc(text('工作区', 'Workspace'))}</label>
-          <select id="session-search-workspace" class="dr-search-workspace" data-dr-search-workspace>${renderWorkspaceOptions(value)}</select>
+          <label for="${esc(workspaceSelectId)}" class="dr-search-label">${esc(text('工作区', 'Workspace'))}</label>
+          <select id="${esc(workspaceSelectId)}" class="dr-search-workspace" data-dr-search-workspace>${renderWorkspaceOptions(value)}</select>
         </div>
         <label class="dr-search-check"><input type="checkbox" data-dr-search-archived${archived ? ' checked' : ''}> ${esc(text('包含归档', 'Include archived'))}</label>
         <button type="submit" class="dr-search-submit" data-dr-search-submit${status === STATUS.LOADING ? ' disabled' : ''}>${esc(searchButtonText(status))}</button>
@@ -852,17 +857,14 @@
       const workspace = element.querySelector?.('[data-dr-search-workspace]')
       if (!options.enhanceWorkspaceSelect || !workspace || english !== isEnglish()) {
         english = isEnglish()
-        element.innerHTML = renderSearchHtml(state)
+        /* C2-20: the idSuffix is baked into the template before enhance runs,
+         * so enhanceCustomSelect derives the trigger id and picker title from
+         * the final select id (renaming afterwards left duplicate trigger ids
+         * and the generic picker title on the home mount). */
+        element.innerHTML = renderSearchHtml(state, { idSuffix: options.idSuffix })
         workspaceMarkup = renderWorkspaceOptions(state)
         const select = element.querySelector?.('[data-dr-search-workspace]')
         if (select) options.enhanceWorkspaceSelect?.(select)
-        /* A second mount of the same controller (drawer + home, C1-02) must
-         * not duplicate the workspace select id/label pair. */
-        if (options.idSuffix) {
-          const suffix = String(options.idSuffix)
-          element.querySelectorAll?.('[id="session-search-workspace"]').forEach(el => { el.id = 'session-search-workspace' + suffix })
-          element.querySelectorAll?.('label[for="session-search-workspace"]').forEach(el => el.setAttribute('for', 'session-search-workspace' + suffix))
-        }
         return
       }
       // Keep the form attached while results arrive, including when a workspace

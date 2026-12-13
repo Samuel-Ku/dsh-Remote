@@ -99,11 +99,11 @@ test('HOME: Needs input section contains exactly the pending approval/question s
   assert.equal(context.renderNeedsInputSection(sessions), '', 'empty section is omitted entirely')
 })
 
-test('HOME: render shows Needs input first (duplicate-show, sessions stay in their groups) and groups collapse', () => {
+test('HOME: render shows Needs input first (duplicate-show shortcut; ready/working/done live only in state sections per C2-03) and groups collapse', () => {
   const renderStart = app.indexOf('function renderSessions()')
   const body = app.slice(renderStart, app.indexOf('\n/* ---------------- 会话详情', renderStart))
   const needsAt = body.indexOf('renderNeedsInputSection(main)')
-  const groupsAt = body.indexOf('renderItems(main)')
+  const groupsAt = body.indexOf('renderItems(homeMembershipSessions(main))')
   assert.notEqual(needsAt, -1)
   assert.notEqual(groupsAt, -1)
   assert.ok(needsAt < groupsAt, 'Needs input renders above the workspace groups')

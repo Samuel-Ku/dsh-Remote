@@ -225,6 +225,7 @@ function toast(text, kind = '') {
 const CUSTOM_SELECT_TITLES = {
   'session-workspace-filter': 'workspace.select',
   'session-search-workspace': 'workspace.select',
+  'session-search-workspace-home': 'workspace.select',
   'session-sort': 'sessions.sortLabel',
   'fs-workspace': 'workspace.select',
   'mobile-enter-action': 'settings.mobileEnterTitle',
@@ -3174,6 +3175,17 @@ function renderHomeStateSections(items) {
     ${section.items.map(s => `<button class="wb-session home-state-row" type="button" data-home-state-session="${esc(s.sessionId)}" aria-label="${esc(sessionRowLabel(s))}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
   </div>`).join('')
 }
+// C2-03: the state sections above are the single representation for
+// ready/working/done sessions. Only needs-input sessions keep workspace-group
+// membership below (their shortcut section is the deliberate duplicate-show),
+// so every session appears exactly once besides that shortcut.
+function homeMembershipSessions(items) {
+  const placed = new Set()
+  for (const section of homeStateSections(items)) {
+    for (const session of section.items) if (session?.sessionId) placed.add(session.sessionId)
+  }
+  return (Array.isArray(items) ? items : []).filter(session => !session?.sessionId || !placed.has(session.sessionId))
+}
 // C1-03: status is spoken text, never color alone. A recorded runtime error
 // reads Failed; s.error without one (turn ended in error) reads Interrupted,
 // mirroring the chat-head class in updateSessionStatus().
@@ -3296,7 +3308,7 @@ function renderSessions() {
   const divider = archived.length ? `<button class="archived-toggle" type="button" data-archived-toggle>${esc(showArchived ? t('wb.archivedShown') : t('wb.archivedHidden'))}</button>` : ''
   const pendingList = sessionsListPending()
   const skeletonRows = Array.from({ length: 3 }, () => '<div class="session-skeleton" aria-hidden="true"><span></span></div>').join('')
-  const rows = pendingList ? '' : renderNeedsInputSection(main) + renderHomeStateSections(main) + renderItems(main) + divider + (showArchived ? renderItems(archived) : '')
+  const rows = pendingList ? '' : renderNeedsInputSection(main) + renderHomeStateSections(main) + renderItems(homeMembershipSessions(main)) + divider + (showArchived ? renderItems(archived) : '')
   if (pendingList) list.setAttribute('aria-busy', 'true'); else list.removeAttribute('aria-busy')
   const renderList = () => { list.innerHTML = pendingList ? skeletonRows : rows }
   if (window.DshMotion?.relayout) window.DshMotion.relayout(list, '.session-swipe', renderList)
@@ -6110,7 +6122,7 @@ function renderPending() {
       const dangerLabel = approvalDangerLabel(a)
       return `<div class="pending-card approval" data-approval="${esc(a.approvalId)}">
         <div class="pc-title">${esc(t('pending.approvalTitle', { tool: a.toolName || t('tool.default') }))}</div>
-        <div class="pc-desc">${esc(approvalDetail(a))}</div>${expiry ? `<div class="pc-expiry deck-expiry">${esc(expiry)}</div>` : ''}${dangerLabel ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
+        <div class="pc-desc">${esc(approvalDetail(a))}</div>${expiry ? `<div class="pc-expiry deck-expiry" data-pc-expiry="${approvalExpiryMs(a)}">${esc(expiry)}</div>` : ''}${dangerLabel ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
         <div class="pc-session">${esc(title)}</div>
         <div class="goal-actions"><button class="mini-btn${dangerLabel ? ' deck-decision-danger' : ''}" data-approve="1"${dangerLabel ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(dangerLabel)}"` : ''}>${t('pending.allow')}</button><button class="mini-btn" data-approve="0">${t('pending.reject')}</button></div>
       </div>`
@@ -6134,6 +6146,7 @@ function renderPending() {
   updatePendingBadge()
   renderGroupDrawerOperations()
   renderOverview()
+  if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker()
 }
 
 function approvalExpiryMs(item) {
@@ -6150,6 +6163,29 @@ function approvalExpiryText(item, now = Date.now()) {
   const seconds = Math.ceil((end - now) / 1000)
   const mm = String(Math.floor(seconds / 60)).padStart(2, '0'), ss = String(seconds % 60).padStart(2, '0')
   return t('pending.expiresIn', { time: mm + ':' + ss })
+}
+
+// C2-08: pending-card expiry counts down live (1s cadence, same pattern as
+// the deck ticker in session-deck.js). The interval exists only while a
+// [data-pc-expiry] row is in the DOM; past the deadline the label flips to
+// the existing pending.expired i18n text via approvalExpiryText.
+let pendingExpiryTimer = null
+function stopPendingExpiryTicker() {
+  if (pendingExpiryTimer != null) clearInterval(pendingExpiryTimer)
+  pendingExpiryTimer = null
+}
+function tickPendingExpiry() {
+  const els = document.querySelectorAll?.('[data-pc-expiry]') || []
+  if (!els.length) { stopPendingExpiryTicker(); return }
+  for (const el of els) {
+    const ms = Number(el.dataset?.pcExpiry)
+    if (Number.isFinite(ms)) el.textContent = approvalExpiryText({ expiresAt: ms })
+  }
+}
+function syncPendingExpiryTicker() {
+  if (document.querySelector?.('[data-pc-expiry]')) {
+    if (pendingExpiryTimer == null) pendingExpiryTimer = setInterval(tickPendingExpiry, 1000)
+  } else stopPendingExpiryTicker()
 }
 
 /** Confirmation label for high-risk approvals, or '' for ordinary one-tap approvals. */
@@ -6187,11 +6223,11 @@ function renderSessionPending() {
     ...state.questions.filter(q => q.sessionId === sessionId).map(q => ({ kind: 'question', item: q }))
   ]
   box.classList.toggle('hidden', !sessionId || !items.length)
-  if (!sessionId || !items.length) { box.innerHTML = ''; return }
+  if (!sessionId || !items.length) { box.innerHTML = ''; if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker(); return }
   box.innerHTML = `<div class="session-pending-head"><span>${esc(t('overview.attention'))}</span><span>${esc(t('pending.count', { n: items.length }))}</span></div><div class="session-pending-list">${items.map(({ kind, item }) => {
     if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, approvalDetail(item)) || `
       <div class="pc-title">${esc(item.toolName || t('tool.default'))}</div>
-      <div class="pc-desc">${esc(approvalDetail(item))}</div>${approvalExpiryText(item) ? `<div class="pc-expiry deck-expiry">${esc(approvalExpiryText(item))}</div>` : ''}${approvalDangerLabel(item) ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
+      <div class="pc-desc">${esc(approvalDetail(item))}</div>${approvalExpiryText(item) ? `<div class="pc-expiry deck-expiry" data-pc-expiry="${approvalExpiryMs(item)}">${esc(approvalExpiryText(item))}</div>` : ''}${approvalDangerLabel(item) ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
       <div class="goal-actions"><button type="button" class="mini-btn${approvalDangerLabel(item) ? ' deck-decision-danger' : ''}" data-session-approve="1"${approvalDangerLabel(item) ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(approvalDangerLabel(item))}"` : ''}>${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
     `}</article>`
     return `<button type="button" class="pending-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
@@ -6205,6 +6241,7 @@ function renderSessionPending() {
   box.querySelectorAll('[data-session-question]').forEach(button => {
     button.addEventListener('click', () => openQuestionModal(state.questions.find(q => q.rpcId === button.dataset.sessionQuestion)))
   })
+  if (typeof syncPendingExpiryTicker === 'function') syncPendingExpiryTicker()
 }
 
 async function approveApproval(id, allow) {

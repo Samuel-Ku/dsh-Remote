@@ -15,6 +15,7 @@ const peakService = fs.readFileSync(path.join(ROOT, 'android', 'app', 'src', 'ma
 test('手机端所有原生 select 都由统一应用内选择抽屉接管', () => {
   const selectIds = Array.from(html.matchAll(/<select\s+id="([^"]+)"/g), match => match[1])
   assert.deepEqual(selectIds.sort(), [
+    'app-lock-timeout',
     'bg-interval',
     'busy-send-mode',
     'fs-workspace',

@@ -2882,6 +2882,9 @@ function restoreComposerDraft(sessionId) {
 async function openSession(id) {
   globalThis.DshDiagnostics?.record('session.open',{phase:'start',sessionId:id,server:state.server})
   if (state.current && state.current !== id) {
+    // Cancel any active dictation first so interim text can neither leak
+    // into the next session nor be stashed as this session's draft.
+    if (typeof cancelActiveDictation === 'function') cancelActiveDictation()
     if (typeof stashComposerDraft === 'function') stashComposerDraft(state.current)
     // Attachments belong to the conversation that added them, never to the next one.
     if (typeof clearComposerImages === 'function') clearComposerImages()
@@ -4111,6 +4114,7 @@ async function sendSessionText(text) {
 }
 
 let composerSending = false
+let dictationController = null
 let composerTools = null
 let sessionSearchController = null
 let sessionSearchMount = null
@@ -4155,11 +4159,97 @@ function renderComposerSend() {
     node.dataset.phase = feedback?.phase || 'hint'
   }
   window.DshWorkflow?.update()
+  if (typeof syncDictationButton === 'function') syncDictationButton()
 }
 function setComposerSendFeedback(context, key, phase, message = '') {
   composerSendFeedback.set(context, { key, phase, message })
   if (composerSendFeedback.size > 100) composerSendFeedback.delete(composerSendFeedback.keys().next().value)
   renderComposerSend()
+}
+
+/* ---------------- 听写（dictation） ----------------
+ * State machine lives in public/dictation.js (window.DshDictation); this is
+ * only the composer hook: #btn-mic visibility/disabled sync, error toasts,
+ * draft stash after insert. Dictated text is never auto-sent. */
+function dictationLangTag() {
+  // App language (I18N) or browser language; empty means the recognizer
+  // uses its own default — never a hardcoded fallback locale.
+  try { return navigator.languages?.[0] || navigator.language || window.I18N?.lang || document.documentElement.lang || '' }
+  catch { return '' }
+}
+function dictationSupportedNow() {
+  try {
+    if (!window.DshDictation?.readDictationEnabled?.(LS)) return false
+    return dictationController ? dictationController.supported() : window.DshDictation.isSupported()
+  } catch { return false }
+}
+function syncDictationButton() {
+  const button = $('btn-mic')
+  if (!button) return
+  let phaseNow = 'idle'
+  try { phaseNow = dictationController?.state().phase || 'idle' } catch {}
+  const supported = dictationSupportedNow()
+  button.classList.toggle('hidden', !supported)
+  const listening = phaseNow === 'listening'
+  button.disabled = !supported || composerSending || phaseNow === 'processing'
+  button.classList.toggle('active', listening)
+  button.classList.toggle('recording', listening)
+  button.setAttribute('aria-pressed', String(listening))
+  const label = t(listening ? 'composer.dictateStop' : 'composer.dictate')
+  button.title = label
+  button.setAttribute('aria-label', label)
+}
+function cancelActiveDictation() {
+  try { dictationController?.cancel() } catch {}
+}
+function initComposerDictation() {
+  const button = $('btn-mic')
+  if (!button) return
+  if (!window.DshDictation?.createController) { button.classList.add('hidden'); return }
+  dictationController = window.DshDictation.createController({
+    getInput: () => $('composer-input'),
+    getLang: dictationLangTag,
+    isSending: () => composerSending,
+    getCleanupConfig: () => window.DshDictation.readCleanupConfig(LS),
+    transcribeCore: window.TranscribeCore,
+    insertAt: window.DshComposerTools?.insertAt,
+    onState: () => syncDictationButton(),
+    onInserted: () => stashComposerDraft(state.current),
+    onError: detail => {
+      if (detail === 'unsupported') toast(t('composer.dictationUnsupported'), 'err')
+      else if (detail === 'busy') toast(t('composer.dictationBusy'), 'err')
+      else toast(t('composer.dictationError', { msg: detail }), 'err')
+    }
+  })
+  // Tap toggles listen/stop; long-press cancels and restores the pre-dictation draft.
+  let pressTimer = null
+  let longPressed = false
+  button.addEventListener('pointerdown', () => {
+    longPressed = false
+    pressTimer = setTimeout(() => {
+      pressTimer = null
+      if (dictationController?.state().active) {
+        longPressed = true
+        dictationController.cancel()
+        syncDictationButton()
+        toast(t('composer.dictationCancelled'))
+      }
+    }, 600)
+  })
+  for (const name of ['pointerup', 'pointerleave', 'pointercancel']) {
+    button.addEventListener(name, () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null } })
+  }
+  button.addEventListener('click', async () => {
+    if (longPressed) { longPressed = false; return }
+    if (composerSending) return
+    if (!window.DshDictation.readDictationEnabled(LS)) { toast(t('composer.dictationUnsupported'), 'err'); return }
+    await dictationController.toggle()
+    syncDictationButton()
+  })
+  $('composer-input')?.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && dictationController?.state().active) dictationController.cancel()
+  })
+  syncDictationButton()
 }
 // No preflight or automatic retry: an ambiguous timeout may already have delivered the message.
 async function sendPrompt(payload, context) {
@@ -4264,6 +4354,7 @@ async function sendSessionContent(text, images, requestedMode = 'queue', files =
   composerSending = true
   const buttons = [$('btn-send'), $('btn-fs-send')].filter(Boolean)
   buttons.forEach(button => { button.disabled = true })
+  if (typeof syncDictationButton === 'function') syncDictationButton()
   const pendingPrompts = state.pendingPrompts, sessionActivity = state.sessionActivity
   pendingPrompts.add(sessionId)
   try {
@@ -4339,6 +4430,9 @@ async function sendMessage(requestedMode) {
     toast(t('composer.compressingImage'), 'err')
     return
   }
+  // An explicit send ends any active dictation with its pre-dictation draft
+  // restored, so a late recognition result can never write after the send.
+  if (typeof cancelActiveDictation === 'function') cancelActiveDictation()
   const input = $('composer-input')
   if (typeof window !== 'undefined') window.DshSlashSuggestions?.close()
   const originalText = input.value
@@ -7582,6 +7676,56 @@ function syncBgConfig() {
   void syncPeakReminders()
 }
 
+/* ---------------- 应用锁（Android 原生门禁） ---------------- */
+/* Native contract (window.NativeLock): getLockConfig() -> {enabled, timeoutMs,
+   available, hasDeviceCredential}; saveLockConfig(JSON {enabled, timeoutMs});
+   lockNow(); isLocked(). LS is the staging source of truth at init
+   (appLockEnabled '1'/'0', appLockTimeoutMs from the shared
+   APP_LOCK_TIMEOUT_VALUES_MS whitelist, absent = '0')
+   and takes priority over the native config; the timeout picker UI itself
+   belongs to the settings-ui ticket — this code only syncs its value. */
+let appLockTimeoutMs = 0
+// The single timeout whitelist (immediate / 1 min / 5 min, ms): normalize,
+// the native-config sync and the settings picker all consume this array.
+const APP_LOCK_TIMEOUT_VALUES_MS = [0, 60000, 300000]
+function lockBridge() { return window.NativeLock }
+function normalizeAppLockTimeoutMs(value) {
+  const n = Number(value)
+  return APP_LOCK_TIMEOUT_VALUES_MS.includes(n) ? n : 0
+}
+function readLockConfig() {
+  const b = lockBridge()
+  if (!b?.getLockConfig) return null
+  try { return JSON.parse(b.getLockConfig() || '{}') } catch { return null }
+}
+function applyLockConfigFromNative() {
+  const el = $('opt-app-lock')
+  if (!el) return
+  const stagedEnabled = LS.get('appLockEnabled', null)
+  const cfg = readLockConfig()
+  if (stagedEnabled !== null && stagedEnabled !== undefined) {
+    // LS staging wins over native at init (display state only, no native write).
+    el.checked = stagedEnabled === '1'
+    appLockTimeoutMs = normalizeAppLockTimeoutMs(LS.get('appLockTimeoutMs', '0'))
+  } else if (cfg) {
+    el.checked = !!cfg.enabled
+    appLockTimeoutMs = normalizeAppLockTimeoutMs(cfg.timeoutMs)
+    LS.set('appLockEnabled', el.checked ? '1' : '0')
+    LS.set('appLockTimeoutMs', String(appLockTimeoutMs))
+  } else {
+    el.checked = false
+    appLockTimeoutMs = normalizeAppLockTimeoutMs(LS.get('appLockTimeoutMs', '0'))
+  }
+  const picker = $('app-lock-timeout')
+  if (picker) {
+    picker.value = String(appLockTimeoutMs)
+    syncCustomSelect(picker)
+  }
+  // Deliberately no native write here: this init also runs behind the locked
+  // (invisible) WebView on a cold start, and any interactive change (toggle
+  // or timeout picker) already pushes the same LS state to NativeLock.
+}
+
 /* ---------------- 预设提示词 ---------------- */
 const PRESETS_KEY = 'dshPromptPresets'
 const PRESET_NAME_MAX = 20
@@ -9358,6 +9502,7 @@ function bindUi() {
   bindComposerSend($('btn-fs-send'))
   $('btn-plus').addEventListener('click', toggleComposerMenu)
   $('btn-image').addEventListener('click', toggleComposerImageMenu)
+  initComposerDictation()
   state.composerFiles = window.DshChatFiles?.bindComposer?.({
     button: $('btn-chat-file'), input: $('composer-file-input'), list: $('composer-files'),
     allowed: () => !!state.current && !!state.token && state.byId.get(state.current)?.origin !== 'subagent' && activeGatewayCapability('chatFileUpload') === true,
@@ -9657,6 +9802,30 @@ function bindUi() {
     LS.set('notify', e.target.checked ? '1' : '0')
     window.NativeBackground?.setPendingNotificationsEnabled?.(e.target.checked)
   })
+  $('opt-app-lock').addEventListener('change', (e) => {
+    const want = e.target.checked
+    if (!CAP?.isNativePlatform?.() || !lockBridge()?.saveLockConfig) {
+      e.target.checked = false
+      return toast(t('settings.appLockNativeOnly'), 'err')
+    }
+    // Enable only when a biometric or the device credential can satisfy the
+    // prompt; the timeout comes from the picker staging (LS), fresh here.
+    appLockTimeoutMs = normalizeAppLockTimeoutMs(LS.get('appLockTimeoutMs', String(appLockTimeoutMs)))
+    if (want) {
+      const cfg = readLockConfig()
+      if (!(cfg?.available || cfg?.hasDeviceCredential)) {
+        e.target.checked = false
+        return toast(t('settings.appLockUnavailable'), 'err')
+      }
+    }
+    const saved = lockBridge().saveLockConfig(JSON.stringify({ enabled: want, timeoutMs: appLockTimeoutMs })) !== false
+    if (!saved) {
+      e.target.checked = !want
+      return toast(t('settings.appLockUnavailable'), 'err')
+    }
+    LS.set('appLockEnabled', want ? '1' : '0')
+    toast(t(want ? 'settings.appLockOn' : 'settings.appLockOff'), 'ok')
+  })
   $('btn-test-notify').addEventListener('click', sendTestNotification)
   $('btn-announcement-history').addEventListener('click', openAnnouncementHistory)
   // 启动时清理旧版 LocalNotifications 和前台提醒服务，提醒交给 dsh-cost-meter。
@@ -9672,6 +9841,7 @@ function bindUi() {
     await syncPeakReminders()
   })
   applyBgConfigFromNative()
+  applyLockConfigFromNative()
   $('opt-bg-poll').addEventListener('change', async (e) => {
     if (e.target.checked) {
       if (!CAP?.isNativePlatform?.() || !bgBridge()?.saveBackgroundConfig) {
@@ -9708,6 +9878,94 @@ function bindUi() {
     if (state.current) renderHistory(true)
     toast(e.target.checked ? t('settings.toolsShown') : t('settings.toolsHidden'), 'ok')
   })
+
+  // 听写与 AI 整理设置 (Spec #1 T5): 值只保存在 WebUI localStorage (exploration §A),
+  // 不写原生 prefs; 听写模块 (T1) 消费这些键。密钥保存后永不回填明文, 只显示掩码。
+  const maskDictationCleanupKey = (key) => {
+    const value = String(key || '')
+    if (!value) return ''
+    // Single masking implementation lives in DshDictation; the inline
+    // shape below is only the fallback when that module failed to load.
+    try {
+      if (typeof window.DshDictation?.maskApiKey === 'function') return window.DshDictation.maskApiKey(value)
+    } catch {}
+    return value.length <= 8 ? '****' + value.slice(-4) : value.slice(0, 4) + '****' + value.slice(-4)
+  }
+  const renderDictationCleanupKeyStatus = () => {
+    const status = $('dictation-cleanup-key-status')
+    const input = $('dictation-cleanup-key')
+    if (!status) return
+    const saved = LS.get('dictationCleanupKey', '')
+    if (saved) {
+      const masked = maskDictationCleanupKey(saved)
+      status.textContent = t('settings.dictationCleanupKeySaved', { key: masked })
+      if (input) input.placeholder = masked
+    } else {
+      status.textContent = t('settings.dictationCleanupKeyNotSet')
+      if (input) input.placeholder = t('settings.dictationCleanupKeyPlaceholder')
+    }
+  }
+  const syncDictationCleanupFields = () => {
+    $('dictation-cleanup-fields')?.classList.toggle('hidden', !$('opt-dictation-cleanup')?.checked)
+  }
+  if ($('opt-dictation')) {
+    $('opt-dictation').checked = LS.get('dictationEnabled', '1') !== '0'
+    $('opt-dictation').addEventListener('change', (e) => {
+      LS.set('dictationEnabled', e.target.checked ? '1' : '0')
+    })
+  }
+  if ($('opt-dictation-cleanup')) {
+    $('opt-dictation-cleanup').checked = LS.get('dictationCleanupEnabled', '0') === '1'
+    $('opt-dictation-cleanup').addEventListener('change', (e) => {
+      LS.set('dictationCleanupEnabled', e.target.checked ? '1' : '0')
+      syncDictationCleanupFields()
+    })
+  }
+  if ($('dictation-cleanup-base')) $('dictation-cleanup-base').value = LS.get('dictationCleanupApiBase', '')
+  if ($('dictation-cleanup-model')) $('dictation-cleanup-model').value = LS.get('dictationCleanupModel', '')
+  renderDictationCleanupKeyStatus()
+  syncDictationCleanupFields()
+  $('btn-dictation-cleanup-save')?.addEventListener('click', () => {
+    const apiBase = ($('dictation-cleanup-base')?.value || '').trim().replace(/\/+$/, '')
+    const model = ($('dictation-cleanup-model')?.value || '').trim()
+    const key = ($('dictation-cleanup-key')?.value || '').trim()
+    let ok = LS.set('dictationCleanupApiBase', apiBase)
+    ok = LS.set('dictationCleanupModel', model) && ok
+    if (key) ok = LS.set('dictationCleanupKey', key) && ok
+    if ($('dictation-cleanup-key')) $('dictation-cleanup-key').value = ''
+    renderDictationCleanupKeyStatus()
+    toast(t(ok ? 'settings.dictationCleanupSaved' : 'settings.dictationCleanupSaveFailed'), ok ? 'ok' : 'err')
+  })
+
+  // 应用锁超时 (Spec #1 T5): 启用开关由 T4 提供 (NativeLock, exploration §C), 这里不重复;
+  // picker 只把 {enabled, timeoutMs} 同步给 NativeLock。无 bridge 时先写 LS
+  // (appLockEnabled 取现值, appLockTimeoutMs), T4 init 时再同步到原生。
+  const APP_LOCK_TIMEOUT_VALUES = APP_LOCK_TIMEOUT_VALUES_MS.map(String)
+  const syncAppLockConfig = () => {
+    const enabled = LS.get('appLockEnabled', '0') === '1'
+    const timeoutMs = normalizeAppLockTimeoutMs($('app-lock-timeout')?.value || LS.get('appLockTimeoutMs', '0'))
+    try {
+      window.NativeLock?.saveLockConfig?.(JSON.stringify({ enabled, timeoutMs }))
+    } catch {}
+  }
+  if ($('app-lock-timeout')) {
+    const savedTimeout = LS.get('appLockTimeoutMs', '0')
+    let initialTimeout = APP_LOCK_TIMEOUT_VALUES.includes(savedTimeout) ? savedTimeout : '0'
+    if (!APP_LOCK_TIMEOUT_VALUES.includes(savedTimeout)) {
+      try {
+        const nativeTimeout = JSON.parse(window.NativeLock?.getLockConfig?.() || '{}')?.timeoutMs
+        if (APP_LOCK_TIMEOUT_VALUES.includes(String(nativeTimeout))) initialTimeout = String(nativeTimeout)
+      } catch {}
+    }
+    $('app-lock-timeout').value = initialTimeout
+    $('app-lock-timeout').addEventListener('change', (e) => {
+      const value = APP_LOCK_TIMEOUT_VALUES.includes(e.target.value) ? e.target.value : '0'
+      e.target.value = value
+      LS.set('appLockEnabled', LS.get('appLockEnabled', '0') === '1' ? '1' : '0')
+      LS.set('appLockTimeoutMs', value)
+      syncAppLockConfig()
+    })
+  }
 
   // 文件页
   $('fs-up').addEventListener('click', fsUp)

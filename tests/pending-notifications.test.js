@@ -9,14 +9,16 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
  const sources={
  'android/os/Build.java':`package android.os; public class Build { public static class VERSION { public static int SDK_INT=36; } }`,
- 'android/R.java':`package android; public class R { public static class drawable { public static int stat_notify_chat=1; } }`,
+ 'android/R.java':`package android; public class R { public static class drawable { public static int stat_notify_chat=1,ic_menu_send=2,ic_menu_close_clear_cancel=3; } }`,
+ 'android/graphics/drawable/Icon.java':`package android.graphics.drawable; import android.content.Context;
+ public class Icon { public int res; public static Icon createWithResource(Context c,int r){Icon i=new Icon();i.res=r;return i;} }`,
  'android/net/Uri.java':`package android.net; public class Uri { public static Uri parse(String s){return new Uri();} }`,
  'android/content/SharedPreferences.java':`package android.content;
  import java.util.*; public class SharedPreferences {
   private Map<String,Object> data=new HashMap<>(); public Map<String,?> getAll(){return new HashMap<>(data);}
-  public boolean getBoolean(String k,boolean d){return data.get(k) instanceof Boolean?(Boolean)data.get(k):d;} public long getLong(String k,long d){return data.get(k) instanceof Long?(Long)data.get(k):d;} public int getInt(String k,int d){return data.get(k) instanceof Integer?(Integer)data.get(k):d;} public boolean contains(String k){return data.containsKey(k);} public Editor edit(){return new Editor();}
+  public boolean getBoolean(String k,boolean d){return data.get(k) instanceof Boolean?(Boolean)data.get(k):d;} public long getLong(String k,long d){return data.get(k) instanceof Long?(Long)data.get(k):d;} public int getInt(String k,int d){return data.get(k) instanceof Integer?(Integer)data.get(k):d;} public String getString(String k,String d){return data.get(k) instanceof String?(String)data.get(k):d;} public boolean contains(String k){return data.containsKey(k);} public Editor edit(){return new Editor();}
   public class Editor { private Map<String,Object> puts=new HashMap<>(); private Set<String> removes=new HashSet<>();
-   public Editor putInt(String k,int v){puts.put(k,v);return this;} public Editor putLong(String k,long v){puts.put(k,v);return this;} public Editor putBoolean(String k,boolean v){puts.put(k,v);return this;}
+   public Editor putInt(String k,int v){puts.put(k,v);return this;} public Editor putLong(String k,long v){puts.put(k,v);return this;} public Editor putBoolean(String k,boolean v){puts.put(k,v);return this;} public Editor putString(String k,String v){puts.put(k,v);return this;}
    public Editor remove(String k){removes.add(k);return this;} public void apply(){for(String k:removes)data.remove(k);data.putAll(puts);}
   }
  }`,
@@ -27,13 +29,14 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
   public <T> T getSystemService(Class<T> t){return t.cast(manager);} public String getString(int id){return "text-"+id;}
  }`,
  'android/content/Intent.java':`package android.content; import android.net.Uri;import java.util.*;
- public class Intent { public static int FLAG_ACTIVITY_SINGLE_TOP=1,FLAG_ACTIVITY_CLEAR_TOP=2; public Map<String,String> extras=new HashMap<>();
-  public Intent(Context c,Class<?> type){} public Intent setAction(String s){return this;}public Intent setData(Uri u){return this;}
-  public Intent setFlags(int f){return this;}public Intent putExtra(String k,String v){extras.put(k,v);return this;}
+ public class Intent { public static int FLAG_ACTIVITY_SINGLE_TOP=1,FLAG_ACTIVITY_CLEAR_TOP=2,FLAG_ACTIVITY_NEW_TASK=4; public Map<String,String> extras=new HashMap<>(); public Class<?> target; public String action; public Uri data;
+  public Intent(Context c,Class<?> type){target=type;} public Intent setAction(String s){action=s;return this;}public Intent setData(Uri u){data=u;return this;}
+  public Intent setFlags(int f){return this;}public Intent putExtra(String k,String v){extras.put(k,v);return this;} public String getStringExtra(String k){return extras.get(k);}
  }`,
  'android/app/PendingIntent.java':`package android.app; import android.content.*;
- public class PendingIntent {public static int FLAG_UPDATE_CURRENT=1,FLAG_IMMUTABLE=2;public Intent intent;
-  public static PendingIntent getActivity(Context c,int id,Intent i,int flags){PendingIntent p=new PendingIntent();p.intent=i;return p;}
+ public class PendingIntent {public static int FLAG_UPDATE_CURRENT=1,FLAG_IMMUTABLE=2;public Intent intent;public int requestCode;
+  public static PendingIntent getActivity(Context c,int id,Intent i,int flags){PendingIntent p=new PendingIntent();p.intent=i;p.requestCode=id;return p;}
+  public static PendingIntent getBroadcast(Context c,int id,Intent i,int flags){PendingIntent p=new PendingIntent();p.intent=i;p.requestCode=id;return p;}
  }`,
  'android/app/NotificationChannel.java':`package android.app; public class NotificationChannel {public String id;public int importance;
   public NotificationChannel(String id,String name,int importance){this.id=id;this.importance=importance;}public int getImportance(){return importance;}public void enableVibration(boolean enabled){}
@@ -46,11 +49,14 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
   public void notify(String tag,int id,Notification n){if(deny)throw new SecurityException();posts++;active.put(tag,n);}
  }`,
  'android/app/Notification.java':`package android.app; import android.content.Context;
- public class Notification {public static int PRIORITY_HIGH=1;public PendingIntent target;
+ public class Notification {public static int PRIORITY_HIGH=1;public PendingIntent target;public java.util.List<Action> actions=new java.util.ArrayList<>();
   public static class BigTextStyle {public BigTextStyle bigText(String t){return this;}}
+  public static class Action {public Object icon;public String title;public PendingIntent intent;
+   public static class Builder {private Action a=new Action();public Builder(android.graphics.drawable.Icon icon,String title,PendingIntent intent){a.icon=icon;a.title=title;a.intent=intent;}public Action build(){return a;}}
+  }
   public static class Builder {private Notification n=new Notification();public Builder(Context c){}public Builder(Context c,String channel){}
    public Builder setSmallIcon(int i){return this;}public Builder setContentTitle(String s){return this;}public Builder setContentText(String s){return this;}
-   public Builder setStyle(BigTextStyle s){return this;}public Builder setContentIntent(PendingIntent i){n.target=i;return this;}
+   public Builder setStyle(BigTextStyle s){return this;}public Builder setContentIntent(PendingIntent i){n.target=i;return this;}public Builder addAction(Action a){n.actions.add(a);return this;}
    public Builder setAutoCancel(boolean v){return this;}public Builder setOnlyAlertOnce(boolean v){return this;}public Builder setPriority(int i){return this;}
    public Notification build(){return n;}
   }
@@ -62,8 +68,9 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
   public Object opt(String k){return v.get(k);} public boolean optBoolean(String k,boolean d){return v.get(k) instanceof Boolean?(Boolean)v.get(k):d;} public int optInt(String k,int d){return v.get(k) instanceof Integer?(Integer)v.get(k):d;} public String optString(String k,String d){return v.get(k) instanceof String?(String)v.get(k):d;} public String optString(String k){return v.get(k) instanceof String?(String)v.get(k):"";}
  }`,
  'org/json/JSONArray.java':`package org.json; public class JSONArray {private java.util.List<JSONObject> rows=new java.util.ArrayList<>();public JSONArray put(JSONObject value){rows.add(value);return this;}public int length(){return rows.size();}public JSONObject optJSONObject(int i){return i>=0&&i<rows.size()?rows.get(i):null;} }`,
- 'com/dshremote/app/R.java':`package com.dshremote.app; public class R {public static class string {public static int attention_channel=1,attention_approval=2,attention_question=3,bg_events_text=4,task_result_channel=5,task_result_turn=6,task_result_goal=7,task_result_error=8,task_result_test=9;} }`,
+ 'com/dshremote/app/R.java':`package com.dshremote.app; public class R {public static class string {public static int attention_channel=1,attention_approval=2,attention_question=3,bg_events_text=4,task_result_channel=5,task_result_turn=6,task_result_goal=7,task_result_error=8,task_result_test=9,approval_allow=10,approval_deny=11;} }`,
  'com/dshremote/app/MainActivity.java':`package com.dshremote.app; public class MainActivity {}`,
+ 'com/dshremote/app/NotificationActionReceiver.java':`package com.dshremote.app; public class NotificationActionReceiver { public static final String ACTION_ALLOW="com.dshremote.app.APPROVAL_ALLOW"; public static final String ACTION_DENY="com.dshremote.app.APPROVAL_DENY"; }`,
  'com/dshremote/app/PendingTest.java':`package com.dshremote.app;
  import android.content.*;import android.app.*;import org.json.*;
  public class PendingTest {
@@ -168,6 +175,44 @@ test('Android pending reminders deduplicate foreground/poll/replay, isolate cred
    PendingNotifications.handleBatch(closed,"http://host","token",PollBatch.merge(null,new JSONArray(),
        PollBatch.pendingRequests(new JSONArray().put(event("approval/requested","P5"))),7),true);
    check(closed.manager.posts==0,"a stale pending replay cannot resurrect a resolved request");
+
+   // --- approval shade actions: broadcast extras carry the frame rpcId, kept in prefs ---
+   Context act=new Context();
+   JSONObject actFrame=new JSONObject().put("rpcId","RPC-ACT").put("payload",new JSONObject()
+       .put("type","approval/requested").put("approvalId","ACT").put("sessionId","S").put("toolName","bash"));
+   PendingNotifications.handle(act,"http://host","token",actFrame,true);
+   String actHost=PendingNotifications.identity("http://host","token"),actTag=actHost+":a:ACT";
+   Notification actNote=act.manager.active.get(actTag);
+   check(act.manager.posts==1&&actNote!=null&&actNote.actions.size()==2,"approval posts allow and deny actions");
+   check("com.dshremote.app.APPROVAL_ALLOW".equals(actNote.actions.get(0).intent.intent.action),"allow action targets receiver broadcast");
+   check("com.dshremote.app.APPROVAL_DENY".equals(actNote.actions.get(1).intent.intent.action),"deny action targets receiver broadcast");
+   check(actNote.actions.get(0).title.equals(act.getString(R.string.approval_allow)),"allow title uses localized string");
+   check(actNote.actions.get(1).title.equals(act.getString(R.string.approval_deny)),"deny title uses localized string");
+   java.util.Map<String,String> allowExtras=actNote.actions.get(0).intent.intent.extras;
+   check("RPC-ACT".equals(allowExtras.get("pending_rpc_id")),"allow extra carries frame rpcId not approvalId");
+   check("ACT".equals(allowExtras.get("approval_id"))&&"S".equals(allowExtras.get("pending_session")),"allow extras carry approval and session");
+   check(actHost.equals(allowExtras.get("pending_identity"))&&"http://host".equals(allowExtras.get("pending_base")),"allow extras carry host identity and base");
+   check("allowed-once".equals(allowExtras.get("outcome"))&&"rejected".equals(actNote.actions.get(1).intent.intent.extras.get("outcome")),"action outcomes map to gateway values");
+   check(!allowExtras.containsValue("token"),"no token in action extras");
+   check(actNote.actions.get(0).intent.requestCode==actTag.hashCode()&&actNote.actions.get(1).intent.requestCode==actTag.hashCode(),"broadcast request code is the tag hash");
+   SharedPreferences actPrefs=act.getSharedPreferences("dsh_remote_attention",0);
+   check("RPC-ACT".equals(actPrefs.getString("rpc:"+actTag,"")),"approval rpcId stored in prefs by tag");
+   PendingNotifications.handle(act,"http://host","token",event("approval/requested","ACT2"),true);
+   Notification actNote2=act.manager.active.get(actHost+":a:ACT2");
+   check(actNote2!=null&&actNote2.actions.get(0).intent.requestCode!=actTag.hashCode(),"different approval gets a different broadcast request code");
+   PendingNotifications.handle(act,"http://host","token",event("question/requested","ACTQ"),true);
+   Notification qNote=act.manager.active.get(actHost+":q:ACTQ");
+   check(qNote!=null&&qNote.actions.isEmpty(),"question notification stays tap-only with no actions");
+   check(!actPrefs.contains("rpc:"+actHost+":q:ACTQ"),"no rpcId stored for questions");
+   JSONObject actResolved=new JSONObject().put("payload",new JSONObject().put("type","approval/resolved").put("approvalId","ACT").put("sessionId","S"));
+   PendingNotifications.handle(act,"http://host","token",actResolved,true);
+   check(!act.manager.active.containsKey(actTag)&&actPrefs.contains("seen:"+actTag),"definitive answer clears notification and keeps tombstone");
+   check(!actPrefs.contains("rpc:"+actTag),"resolved approval drops the stored rpcId");
+   int actPosts=act.manager.posts;
+   PendingNotifications.handle(act,"http://host","token",actFrame,true);
+   check(act.manager.posts==actPosts,"tombstone blocks shade-action replay");
+   PendingNotifications.clearForIdentity(act,"http://host","token");
+   check(!actPrefs.contains("rpc:"+actHost+":a:ACT2")&&!act.manager.active.containsKey(actHost+":a:ACT2"),"identity switch drops stored rpcId and cancels");
 
    // --- cursor and pure policy ---
    check(PollBatch.shouldReset(true,false,9,0,"",""),"explicit reset");

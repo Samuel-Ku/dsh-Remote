@@ -223,15 +223,23 @@ html[data-theme] body.mobile-ui.workflow-v8:not(.in-session)::after { opacity:.0
 .workflow-v8 .composer-wrap:not(.fs) { display:flex; flex-direction:column; left:8px; right:8px; bottom:calc(8px + var(--dsr-safe-b)); border:1px solid var(--dsr-divider); border-radius:24px; background:var(--dsr-panel); box-shadow:0 6px 22px var(--dsr-shadow); }
 .workflow-v8 .composer-wrap:not(.fs) .composer { display:grid; grid-template-columns:44px minmax(0,1fr) 44px auto; gap:4px; padding:8px; align-items:center; }
 .workflow-v8 .composer-wrap:not(.fs) .composer-input-wrap { grid-column:1/-1; grid-row:1; }
-.workflow-v8 .composer-wrap:not(.fs) .composer :is(.plus-btn,.composer-image-btn,.send-btn,.workflow-composer-config,.workflow-steer) { grid-row:2; }
+.workflow-v8 .composer-wrap:not(.fs) .composer :is(.plus-btn,.composer-image-btn,.composer-mic-btn,.send-btn,.workflow-composer-config,.workflow-steer) { grid-row:2; }
 .workflow-v8 .composer-wrap:not(.fs) .plus-btn { grid-column:1; }
 .workflow-v8 .composer-wrap:not(.fs) .workflow-composer-config { grid-column:2; }
 .workflow-v8 .composer-wrap:not(.fs) .composer-image-btn { grid-column:3; }
 .workflow-v8 .composer-wrap:not(.fs) .send-btn { grid-column:4; }
 .workflow-v8 .composer-wrap:not(.fs) .workflow-steer { grid-column:5; }
 .workflow-v8 .composer-wrap:not(.fs) .composer:has(.workflow-steer:not([hidden])) { grid-template-columns:44px minmax(0,1fr) 40px auto auto; }
+.workflow-v8 .composer-wrap:not(.fs) .composer:has(>.composer-mic-btn:not(.hidden)) { grid-template-columns:44px minmax(0,1fr) 44px 44px auto; }
+.workflow-v8 .composer-wrap:not(.fs) .composer:has(>.composer-mic-btn:not(.hidden)) .composer-mic-btn { grid-column:3; }
+.workflow-v8 .composer-wrap:not(.fs) .composer:has(>.composer-mic-btn:not(.hidden)) .composer-image-btn { grid-column:4; }
+.workflow-v8 .composer-wrap:not(.fs) .composer:has(>.composer-mic-btn:not(.hidden)) .send-btn { grid-column:5; }
+.workflow-v8 .composer-wrap:not(.fs) .composer:has(>.composer-mic-btn:not(.hidden)) .workflow-steer { grid-column:6; }
+.workflow-v8 .composer-wrap:not(.fs) .composer:has(>.composer-mic-btn:not(.hidden)):has(.workflow-steer:not([hidden])) { grid-template-columns:44px minmax(0,1fr) 44px 44px auto auto; }
+.workflow-v8 .composer .composer-mic-btn.recording { color:#fff; background:var(--dsr-error); }
+.workflow-v8 .composer .composer-mic-btn:disabled { opacity:.45; }
 .workflow-v8 .composer textarea { box-sizing:border-box; min-height:40px; border-radius:16px; border:0; background:transparent; padding:8px; font-size:16px; }
-.workflow-v8 .composer :is(.plus-btn,.composer-image-btn) { min-width:44px; min-height:44px; border:0; border-radius:12px; background:transparent; color:var(--dsr-muted); }
+.workflow-v8 .composer :is(.plus-btn,.composer-image-btn,.composer-mic-btn) { min-width:44px; min-height:44px; border:0; border-radius:12px; background:transparent; color:var(--dsr-muted); }
 .workflow-v8 #btn-plus { width:auto; padding-inline:10px; font-size:12px; }
 .workflow-v8 .send-btn { width:auto; min-height:44px; min-width:60px; padding-inline:12px; border-radius:12px; background:var(--dsr-accent); color:var(--dsr-on-accent); font-size:13px; font-weight:600; white-space:nowrap; box-shadow:none; }
 .workflow-composer-config { display:flex; align-items:center; gap:4px; min-width:0; padding:0; }

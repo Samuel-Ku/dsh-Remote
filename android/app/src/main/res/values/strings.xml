@@ -28,4 +28,8 @@
     <string name="bg_task_done_title">✅ 任务已完成</string>
     <string name="bg_task_done_text">点击查看</string>
     <string name="bg_task_done_session">会话 %1$s</string>
+    <string name="app_lock_title">解锁 DSH Remote</string>
+    <string name="app_lock_subtitle">使用生物识别或设备凭据继续</string>
+    <string name="app_lock_cancel">取消</string>
+    <string name="app_lock_unavailable">未设置生物识别或设备凭据，无法锁定应用</string>
 </resources>

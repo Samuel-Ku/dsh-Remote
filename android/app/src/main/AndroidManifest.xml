@@ -80,4 +80,9 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Legacy fingerprint permission: only the API 28 enrollment probe uses
+         FingerprintManager (BiometricManager starts at API 29); the prompt
+         itself is the framework BiometricPrompt. Harmless on API 28+. -->
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" />
 </manifest>

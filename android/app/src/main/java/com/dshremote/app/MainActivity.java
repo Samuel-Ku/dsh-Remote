@@ -1,17 +1,23 @@
 package com.dshremote.app;
 
 import android.app.DownloadManager;
+import android.app.KeyguardManager;
 import android.database.Cursor;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.content.Intent;
+import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.View;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.widget.Toast;
@@ -27,6 +33,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.json.JSONObject;
@@ -97,11 +104,22 @@ public class MainActivity extends BridgeActivity {
   private volatile String pendingNavigation = "";
   private LanDiscovery lanDiscovery;
   private static final int DIAGNOSTIC_EXPORT_REQUEST = 0x4453;
+  private static final int LOCK_KEYGUARD_REQUEST = 0x4454;
+  private volatile boolean lockAuthenticated;
+  private volatile boolean lockResumed;
+  private volatile boolean lockPromptShowing;
+  private volatile long lockBackgroundedAtMs;
   private volatile String pendingDiagnosticExport = "";
   private volatile String diagnosticExportStatus = "idle";
 
   @Override
   protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+    if (requestCode == LOCK_KEYGUARD_REQUEST) {
+      lockPromptShowing = false;
+      if (resultCode == RESULT_OK) onLockPromptSucceeded();
+      else scheduleLockPromptRetry();
+      return;
+    }
     if (requestCode != DIAGNOSTIC_EXPORT_REQUEST) {
       super.onActivityResult(requestCode, resultCode, data);
       return;
@@ -169,11 +187,201 @@ public class MainActivity extends BridgeActivity {
     } catch (Throwable ignored) {}
   }
 
+  // ---- Biometric app lock gate ----
+  // Enforced before WebUI content is visible: locked means the WebView is
+  // INVISIBLE behind FLAG_SECURE until the system prompt succeeds. The
+  // polling services are deliberately NOT stopped by the lock (background
+  // notifications keep arriving; the gate only covers viewing). Pending
+  // navigation/deep links remembered before this gate stay queued in Java
+  // and cannot bypass it, because nothing is visible until authentication.
+
+  private void enforceLock(boolean coldStart) {
+    try {
+      if (!AppLock.isEnabled(this)) {
+        lockAuthenticated = true;
+        lockBackgroundedAtMs = 0;
+        applyLockVisuals(false);
+        return;
+      }
+      boolean should = coldStart
+          ? AppLockPolicy.shouldLockOnColdStart(true)
+          : AppLockPolicy.shouldLockOnResume(true, lockAuthenticated, lockBackgroundedAtMs,
+              SystemClock.elapsedRealtime(), AppLock.timeoutMs(this));
+      if (!should) {
+        // Warm return inside the grace window: still authenticated.
+        lockAuthenticated = true;
+        lockBackgroundedAtMs = 0;
+        applyLockVisuals(false);
+        return;
+      }
+      lockAuthenticated = false;
+      applyLockVisuals(true);
+      maybeShowLockPrompt();
+    } catch (Throwable ignored) {
+      // The lock gate must never crash startup; fail open rather than brick.
+      try { applyLockVisuals(false); } catch (Throwable ignoredAgain) {}
+    }
+  }
+
+  private void applyLockVisuals(boolean locked) {
+    try {
+      if (locked) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+      else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+      if (bridge != null && bridge.getWebView() != null) {
+        bridge.getWebView().setVisibility(locked ? View.INVISIBLE : View.VISIBLE);
+      }
+    } catch (Throwable ignored) {}
+  }
+
+  private void onLockPromptSucceeded() {
+    lockPromptShowing = false;
+    lockAuthenticated = true;
+    lockBackgroundedAtMs = 0;
+    applyLockVisuals(false);
+  }
+
+  private void scheduleLockPromptRetry() {
+    main.postDelayed(() -> {
+      if (!AppLock.isEnabled(this)) {
+        clearLockIfDisabled();
+        return;
+      }
+      if (!lockAuthenticated && lockResumed && !lockPromptShowing) {
+        maybeShowLockPrompt();
+      }
+    }, 900);
+  }
+
+  /** Self-heal: lock was disabled in prefs while locked visuals were up. */
+  private void clearLockIfDisabled() {
+    lockAuthenticated = true;
+    lockBackgroundedAtMs = 0;
+    applyLockVisuals(false);
+  }
+
+  private void maybeShowLockPrompt() {
+    if (Looper.myLooper() != Looper.getMainLooper()) { main.post(this::maybeShowLockPrompt); return; }
+    if (!AppLock.isEnabled(this)) { clearLockIfDisabled(); return; }
+    if (lockAuthenticated || lockPromptShowing || !lockResumed) return;
+    AppLockPolicy.AuthPath path = AppLockPolicy.selectAuthPath(Build.VERSION.SDK_INT,
+        AppLock.biometricAvailable(this), AppLock.hasDeviceCredential(this));
+    switch (path) {
+      case BIOMETRIC_PROMPT:
+        showBiometricLockPrompt();
+        break;
+      case KEYGUARD_CREDENTIAL:
+        if (!showKeyguardLockPrompt()) scheduleLockPromptRetry();
+        break;
+      default:
+        // No authenticator is usable right now (e.g. the device credential
+        // was removed after enabling). Fail open instead of trapping the
+        // user forever behind a prompt that can never succeed; enabling is
+        // gated on available||hasDeviceCredential, so this is unreachable
+        // through the settings toggle alone.
+        lockAuthenticated = true;
+        lockBackgroundedAtMs = 0;
+        applyLockVisuals(false);
+        Toast.makeText(this, R.string.app_lock_unavailable, Toast.LENGTH_LONG).show();
+        break;
+    }
+  }
+
+  private void showBiometricLockPrompt() {
+    lockPromptShowing = true;
+    try {
+      boolean hasCredential = AppLock.hasDeviceCredential(this);
+      Executor executor = runnable -> runOnUiThread(runnable);
+      BiometricPrompt.Builder builder = new BiometricPrompt.Builder(this)
+          .setTitle(getString(R.string.app_lock_title))
+          .setSubtitle(getString(R.string.app_lock_subtitle));
+      if (AppLockPolicy.useAllowedAuthenticators(Build.VERSION.SDK_INT)) {
+        int authenticators = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG
+            | android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK;
+        if (hasCredential) {
+          authenticators |= android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+        }
+        builder.setAllowedAuthenticators(authenticators);
+      } else {
+        builder.setDeviceCredentialAllowed(hasCredential);
+        if (!hasCredential) {
+          builder.setNegativeButton(getString(R.string.app_lock_cancel), executor,
+              (DialogInterface.OnClickListener) (dialog, which) -> {});
+        }
+      }
+      BiometricPrompt prompt = builder.build();
+      prompt.authenticate(new CancellationSignal(), executor, new BiometricPrompt.AuthenticationCallback() {
+        @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+          onLockPromptSucceeded();
+        }
+
+        @Override public void onAuthenticationError(int errorCode, CharSequence errString) {
+          lockPromptShowing = false;
+          // API 28 has no BiometricManager enrollment probe beyond the legacy
+          // fingerprint check; if the prompt itself reports no enrolled
+          // biometrics / no hardware, fall back to the device credential.
+          boolean noBiometrics = errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS
+              || errorCode == BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT;
+          if (noBiometrics && AppLock.hasDeviceCredential(MainActivity.this)) {
+            runOnUiThread(() -> { if (!showKeyguardLockPrompt()) scheduleLockPromptRetry(); });
+          } else {
+            // Cancel/fail keeps content blocked; re-offer the prompt.
+            scheduleLockPromptRetry();
+          }
+        }
+
+        @Override public void onAuthenticationFailed() {
+          // Attempt not recognized; the prompt stays up, nothing to do.
+        }
+      });
+    } catch (Throwable ignored) {
+      lockPromptShowing = false;
+      if (AppLock.hasDeviceCredential(this)) {
+        if (!showKeyguardLockPrompt()) scheduleLockPromptRetry();
+      } else {
+        scheduleLockPromptRetry();
+      }
+    }
+  }
+
+  private boolean showKeyguardLockPrompt() {
+    try {
+      KeyguardManager keyguard = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+      Intent intent = keyguard == null ? null : keyguard.createConfirmDeviceCredentialIntent(
+          getString(R.string.app_lock_title), getString(R.string.app_lock_subtitle));
+      if (intent == null) return false;
+      lockPromptShowing = true;
+      startActivityForResult(intent, LOCK_KEYGUARD_REQUEST);
+      return true;
+    } catch (Throwable ignored) {
+      lockPromptShowing = false;
+      return false;
+    }
+  }
+
+  private void lockNowInternal() {
+    lockAuthenticated = false;
+    lockBackgroundedAtMs = SystemClock.elapsedRealtime();
+    main.post(() -> {
+      if (!AppLock.isEnabled(this)) {
+        lockAuthenticated = true;
+        lockBackgroundedAtMs = 0;
+        applyLockVisuals(false);
+        return;
+      }
+      applyLockVisuals(true);
+      maybeShowLockPrompt();
+    });
+  }
+
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
     new Thread(() -> EncryptedDownloads.cleanup(getApplicationContext()), "DSH-download-cleanup").start();
     rememberPendingNavigation(getIntent());
+    // Lock gate before mixed-content setup and bridge registration: a cold
+    // start with lock enabled hides the WebView (the prompt itself waits for
+    // onResume, when the window can actually show it).
+    enforceLock(true);
     // DSH Remote 走局域网 http 网关: 显式允许混合内容(https 壳加载 http API)
     try {
       WebSettings settings = bridge.getWebView().getSettings();
@@ -190,6 +398,7 @@ public class MainActivity extends BridgeActivity {
       bridge.getWebView().addJavascriptInterface(updateBridge, "NativeFile");
       BackgroundBridge backgroundBridge = new BackgroundBridge();
       bridge.getWebView().addJavascriptInterface(backgroundBridge, "NativeBackground");
+      bridge.getWebView().addJavascriptInterface(new LockBridge(), "NativeLock");
       lanDiscovery = new LanDiscovery(this);
       bridge.getWebView().addJavascriptInterface(lanDiscovery, "NativeLan");
       bridge.getWebView().addJavascriptInterface(E2eeBridge.get(this), "NativeE2ee");
@@ -205,6 +414,9 @@ public class MainActivity extends BridgeActivity {
     // Start while the Activity is visible, before WebView JavaScript can freeze.
     RemotePollService.restoreIfEnabled(this, false);
     PeakReminderService.restoreIfEnabled(this, false);
+    // Warm return: re-lock once the configured background timeout elapsed.
+    // Polling services above are intentionally not affected by the lock.
+    enforceLock(false);
   }
 
   @Override
@@ -217,10 +429,24 @@ public class MainActivity extends BridgeActivity {
     }
     main.removeCallbacks(pollCloudRelay);
     main.post(pollCloudRelay);
+    lockResumed = true;
+    // Show the lock prompt now that the window is resumed (onCreate/onStart
+    // only apply the locked visuals ahead of time).
+    enforceLock(false);
   }
 
   @Override
   public void onPause() {
+    lockResumed = false;
+    // Going to background clears authentication; onStart decides from the
+    // elapsed background time whether the timeout already expired. While a
+    // lock prompt itself is up (keyguard activity on top), leave the state
+    // alone: onActivityResult decides, and a cancelled prompt must not be
+    // converted into a grace-period unlock.
+    if (!lockPromptShowing) {
+      lockBackgroundedAtMs = SystemClock.elapsedRealtime();
+      lockAuthenticated = false;
+    }
     cloudRelayForeground = false;
     main.removeCallbacks(pollCloudRelay);
     cloudRelayRegistration.dispose();
@@ -755,6 +981,50 @@ public class MainActivity extends BridgeActivity {
       } catch (Throwable ignored) {
         return false;
       }
+    }
+  }
+
+  /** JS bridge for the settings toggle / lock state: window.NativeLock. */
+  private class LockBridge {
+    /** {enabled, timeoutMs, available, hasDeviceCredential} as JSON. */
+    @JavascriptInterface
+    public String getLockConfig() {
+      return AppLock.configJson(MainActivity.this);
+    }
+
+    /**
+     * Persists {enabled, timeoutMs} (timeoutMs optional: keeps the stored
+     * value when omitted). Enabling is refused while neither a biometric
+     * nor a device credential is available.
+     */
+    @JavascriptInterface
+    public boolean saveLockConfig(String json) {
+      try {
+        JSONObject value = new JSONObject(json == null ? "{}" : json);
+        // Persist only. Saving must never change gate state: WebUI JS also
+        // runs behind the locked (INVISIBLE) WebView at startup, so letting
+        // a save mark the session authenticated would bypass the prompt.
+        // Gate state changes only via lifecycle, prompt success and lockNow.
+        return AppLock.saveConfig(MainActivity.this,
+            value.optBoolean("enabled", false),
+            value.optLong("timeoutMs", AppLock.timeoutMs(MainActivity.this)),
+            value.has("timeoutMs"));
+      } catch (Throwable ignored) {
+        return false;
+      }
+    }
+
+    /** Re-lock immediately and show the prompt (also the retry affordance). */
+    @JavascriptInterface
+    public void lockNow() {
+      lockNowInternal();
+    }
+
+    @JavascriptInterface
+    public boolean isLocked() {
+      if (!AppLock.isEnabled(MainActivity.this)) return false;
+      return AppLockPolicy.shouldLockOnResume(true, lockAuthenticated, lockBackgroundedAtMs,
+          SystemClock.elapsedRealtime(), AppLock.timeoutMs(MainActivity.this));
     }
   }
 

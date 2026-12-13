@@ -21,4 +21,8 @@
     <string name="attention_question">DSH Remote · Answer needed</string>
     <string name="approval_allow">Allow</string>
     <string name="approval_deny">Reject</string>
+    <string name="app_lock_title">Unlock DSH Remote</string>
+    <string name="app_lock_subtitle">Use biometrics or your device credential to continue</string>
+    <string name="app_lock_cancel">Cancel</string>
+    <string name="app_lock_unavailable">No biometric or device credential is set, so app lock cannot be enabled</string>
 </resources>

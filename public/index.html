@@ -312,9 +312,9 @@
         </div>
         <div id="composer-fs-handle" class="composer-fs-handle" aria-hidden="true"><span></span></div>
         <div id="composer-image-menu" class="composer-image-menu hidden" role="menu">
-          <button id="btn-chat-file" type="button" class="composer-image-option hidden" role="menuitem" data-i18n="composer.addFile">添加文件</button>
-          <button type="button" class="composer-image-option" data-image-source="CAMERA" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8.5h3l1.5-2h7L17 8.5h3v10H4z"/><circle cx="12" cy="13.5" r="3.2"/></svg><span data-i18n="composer.takePhoto">拍照</span></button>
-          <button type="button" class="composer-image-option" data-image-source="PHOTOS" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="17" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.2"/><path d="m5 17 4.5-4.5 3 3 2-2L19 17"/></svg><span data-i18n="composer.choosePhoto">相册</span></button>
+          <button id="btn-chat-file" type="button" class="composer-image-option hidden" role="menuitem"><span class="composer-image-copy"><span data-i18n="composer.addFile">添加文件</span><small class="composer-image-desc" data-i18n="composer.addFileDesc">附加设备上的文件</small></span></button>
+          <button type="button" class="composer-image-option" data-image-source="CAMERA" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8.5h3l1.5-2h7L17 8.5h3v10H4z"/><circle cx="12" cy="13.5" r="3.2"/></svg><span class="composer-image-copy"><span data-i18n="composer.takePhoto">拍照</span><small class="composer-image-desc" data-i18n="composer.takePhotoDesc">使用相机拍摄照片</small></span></button>
+          <button type="button" class="composer-image-option" data-image-source="PHOTOS" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="17" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.2"/><path d="m5 17 4.5-4.5 3 3 2-2L19 17"/></svg><span class="composer-image-copy"><span data-i18n="composer.choosePhoto">相册</span><small class="composer-image-desc" data-i18n="composer.choosePhotoDesc">从相册选择已有图片</small></span></button>
         </div>
         <div id="composer-send-status" class="composer-send-status hidden" role="status" aria-live="polite" aria-atomic="true"></div>
         <div id="composer-attachments" class="composer-attachments hidden"></div>
@@ -1269,7 +1269,7 @@
         'pending.title': '待处理', 'pending.count': '{n} 项', 'pending.approvalTitle': '🔧 {tool} 请求批准', 'pending.noReason': '无说明',
         'pending.allow': '允许', 'pending.reject': '拒绝', 'pending.question': '❓ {question}',
         'pending.questionCount': '共 {n} 个问题', 'pending.answer': '去回答', 'pending.empty': '暂无待处理事项',
-        'pending.allowed': '已允许', 'pending.rejected': '已拒绝', 'pending.stale': '审批已不在待处理状态', 'pending.submitFailed': '审批提交失败：{msg}', 'context.usage': '上下文 {used} / {total} · {percent}%',
+        'pending.allowed': '已允许', 'pending.rejected': '已拒绝', 'pending.stale': '审批已不在待处理状态', 'pending.submitFailed': '审批提交失败：{msg}', 'pending.expiresIn': '到期剩余 {time}', 'pending.expired': '已过期', 'pending.dangerWarn': '高风险操作：请先核对完整预览，再点击允许。', 'pending.confirmDanger': '再次点击确认允许', 'pending.confirmFullAccess': '再次点击确认完整访问', 'context.usage': '上下文 {used} / {total} · {percent}%',
         'question.customPlaceholder': '其他 / 自定义回答(可选)', 'question.needAnswer': '请先选择或填写回答',
         'question.submitted': '已提交回答', 'question.stale': '提问已不在待处理状态', 'question.submitFailed': '回答提交失败：{msg}',
         'jobs.title': '后台任务', 'jobs.empty': '暂无后台任务',
@@ -1284,7 +1284,7 @@
         'fs.downloadUnsupported': '当前 App 版本不支持系统下载，请先更新 App',
         'fs.uploadCancelled': '已取消上传', 'fs.pausedErr': '已暂停', 'fs.cancelledErr': '已取消',
         'fs.noTokenToast': '请先到「设置」页设置令牌', 'fs.tooLarge': '单文件超过 2GB 上限', 'fs.uploadBusy': '已有上传任务，先暂停或取消',
-        'composer.addAttachment': '添加附件', 'composer.addFile': '添加文件', 'composer.fileSlashUnsupported': '带文件时不能发送斜杠命令', 'composer.fileUploadFailed': '上传文件失败：{msg}', 'composer.compressingImage': '正在压缩图片，请稍候', 'composer.dictate': '语音输入', 'composer.dictateStop': '停止语音输入', 'composer.dictationCancelled': '已取消语音输入，恢复原稿', 'composer.dictationUnsupported': '此设备不支持语音输入', 'composer.dictationError': '语音输入失败：{msg}', 'composer.dictationBusy': '发送中，请稍后再试',
+        'composer.addAttachment': '添加附件', 'composer.addFile': '添加文件', 'composer.addFileDesc': '附加设备上的文件', 'composer.takePhotoDesc': '使用相机拍摄照片', 'composer.choosePhotoDesc': '从相册选择已有图片', 'composer.fileSlashUnsupported': '带文件时不能发送斜杠命令', 'composer.fileUploadFailed': '上传文件失败：{msg}', 'composer.compressingImage': '正在压缩图片，请稍候', 'composer.dictate': '语音输入', 'composer.dictateStop': '停止语音输入', 'composer.dictationCancelled': '已取消语音输入，恢复原稿', 'composer.dictationUnsupported': '此设备不支持语音输入', 'composer.dictationError': '语音输入失败：{msg}', 'composer.dictationBusy': '发送中，请稍后再试',
         'fs.basicUploadLimit': '基础中转上传的文件须不超过 5 MB',
         'fs.uploadSizeLimit': '单文件不得超过 {size}', 'fs.fileQuotaReached': '本期可用于上传的流量已用完',
         'fs.networkError': '网络错误', 'fs.networkInterrupt': '网络中断',
@@ -1574,7 +1574,7 @@
         'pending.title': 'Inbox', 'pending.count': '{n} items', 'pending.approvalTitle': '🔧 {tool} requests approval', 'pending.noReason': 'No reason given',
         'pending.allow': 'Allow', 'pending.reject': 'Reject', 'pending.question': '❓ {question}',
         'pending.questionCount': '{n} questions', 'pending.answer': 'Answer', 'pending.empty': 'Nothing pending',
-        'pending.allowed': 'Allowed', 'pending.rejected': 'Rejected', 'pending.stale': 'Approval is no longer pending', 'pending.submitFailed': 'Approval failed: {msg}', 'context.usage': 'Context {used} / {total} · {percent}%',
+        'pending.allowed': 'Allowed', 'pending.rejected': 'Rejected', 'pending.stale': 'Approval is no longer pending', 'pending.submitFailed': 'Approval failed: {msg}', 'pending.expiresIn': 'Expires in {time}', 'pending.expired': 'Expired', 'pending.dangerWarn': 'High risk: check the full preview before allowing.', 'pending.confirmDanger': 'Tap again to confirm allow', 'pending.confirmFullAccess': 'Tap again to confirm full access', 'context.usage': 'Context {used} / {total} · {percent}%',
         'question.customPlaceholder': 'Other / custom answer (optional)', 'question.needAnswer': 'Select or type an answer first',
         'question.submitted': 'Answer submitted', 'question.stale': 'Question is no longer pending', 'question.submitFailed': 'Answer failed: {msg}',
         'jobs.title': 'Background jobs', 'jobs.empty': 'No background jobs',
@@ -1589,7 +1589,7 @@
         'fs.downloadUnsupported': 'This app version cannot download to the system folder, please update',
         'fs.uploadCancelled': 'Upload cancelled', 'fs.pausedErr': 'Paused', 'fs.cancelledErr': 'Cancelled',
         'fs.noTokenToast': 'Set a token in Settings first', 'fs.tooLarge': 'File exceeds the 2GB limit', 'fs.uploadBusy': 'Another upload is active, pause or cancel it first',
-        'composer.addAttachment': 'Add attachment', 'composer.addFile': 'Add file', 'composer.fileSlashUnsupported': 'Slash commands cannot include files', 'composer.fileUploadFailed': 'File upload failed: {msg}', 'composer.compressingImage': 'Compressing image. Please wait.', 'composer.dictate': 'Dictate', 'composer.dictateStop': 'Stop dictation', 'composer.dictationCancelled': 'Dictation cancelled, draft restored', 'composer.dictationUnsupported': 'Dictation is not supported on this device', 'composer.dictationError': 'Dictation failed: {msg}', 'composer.dictationBusy': 'Sending — try again in a moment',
+        'composer.addAttachment': 'Add attachment', 'composer.addFile': 'Add file', 'composer.addFileDesc': 'Attach a file from this device', 'composer.takePhotoDesc': 'Take a photo with the camera', 'composer.choosePhotoDesc': 'Choose an existing image from your gallery', 'composer.fileSlashUnsupported': 'Slash commands cannot include files', 'composer.fileUploadFailed': 'File upload failed: {msg}', 'composer.compressingImage': 'Compressing image. Please wait.', 'composer.dictate': 'Dictate', 'composer.dictateStop': 'Stop dictation', 'composer.dictationCancelled': 'Dictation cancelled, draft restored', 'composer.dictationUnsupported': 'Dictation is not supported on this device', 'composer.dictationError': 'Dictation failed: {msg}', 'composer.dictationBusy': 'Sending — try again in a moment',
         'fs.basicUploadLimit': 'Basic relay allows files up to 5 MB',
         'fs.uploadSizeLimit': 'Files must be no larger than {size}', 'fs.fileQuotaReached': 'The file upload allowance for this service month has been used',
         'fs.networkError': 'Network error', 'fs.networkInterrupt': 'Network interrupted',

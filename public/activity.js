@@ -296,7 +296,8 @@
     const thoughts=items.length-tools.length
     const failed=tools.some(item=>item.tool?.error||item.entry?.view?.toolActivity?.error||errorOf(item.entry?.event?.data))
     const counts=[thoughts?text('思考','Reasoning'):'',tools.length?text(`${tools.length} 次工具调用`,`${tools.length} tool ${tools.length===1?'call':'calls'}`):''].filter(Boolean)
-    const title=running?text(items.at(-1).kind==='reasoning'?'思考中':'正在使用工具',items.at(-1).kind==='reasoning'?'Thinking':'Using tools'):counts.join(' · ')
+    const runningTitle=text(items.at(-1).kind==='reasoning'?'思考中':'正在使用工具',items.at(-1).kind==='reasoning'?'Thinking':'Using tools')+(tools.length?` · ${text('工具 +'+tools.length,'Tool +'+tools.length)}`:'')
+    const title=running?runningTitle:counts.join(' · ')
     const key=groupKey(group)
     const body=()=>items.map(item=>item.kind==='reasoning'?reasoning(item):item.kind==='embedded-tool'?tool(item.tool):renderEntry(item.entry)).join('')
     const owner=group.summaryTurn==null?'':` data-activity-turn="${esc(group.summaryTurn)}"`

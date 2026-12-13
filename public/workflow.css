@@ -255,7 +255,7 @@ html[data-theme] body.mobile-ui.workflow-v8:not(.in-session)::after { opacity:.0
 .composer-file > button:disabled { opacity:.5; cursor:default; }
 .composer-file-status { min-width:0; line-height:1.4; }
 .workflow-v8 .session-head { background:var(--dsr-bg); border-bottom:1px solid var(--dsr-divider); box-shadow:none; }
-.workflow-v8 #session-sub { border:0; border-radius:0; background:transparent; color:var(--dsr-muted); }
+.workflow-v8 #session-sub { border:0; border-radius:0; background:transparent; color:var(--dsr-muted); font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .workflow-v8 .msg { box-shadow:none; border-radius:16px; }
 .workflow-v8 .msg.assistant { max-width:100%; border:0; background:transparent; padding:8px 4px; line-height:1.75; }
 body.workflow-v8.in-session .history { padding-bottom:calc(var(--composer-height,140px) + 28px + var(--dsr-safe-b)); }

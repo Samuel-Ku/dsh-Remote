@@ -3108,6 +3108,11 @@ async function openSession(id) {
   $('btn-archive-session').classList.toggle('hidden', (state.wbArchived || []).includes(id))
   $('session-cards').innerHTML = ''
   renderSessionTitle(); renderSessionSub(); updateCancelBtn(); updateSessionStatus()
+  if (state.models && state.models.sessionId !== id) {
+    state.models.loaded = false; state.models.current = null; state.models.groups = []; state.models.sessionId = id
+    if (typeof updateComposerPills === 'function') updateComposerPills()
+  }
+  if (state.models && !state.models.loaded && !state.models.loading && typeof loadSessionModels === 'function') void loadSessionModels()
   renderSessionCards()
   $('history').innerHTML = '<div class="empty">' + t('history.loading') + '</div>'
   renderQueue()
@@ -3279,13 +3284,24 @@ function updateContextRing() {
   ring.setAttribute('aria-label', detail)
 }
 
+/** Shortened workspace path for the chat header: last three segments, basename included. */
+function workspaceShortPath(path) {
+  const clean = String(path || '').replace(/[\\/]+$/, '')
+  if (!clean) return ''
+  const parts = clean.split(/[\\/]/).filter(Boolean)
+  if (parts.length <= 3) return clean.replace(/\\/g, '/')
+  return '…/' + parts.slice(-3).join('/')
+}
+
 function renderSessionSub() {
   const s = state.byId.get(state.current)
-  if (!s) { $('session-sub').textContent = ''; return }
+  if (!s) { $('session-sub').textContent = ''; $('session-sub').title = ''; updateComposerPills(); return }
   const workspace = s.cwd || ''
   const name = workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || workspace
-  $('session-sub').textContent = '📁 ' + (name || t('session.noWorkspace')) + '  ›'
+  const shown = workspaceShortPath(workspace) || name
+  $('session-sub').textContent = '📁 ' + (shown || t('session.noWorkspace')) + '  ›'
   $('session-sub').title = workspace || t('session.noWorkspace')
+  updateComposerPills()
 }
 
 /** 顶栏状态: 运行中=蓝色流动渐变, 中断/出错=橙红渐变, 空闲=原样式 */
@@ -5182,6 +5198,37 @@ function currentPermissionPreset() {
   return typeof perms?.currentValue === 'string' ? perms.currentValue : ''
 }
 
+/** Display name of the current session model, '' until this session's models are loaded. */
+function currentModelLabel() {
+  const cur = state.models.current
+  if (!cur || (state.models.sessionId && state.models.sessionId !== state.current)) return ''
+  const provider = (state.models.groups || []).find(g => g.id === cur.provider)
+  const model = (provider?.models || []).find(m => m.id === cur.model)
+  return model?.name || cur.model || ''
+}
+
+/** Repaint the workflow composer pills (model + permission preset) from live state. */
+function updateComposerPills() {
+  const pill = $('workflow-models'), cap = pill?.querySelector('span')
+  if (pill && cap) {
+    const name = currentModelLabel()
+    cap.dataset.flowZh = name || '模型'
+    cap.dataset.flowEn = name || 'Model'
+    cap.textContent = name || (I18N.lang === 'en' ? 'Model' : '模型')
+    pill.title = name
+  }
+  const perm = $('workflow-permission'), pcap = perm?.querySelector('span')
+  if (perm && pcap) {
+    const value = currentPermissionPreset()
+    perm.hidden = !value
+    if (value) {
+      const label = value === 'auto' ? t('perm.autoLabel') : value
+      pcap.dataset.flowZh = label; pcap.dataset.flowEn = label; pcap.textContent = label
+      perm.title = t('perm.groupLabel') + ': ' + label
+    }
+  }
+}
+
 let permissionPresetRequest = 0
 function refreshPermissionPresets() {
   const submenu = $('permission-submenu')
@@ -5212,7 +5259,7 @@ function toggleComposerMenu() {
   $('btn-plus').classList.toggle('active', show)
   if (show) refreshPermissionPresets()
   if (show) void window.DshSlashSuggestions?.openPanel()
-  if (show && !state.models.loaded && !state.models.loading) loadSessionModels()
+  if (show && (!state.models.loaded || state.models.sessionId !== state.current) && !state.models.loading) loadSessionModels()
 }
 
 function isMobileDevice() {
@@ -5234,6 +5281,7 @@ async function loadSessionModels() {
     if (!valid()) return
     models.groups = v.groups || []
     models.current = v.current || null
+    models.sessionId = sessionId
     models.failures = v.failures || []
     models.loaded = true
   } catch (e) {
@@ -5246,6 +5294,7 @@ async function loadSessionModels() {
 }
 
 function renderModelMenu() {
+  updateComposerPills()
   const box = $('menu-models')
   if (!box) return
   if (state.models.loading) { box.innerHTML = '<span>' + t('models.loading') + '</span>'; return }
@@ -5268,6 +5317,7 @@ function renderModelMenu() {
   box.querySelectorAll('[data-model]').forEach(btn =>
     btn.addEventListener('click', () => selectSessionModel(btn.dataset.provider, btn.dataset.model)))
   renderEffortMenu()
+  updateComposerPills()
 }
 
 function renderEffortMenu() {
@@ -5319,6 +5369,7 @@ async function selectSessionEffort(effortId) {
   if (!connection.valid() || state.current !== sessionId || state.models !== models || models.request !== request) return
   if (v?.selected) {
     state.models.current = v.selected
+    models.sessionId = sessionId
     renderEffortMenu()
     toast(t('models.effortSwitched', { effort: effortId }), 'ok')
   }
@@ -5337,6 +5388,7 @@ async function selectSessionModel(provider, modelId) {
   if (!connection.valid() || state.current !== sessionId || state.models !== models || models.request !== request) return
   if (v?.selected) {
     state.models.current = v.selected
+    models.sessionId = sessionId
     renderModelMenu()
     toast(t('models.switched', { model: v.selected.model }), 'ok')
   }
@@ -5743,11 +5795,13 @@ function renderPending() {
     if (it.kind === 'approval') {
       const a = it.a
       const title = titleOf(state.byId.get(a.sessionId))
+      const expiry = approvalExpiryText(a)
+      const dangerLabel = approvalDangerLabel(a)
       return `<div class="pending-card approval" data-approval="${esc(a.approvalId)}">
         <div class="pc-title">${esc(t('pending.approvalTitle', { tool: a.toolName || t('tool.default') }))}</div>
-        <div class="pc-desc">${esc(approvalDetail(a))}</div>
+        <div class="pc-desc">${esc(approvalDetail(a))}</div>${expiry ? `<div class="pc-expiry deck-expiry">${esc(expiry)}</div>` : ''}${dangerLabel ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
         <div class="pc-session">${esc(title)}</div>
-        <div class="goal-actions"><button class="mini-btn" data-approve="1">${t('pending.allow')}</button><button class="mini-btn" data-approve="0">${t('pending.reject')}</button></div>
+        <div class="goal-actions"><button class="mini-btn${dangerLabel ? ' deck-decision-danger' : ''}" data-approve="1"${dangerLabel ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(dangerLabel)}"` : ''}>${t('pending.allow')}</button><button class="mini-btn" data-approve="0">${t('pending.reject')}</button></div>
       </div>`
     }
     const q = it.q
@@ -5761,7 +5815,7 @@ function renderPending() {
   }).join('') : '<div class="empty">' + t('pending.empty') + '</div>'
   list.querySelectorAll('[data-approve]').forEach(btn => {
     const card = btn.closest('[data-approval]')
-    btn.addEventListener('click', () => approveApproval(card?.dataset.approval || '', btn.dataset.approve === '1'))
+    btn.addEventListener('click', () => { if (btn.dataset.approve === '1' && armDangerousApproval(btn)) return; approveApproval(card?.dataset.approval || '', btn.dataset.approve === '1') })
   })
   list.querySelectorAll('[data-question]').forEach(btn =>
     btn.addEventListener('click', () => openQuestionModal(state.questions.find(q => q.rpcId === btn.dataset.question))))
@@ -5769,6 +5823,39 @@ function renderPending() {
   updatePendingBadge()
   renderGroupDrawerOperations()
   renderOverview()
+}
+
+function approvalExpiryMs(item) {
+  const value = item?.expiresAt ?? item?.deadline
+  if (value == null || value === '') return null
+  const ms = typeof value === 'number' ? value : Date.parse(value)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function approvalExpiryText(item, now = Date.now()) {
+  const end = approvalExpiryMs(item)
+  if (end == null) return ''
+  if (end <= now) return t('pending.expired')
+  const seconds = Math.ceil((end - now) / 1000)
+  const mm = String(Math.floor(seconds / 60)).padStart(2, '0'), ss = String(seconds % 60).padStart(2, '0')
+  return t('pending.expiresIn', { time: mm + ':' + ss })
+}
+
+/** Confirmation label for high-risk approvals, or '' for ordinary one-tap approvals. */
+function approvalDangerLabel(a) {
+  const reason = String(a?.reason || '')
+  if (/^escalate sandbox to danger-full-access:/.test(reason)) return t('pending.confirmFullAccess')
+  if (/^Auto review (denied|rejected|failed)/.test(reason)) return t('pending.confirmDanger')
+  return ''
+}
+
+/** First tap on a dangerous approval only arms the button with its confirm label. */
+function armDangerousApproval(btn) {
+  if (!btn?.dataset?.deckConfirm || btn.dataset.deckArmed) return false
+  btn.dataset.deckArmed = '1'
+  btn.classList.add('is-armed')
+  btn.textContent = btn.dataset.deckConfirmLabel || btn.textContent
+  return true
 }
 
 function approvalDetail(a) {
@@ -5793,8 +5880,8 @@ function renderSessionPending() {
   box.innerHTML = `<div class="session-pending-head"><span>${esc(t('overview.attention'))}</span><span>${esc(t('pending.count', { n: items.length }))}</span></div><div class="session-pending-list">${items.map(({ kind, item }) => {
     if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, approvalDetail(item)) || `
       <div class="pc-title">${esc(item.toolName || t('tool.default'))}</div>
-      <div class="pc-desc">${esc(approvalDetail(item))}</div>
-      <div class="goal-actions"><button type="button" class="mini-btn" data-session-approve="1">${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
+      <div class="pc-desc">${esc(approvalDetail(item))}</div>${approvalExpiryText(item) ? `<div class="pc-expiry deck-expiry">${esc(approvalExpiryText(item))}</div>` : ''}${approvalDangerLabel(item) ? `<div class="deck-review-warn" role="alert">⚠ ${esc(t('pending.dangerWarn'))}</div>` : ''}
+      <div class="goal-actions"><button type="button" class="mini-btn${approvalDangerLabel(item) ? ' deck-decision-danger' : ''}" data-session-approve="1"${approvalDangerLabel(item) ? ` data-deck-confirm="1" data-deck-confirm-label="${esc(approvalDangerLabel(item))}"` : ''}>${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
     `}</article>`
     return `<button type="button" class="pending-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
       <span class="question-card-head"><span class="pc-title">❓ ${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
@@ -5802,7 +5889,7 @@ function renderSessionPending() {
     </button>`
   }).join('')}</div>`
   box.querySelectorAll('[data-session-approve]').forEach(button => {
-    button.addEventListener('click', () => approveApproval(button.closest('[data-session-approval]')?.dataset.sessionApproval || '', button.dataset.sessionApprove === '1'))
+    button.addEventListener('click', () => { if (button.dataset.sessionApprove === '1' && armDangerousApproval(button)) return; approveApproval(button.closest('[data-session-approval]')?.dataset.sessionApproval || '', button.dataset.sessionApprove === '1') })
   })
   box.querySelectorAll('[data-session-question]').forEach(button => {
     button.addEventListener('click', () => openQuestionModal(state.questions.find(q => q.rpcId === button.dataset.sessionQuestion)))
@@ -10348,7 +10435,7 @@ function mountWorkflow() {
       pending: state.approvals.length + state.questions.length, busy: composerIsBusy(), sending: composerSending }),
     settings: name => { showView('view-settings'); showSettingsPage(name) },
     cloudRelayReady: () => pendingNavigationReady,
-    plugins: () => showView('view-plugins'), models: loadSessionModels, send: sendMessage,
+    plugins: () => showView('view-plugins'), models: loadSessionModels, permission: () => toggleComposerMenu(), send: sendMessage,
     feedback: openFeedbackModal,
     doctor: openDoctor,
     browse: () => { closeNewSessionModal(); showView('view-files') },

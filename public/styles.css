@@ -671,6 +671,8 @@ body.in-session.has-composer-images .history { padding-bottom: calc(146px + var(
 .composer-image-menu { position: absolute; right: 12px; bottom: 58px; z-index: 4; display: flex; gap: 7px; padding: 7px; border: 1px solid var(--dsr-line); border-radius: 14px; background: var(--dsr-bg-2); box-shadow: 0 12px 30px var(--dsr-shadow); }
 .composer-image-option { display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 6px 10px; border: 1px solid var(--dsr-line); border-radius: 10px; background: var(--dsr-panel); color: var(--dsr-text); font: inherit; font-size: 12px; }
 .composer-image-option svg { width: 16px; height: 16px; color: var(--dsr-info); }
+.composer-image-copy { display: flex; flex-direction: column; text-align: left; }
+.composer-image-desc { color: var(--dsr-muted); font-size: 10px; line-height: 1.35; }
 .composer {
   display: flex; gap: 8px; align-items: flex-end;
   padding: 8px 12px calc(8px + var(--dsr-safe-b));

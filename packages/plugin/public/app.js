@@ -87,7 +87,7 @@ const state = {
   gatewayHealth: {},      // url -> /health 协议版本与能力声明
   selectingServer: false, // 防重入: 测速/切换中
   sessions: [],
-  sessionSort: LS.get('sessionSort', 'time') === 'workspace' ? 'workspace' : 'time',
+  sessionSort: LS.get('sessionSort', 'workspace') === 'time' ? 'time' : 'workspace',
   workspaceFilter: LS.get('workspaceFilterV1', ''),
   byId: new Map(),
   current: null,           // 当前打开的 sessionId
@@ -132,6 +132,7 @@ const state = {
   wbPinned: [],
   wbOpen: false,
   wbOpenProjects: {},
+  homeGroupOpen: {},
   subagentSessions: {}
 }
 
@@ -2880,6 +2881,44 @@ function commitWorkspaceGroupOrder(order) {
   toast(t('wb.orderSaved'), 'ok')
   return persistWorkspaceOrderToHost(moves, targetIds)
 }
+// HOME (UI-01/UI-03): pending approval/question is the one state that must
+// outrank every workspace group. Ownership itself stays with
+// workspaceForSession() — WS1 owns its semantics; this layer only renders it.
+function sessionNeedsInput(s) {
+  return !!s && (state.approvals.some(a => a.sessionId === s.sessionId) || state.questions.some(q => q.sessionId === s.sessionId))
+}
+function needsInputSessions(items) {
+  return (Array.isArray(items) ? items : []).filter(sessionNeedsInput)
+}
+function sessionHomeGroups(items) {
+  const groups = []
+  const byKey = new Map()
+  for (const session of Array.isArray(items) ? items : []) {
+    const workspace = workspaceForSession(session)
+    const key = workspace?.workspaceId || WORKSPACE_UNGROUPED
+    let group = byKey.get(key)
+    if (!group) {
+      group = workspace
+        ? { key, label: sessionWorkspaceName(session), path: sessionWorkspaceLabel(session), workspaceId: workspace.workspaceId, items: [] }
+        : { key, label: t('workspace.ungrouped'), path: sessionWorkspaceLabel(session), workspaceId: null, items: [] }
+      byKey.set(key, group)
+      groups.push(group)
+    }
+    group.items.push(session)
+  }
+  return groups
+}
+// Duplicate-show by decision: pending sessions get a compact shortcut section
+// at the top AND stay in their workspace groups below. Seeing/acting on what
+// waits for the user beats avoiding a repeated row (Paseo-style sidebar).
+function renderNeedsInputSection(items) {
+  const pending = needsInputSessions(items)
+  if (!pending.length) return ''
+  return `<div class="home-needs-input" data-needs-input-section>
+    <div class="session-group-label home-needs-input-label"><span class="session-group-icon" aria-hidden="true">●</span><span class="session-group-name">${esc(t('home.needsInput'))}</span></div>
+    ${pending.map(s => `<button class="wb-session home-needs-input-row" type="button" data-needs-input-session="${esc(s.sessionId)}" data-motion-key="${esc(s.sessionId)}"><span class="wb-session-title">${esc(sessionLabelOf(s))}</span><span class="wb-session-meta">${esc(sessionWorkspaceName(s))}</span></button>`).join('')}
+  </div>`
+}
 function sortedSessions() {
   const items = topLevelSessions()
   const pinned = new Set(state.wbPinned || [])
@@ -2931,7 +2970,7 @@ function renderSessions() {
       const title = sessionLabelOf(s)
       const isPinned = pinnedSet.has(s.sessionId)
       const goal = goalOf(s)
-      const pending = (state.approvals.some(a => a.sessionId === s.sessionId) || state.questions.some(q => q.sessionId === s.sessionId)) ? 'pending' : ''
+      const pending = sessionNeedsInput(s) ? 'pending' : ''
       const queueN = (state.queues[s.sessionId] || []).filter(i => i.placement === 'queued').length
       const dots = []
       if (s.running) dots.push('running')
@@ -2960,26 +2999,18 @@ function renderSessions() {
   }
   const renderItems = (items) => {
     if (state.sessionSort !== 'workspace') return items.map(renderSession).join('')
-    const groups = []
-    const byKey = new Map()
-    for (const session of items) {
-      const key = sessionWorkspaceOrderKey(session)
-      let group = byKey.get(key)
-      if (!group) {
-        group = { key, label: sessionWorkspaceName(session), path: sessionWorkspaceLabel(session), items: [] }
-        byKey.set(key, group)
-        groups.push(group)
-      }
-      group.items.push(session)
-    }
+    const groups = sessionHomeGroups(items)
     const { value } = workbenchOrderScopeValue()
-    return orderedItems(groups, value.workspaceIds, group => group.key).map(group => `<div class="session-workspace-group" data-workspace-group="${esc(group.key)}" data-motion-key="${esc(group.key)}">
-      <div class="session-group-label" data-reorder-handle title="${esc(group.path)}"><span class="session-group-drag-handle" aria-hidden="true">⠿</span><span class="session-group-icon" aria-hidden="true">⌂</span><span class="session-group-name">${esc(group.label)}</span></div>
-      ${orderedWorkspaceSessions(group.key, group.items).map(renderSession).join('')}
-    </div>`).join('')
+    return orderedItems(groups, value.workspaceIds, group => group.key).map(group => {
+      const open = state.homeGroupOpen?.[group.key] !== false
+      return `<div class="session-workspace-group ${open ? 'open' : ''}" data-workspace-group="${esc(group.key)}" data-motion-key="${esc(group.key)}">
+      <div class="session-group-label" data-reorder-handle data-home-group-toggle="${esc(group.key)}" aria-expanded="${open}" title="${esc(group.path)}"><span class="session-group-drag-handle" aria-hidden="true">⠿</span><span class="session-group-chevron" aria-hidden="true">${open ? '▾' : '▸'}</span><span class="session-group-icon" aria-hidden="true">⌂</span><span class="session-group-name">${esc(group.label)}</span>${group.workspaceId ? `<button class="mini-btn session-group-new" type="button" data-home-new-workspace="${esc(group.workspaceId)}">＋ ${esc(t('wb.newSession'))}</button>` : ''}</div>
+      ${open ? orderedWorkspaceSessions(group.key, group.items).map(renderSession).join('') : ''}
+    </div>`
+    }).join('')
   }
   const divider = archived.length ? `<button class="archived-toggle" type="button" data-archived-toggle>${esc(showArchived ? t('wb.archivedShown') : t('wb.archivedHidden'))}</button>` : ''
-  const rows = renderItems(main) + divider + (showArchived ? renderItems(archived) : '')
+  const rows = renderNeedsInputSection(main) + renderItems(main) + divider + (showArchived ? renderItems(archived) : '')
   const renderList = () => { list.innerHTML = rows || `<div class="empty">${esc(t('home.empty'))}</div>` }
   if (window.DshMotion?.relayout) window.DshMotion.relayout(list, '.session-swipe', renderList)
   else renderList()
@@ -5322,6 +5353,23 @@ async function confirmRenameSession() {
 
 function loadSessionPresets(prefix) {
   return window.DshSessionPresets.open({select:$(prefix+'-agent-preset'),hint:$(prefix+'-agent-preset-hint'),rpc,connection:captureConnection(),rendered:()=>syncCustomSelect($(prefix+'-agent-preset'))})
+}
+// Existing registrar (workflow "Use current folder"): register the folder the
+// Files view is already browsing. state.fs.path only ever holds a
+// gateway-normalized path inside the allowed roots (loadFs /fs/list), so it is
+// the payload as-is. Returns the registered workspace, or null on refusal.
+async function registerCurrentFolderAsWorkspace() {
+  const connection = captureConnection(), path = state.fs.path
+  if (!path) { toast(t('fs.registerNoFolder'), 'err'); return null }
+  try {
+    const value = await rpc('workspace.create', { path })
+    if (!connection.valid() || !value?.workspace) return null
+    state.wbProjects = [...state.wbProjects.filter(w => w.workspaceId !== value.workspace.workspaceId), value.workspace]
+    renderWorkspaceNavigation()
+    renderWorkbench()
+    renderSessions()
+    return value.workspace
+  } catch (error) { if (connection.valid()) toast(error.message, 'err'); return null }
 }
 async function newSession(preferredWorkspace = '') {
   if (!state.token) { showView('view-settings'); return }
@@ -9521,6 +9569,25 @@ function bindUi() {
       if (typeof unarchiveSessionFromList === 'function') void unarchiveSessionFromList(unarchive.dataset.unarchiveSession)
       return
     }
+    const groupNew = e.target.closest('[data-home-new-workspace]')
+    if (groupNew) {
+      e.stopPropagation()
+      void newSession(groupNew.dataset.homeNewWorkspace)
+      return
+    }
+    const needsInput = e.target.closest('[data-needs-input-session]')
+    if (needsInput) {
+      openSession(needsInput.dataset.needsInputSession)
+      return
+    }
+    const groupToggle = e.target.closest('[data-home-group-toggle]')
+    if (groupToggle) {
+      const key = groupToggle.dataset.homeGroupToggle
+      state.homeGroupOpen ||= {}
+      state.homeGroupOpen[key] = state.homeGroupOpen[key] === false ? true : false
+      renderSessions()
+      return
+    }
     const swipeRow = e.target.closest('[data-session-swipe]')
     if (swipeRow?.classList.contains('revealed')) {
       swipeRow.classList.remove('revealed')
@@ -10139,6 +10206,9 @@ function bindUi() {
   // 文件页
   $('fs-up').addEventListener('click', fsUp)
   $('fs-new-workspace').addEventListener('click', openWorkspaceModal)
+  $('fs-register-workspace').addEventListener('click', async () => {
+    if (await registerCurrentFolderAsWorkspace()) toast(t('workspace.created'), 'ok')
+  })
   $('fs-refresh').addEventListener('click', () => { toast(t('common.refreshing')); loadFs() })
   $('fs-upload-btn').addEventListener('click', () => $('fs-file-input').click())
   $('fs-file-input').addEventListener('change', (e) => {
@@ -10239,14 +10309,9 @@ function mountWorkflow() {
     doctor: openDoctor,
     browse: () => { closeNewSessionModal(); showView('view-files') },
     register: async () => {
-      const connection=captureConnection(), path=state.fs.path
-      if(!path)return toast('请先选择主机目录','err')
-      try {
-        const value=await rpc('workspace.create',{path})
-        if(!connection.valid()||!value?.workspace)return
-        state.wbProjects=[...state.wbProjects.filter(w=>w.workspaceId!==value.workspace.workspaceId),value.workspace]
-        state.workspaceFilter=value.workspace.workspaceId;closeWorkspaceModal();await newSession()
-      }catch(error){if(connection.valid())toast(error.message,'err')}
+      const workspace = await registerCurrentFolderAsWorkspace()
+      if (!workspace) return
+      state.workspaceFilter = workspace.workspaceId; closeWorkspaceModal(); await newSession()
     },
     command: runSlashCommand, refresh: refreshAll, retry: () => { openStreams(); startOverviewDetection(true); void refreshAll() },
     operations: () => { const connection=captureConnection(); return { url:apiUrl,headers:{authorization:'Bearer '+connection.token},valid:connection.valid } },

@@ -390,6 +390,7 @@ a.mini-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .sc-badge.goal-active { background: var(--dsr-info-soft); color: var(--dsr-info); border-color: var(--dsr-info-line); }
 .sc-badge.pending { background: var(--dsr-warning-soft); color: var(--dsr-warning); border-color: var(--dsr-warning-line); }
 .sc-badge.error { background: var(--dsr-error-soft); color: var(--dsr-error); border-color: var(--dsr-error-line); }
+.sc-badge.pinned { background: var(--dsr-info-soft); color: var(--dsr-info); border-color: var(--dsr-info-line); }
 .sc-arrow { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--dsr-muted); }
 .session-swipe { position: relative; overflow: hidden; border-radius: var(--dsr-radius); background: var(--dsr-error); touch-action: pan-y; }
 .session-swipe .session-card { position: relative; z-index: 1; transform: translateX(var(--swipe-x, 0)); transition: transform .18s ease; }
@@ -712,7 +713,7 @@ body.in-session.has-composer-images .history { padding-bottom: calc(146px + var(
 .composer-image-btn:active::before, .composer-image-btn.active::before { background: var(--dsr-accent-soft); border-color: var(--dsr-accent-line); }
 .composer-mic-btn.recording { color: #fff; background: var(--dsr-error); border-color: var(--dsr-error); }
 .composer-mic-btn:disabled { opacity: .45; cursor: default; }
-.composer-image-menu { position: absolute; right: 12px; bottom: 58px; z-index: 4; display: flex; gap: 7px; padding: 7px; border: 1px solid var(--dsr-line); border-radius: 14px; background: var(--dsr-bg-2); box-shadow: 0 12px 30px var(--dsr-shadow); }
+.composer-image-menu { position: absolute; right: 12px; bottom: 58px; z-index: 4; display: flex; flex-wrap: wrap; max-width: calc(100vw - 24px); gap: 7px; padding: 7px; border: 1px solid var(--dsr-line); border-radius: 14px; background: var(--dsr-bg-2); box-shadow: 0 12px 30px var(--dsr-shadow); }
 .composer-image-option { display: inline-flex; align-items: center; gap: 5px; min-width: 44px; min-height: 44px; padding: 6px 10px; border: 1px solid var(--dsr-line); border-radius: 10px; background: var(--dsr-panel); color: var(--dsr-text); font: inherit; font-size: 12px; }
 .composer-image-option svg { width: 16px; height: 16px; color: var(--dsr-info); }
 .composer-image-copy { display: flex; flex-direction: column; text-align: left; }
@@ -943,6 +944,8 @@ button.overview-attention-item, button.overview-session-item { cursor:pointer; }
 .pending-card.approval { border-left: 3px solid var(--dsr-warning); }
 .pending-card.question { border-left: 3px solid var(--dsr-accent-2); }
 .pc-title { font-weight: 600; font-size: 14px; }
+/* Warn banner keeps its frame + warning colors (session-deck.css); bold text carries it without a glyph. */
+.deck-review-warn { font-weight: 600; }
 .pc-desc { font-size: 12.5px; color: var(--dsr-muted); margin-top: 3px; overflow-wrap: anywhere; }
 .pc-session { font-size: 11px; color: var(--dsr-accent-strong); margin-top: 5px; }
 .job-card .job-name { font-weight: 600; font-size: 14px; }
@@ -1013,7 +1016,7 @@ button.overview-attention-item, button.overview-session-item { cursor:pointer; }
 .settings-search input {
   width: 100%; box-sizing: border-box; min-height: 44px; padding: 9px 12px;
   background: var(--dsr-panel); border: 1px solid var(--dsr-line); border-radius: var(--dsr-radius);
-  color: var(--dsr-text); font: inherit; font-size: 14px; outline: none;
+  color: var(--dsr-text); font: inherit; font-size: 16px; outline: none;
 }
 .settings-search input:focus { border-color: var(--dsr-accent-line); }
 .settings-search-results { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
@@ -1145,6 +1148,7 @@ button.overview-attention-item, button.overview-session-item { cursor:pointer; }
 .srv-group-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .srv-group-count { flex-shrink: 0; font-size: 10.5px; color: var(--dsr-muted); background: var(--dsr-bg-2); border-radius: 999px; padding: 0 7px; line-height: 16px; }
 .srv-group-speed { flex-shrink: 0; padding: 3px 8px; font-size: 12px; }
+.srv-group-speed svg { display: block; width: 14px; height: 14px; }
 .srv-group-del { flex-shrink: 0; width: 22px; height: 22px; border-radius: 7px; background: var(--dsr-panel); border: 1px solid var(--dsr-line); color: var(--dsr-muted); font-size: 11px; }
 .srv-group-del:active { color: var(--dsr-error); }
 .srv-group-body { display: flex; flex-direction: column; gap: 6px; padding: 0 9px 9px; }
@@ -1625,6 +1629,7 @@ body.in-session .session-head { padding-top:calc(var(--dsr-safe-top) + 4px); pad
 body.in-session #session-sub { min-height:32px; padding:4px 2px; }
 .chat-file { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:12px; border:1px solid var(--dsr-line); border-radius:12px; margin:8px 0; }
 .chat-file-name { min-width:0; flex:1; overflow-wrap:break-word; }.chat-file small { color:var(--dsr-muted); }
+.file-clip { width: 14px; height: 14px; vertical-align: -2px; }
 .chat-file button { flex-shrink:0; min-height:44px; padding:8px 12px; border:1px solid var(--dsr-accent-line); border-radius:10px; color:var(--dsr-accent-strong); background:var(--dsr-accent-soft); font:inherit; cursor:pointer; }
 .lan-host-list { display:flex; flex-direction:column; gap:8px; max-height:35vh; overflow:auto; }
 .lan-host-list button { min-height:44px; overflow-wrap:anywhere; white-space:normal; text-align:start; }

@@ -4816,6 +4816,36 @@ function turnDiffHtmlFor(entry) {
   return `<div class="dr-diff-turn-slot" data-turn="${turnNumber}">${window.DshTurnDiff.viewHtml({ ...full, turns })}</div>`
 }
 
+function updateComposerDiffstat(view) {
+  const chip = $('composer-diffstat')
+  if (!chip || !turnDiffController) return null
+  const stats = turnDiffController.isEnabled()
+    ? window.DshTurnDiff?.sessionDiffstat?.((view || turnDiffController.view())?.turns)
+    : null
+  chip.classList.toggle('hidden', !stats)
+  if (!stats) return null
+  const add = chip.querySelector('.composer-diffstat-add')
+  const del = chip.querySelector('.composer-diffstat-del')
+  if (add) add.textContent = '+' + stats.added
+  if (del) del.textContent = '−' + stats.deleted
+  chip.dataset.turn = String(stats.turn)
+  return stats
+}
+
+async function openLatestTurnDiff() {
+  if (!turnDiffController?.isEnabled()) return false
+  const stats = window.DshTurnDiff?.sessionDiffstat?.(turnDiffController.view()?.turns)
+  if (!stats) return false
+  const turn = stats.turn
+  const row = turnDiffController.view()?.turns.find(entry => entry.turn === turn)
+  if (row && !row.expanded) await turnDiffController.toggleTurn(turn)
+  if (state.current) renderHistory(false, 'keep')
+  requestAnimationFrame(() => {
+    document.querySelector(`.dr-diff-turn-slot[data-turn="${turn}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  })
+  return true
+}
+
 async function fetchHostChangesJson(path, query) {
   const url = new URL(apiUrl(path), location.href)
   for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value))
@@ -4902,9 +4932,11 @@ function initReviewFeatures() {
         if (path && name) openFsPreview(path, name)
       },
       notify: (message, kind) => { if (message) toast(message, kind === 'err' ? 'err' : '') },
+      onView: view => updateComposerDiffstat(view),
     })
     turnDiffController.setEnabled(turnDiffEnabled())
     bindTurnDiffActions()
+    $('composer-diffstat')?.addEventListener('click', () => { void openLatestTurnDiff() })
   }
   initTurnDiffSetting()
 }
@@ -9655,6 +9687,17 @@ function bindUi() {
   $('model-settings-list')?.addEventListener('input', handleModelSettingsInput)
   $('btn-scan-camera').addEventListener('click', () => scanPair('CAMERA'))
   $('btn-scan-gallery').addEventListener('click', () => scanPair('PHOTOS'))
+  $('btn-paste-pair')?.addEventListener('click', async () => {
+    let text = ''
+    try { text = (await navigator.clipboard?.readText?.()) || '' } catch {}
+    text = String(text).trim()
+    if (text && applyPairUrl(text, { confirmExisting: true })) {
+      toast(t('scan.paired'), 'ok')
+      openStreams(); refreshAll()
+      return
+    }
+    toast(t('settings.pastePairFailed'), 'err')
+  })
   $('scan-live-cancel')?.addEventListener('click', () => closeLiveScan(''))
   $('modal-scan-live')?.addEventListener('click', e => { if (e.target === $('modal-scan-live')) closeLiveScan('') })
   $('btn-change-token').addEventListener('click', () => {

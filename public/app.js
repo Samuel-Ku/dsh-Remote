@@ -246,12 +246,44 @@ function syncCustomSelect(select) {
   trigger.setAttribute('aria-expanded', customSelectCurrent?.select === select ? 'true' : 'false')
 }
 
+/* The custom-select sheet can open above a focus-trapped modal or the group
+ * drawer. Snapshot whatever inert/aria-hidden state the backdrop+sheet carry
+ * at open, clear it while the sheet is up (options must stay clickable and
+ * focusable), and put the snapshot back on close. */
+function inertSnapshot(el) {
+  if (!el) return null
+  return {
+    el,
+    inert: 'inert' in el ? el.inert : undefined,
+    ariaHidden: typeof el.getAttribute === 'function' ? el.getAttribute('aria-hidden') : undefined,
+  }
+}
+
+function clearInert(el) {
+  if (!el) return
+  try {
+    if ('inert' in el) el.inert = false
+    else if (typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+  } catch {}
+}
+
+function restoreInertSnapshot(snapshot) {
+  if (!snapshot?.el) return
+  const el = snapshot.el
+  try {
+    if (snapshot.inert !== undefined) el.inert = snapshot.inert
+    else if (snapshot.ariaHidden == null && typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden')
+    else if (snapshot.ariaHidden != null && typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', snapshot.ariaHidden)
+  } catch {}
+}
+
 function closeCustomSelect({ restoreFocus = true } = {}) {
   if (!$('custom-select-sheet')) return
   const previous = customSelectCurrent
   customSelectCurrent = null
   $('custom-select-backdrop').classList.add('hidden')
   $('custom-select-sheet').classList.add('hidden')
+  for (const snapshot of previous?.inertSnapshots || []) restoreInertSnapshot(snapshot)
   if (previous?.select) syncCustomSelect(previous.select)
   if (restoreFocus) previous?.trigger?.focus?.({ preventScroll: true })
 }
@@ -278,7 +310,12 @@ function openCustomSelect(select) {
   const trigger = select?._customSelectTrigger
   if (!select || !trigger || select.disabled) return
   syncCustomSelect(select)
-  customSelectCurrent = { select, trigger }
+  const backdrop = $('custom-select-backdrop')
+  const sheet = $('custom-select-sheet')
+  const inertSnapshots = [inertSnapshot(backdrop), inertSnapshot(sheet)].filter(Boolean)
+  clearInert(backdrop)
+  clearInert(sheet)
+  customSelectCurrent = { select, trigger, inertSnapshots }
   const titleKey = CUSTOM_SELECT_TITLES[select.id]
   $('custom-select-title').textContent = t(titleKey || 'select.choose')
   const options = $('custom-select-options')
@@ -1414,15 +1451,43 @@ function keepGroupDrawerFocus(event) {
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
 }
 
-/* Hidden-opened .modal dialogs (C1-10): shared focus trap, mirroring the
- * drawer trap above. Tab cycles inside the open modal, the background is
- * inerted where the platform supports it (aria-hidden fallback), Escape
- * closes through the modal's own close function, and closing returns
- * focus to the element that opened the modal. */
-const MODAL_TRAP_IDS = ['modal-new-session', 'modal-file-preview', 'modal-question', 'modal-archive']
+/* Hidden-opened .modal dialogs (C1-10, coverage C2-09): shared focus trap,
+ * mirroring the drawer trap above. Tab cycles inside the open modal, the
+ * background is inerted where the platform supports it (aria-hidden
+ * fallback), Escape closes through the modal's own close function, and
+ * closing returns focus to the element that opened the modal. Every .modal
+ * is covered: an observer traps on hidden->visible and releases on
+ * visible->hidden, so open sites that only toggle the class are trapped too.
+ * The custom-select backdrop/sheet stay out of the inert list (like toast):
+ * the sheet opens above a trapped modal and must remain interactive. */
+const MODAL_TRAP_IDS = ['modal-approval', 'modal-question', 'modal-feedback', 'modal-feedback-success', 'modal-workspace', 'modal-new-session', 'modal-file-preview', 'modal-archive', 'modal-rename', 'modal-goal', 'modal-stats', 'modal-donate', 'modal-app-version-warning', 'modal-scan-live', 'modal-notes', 'modal-announcement', 'modal-announcement-history']
+const MODAL_TRAP_EXEMPT_IDS = new Set(['toast', 'custom-select-backdrop', 'custom-select-sheet'])
 let modalTrapReturnFocus = null
 let modalTrapActiveId = null
 let modalTrapBackground = []
+let modalTrapObserverStarted = false
+
+/* Each modal closes through its own path on Escape. Force-announcements
+ * refuse Escape dismissal, mirroring the Android back handler. */
+const MODAL_ESCAPE_CLOSERS = {
+  'modal-new-session': () => closeNewSessionModal(),
+  'modal-file-preview': () => closeFsPreview(),
+  'modal-question': () => closeQuestionModal(),
+  'modal-archive': () => closeArchiveConfirm(),
+  'modal-feedback': () => closeFeedbackModal(),
+  'modal-feedback-success': () => closeFeedbackSuccess(),
+  'modal-workspace': () => closeWorkspaceModal(),
+  'modal-rename': () => closeRenameSession(),
+  'modal-goal': () => { $('modal-goal').classList.add('hidden') },
+  'modal-stats': () => { $('modal-stats').classList.add('hidden') },
+  'modal-donate': () => { $('modal-donate').classList.add('hidden') },
+  'modal-app-version-warning': () => closeAppVersionWarning(false),
+  'modal-scan-live': () => closeLiveScan(''),
+  'modal-notes': () => closeNotesModal(),
+  'modal-announcement': () => { if (!state.announcementItems.some(item => item.force)) closeAnnouncement(false) },
+  'modal-announcement-history': () => closeAnnouncementHistory(),
+  'modal-approval': () => { $('modal-approval').classList.add('hidden') },
+}
 
 function modalFocusableElements(container) {
   if (!container || typeof container.querySelectorAll !== 'function') return []
@@ -1431,18 +1496,25 @@ function modalFocusableElements(container) {
 }
 
 function trappedModal() {
+  /* The actively trapped modal is the top one when dialogs stack; the
+   * static id-list order would route Tab/Escape into a modal underneath. */
+  const active = modalTrapActiveId ? $(modalTrapActiveId) : null
+  if (active && !active.classList?.contains?.('hidden')) return active
   return MODAL_TRAP_IDS.map(id => $(id)).find(modal => modal && !modal.classList?.contains?.('hidden')) || null
 }
 
 function trapModalFocus(modal, trigger = null) {
   if (!modal) return
+  /* Switching traps (stacked modals, observer + explicit call) keeps the
+   * original return element instead of capturing focus inside the old modal. */
+  const previousReturnFocus = modalTrapReturnFocus
   releaseModalFocus({ restoreFocus: false })
-  modalTrapReturnFocus = trigger || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null)
+  modalTrapReturnFocus = trigger || previousReturnFocus || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null)
   modalTrapActiveId = modal.id || null
   modalTrapBackground = []
   const background = document.body?.children ? [...document.body.children] : []
   for (const el of background) {
-    if (!el || el === modal || el.id === 'toast') continue
+    if (!el || el === modal || MODAL_TRAP_EXEMPT_IDS.has(el.id)) continue
     modalTrapBackground.push({
       el,
       inert: 'inert' in el ? el.inert : undefined,
@@ -1476,27 +1548,69 @@ function releaseModalFocus({ restoreFocus = true } = {}) {
   return hadTrap
 }
 
-function keepTrappedModalFocus(event) {
-  if (customSelectCurrent) return
-  const modal = trappedModal()
-  if (!modal) return
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    if (modal.id === 'modal-new-session') closeNewSessionModal()
-    else if (modal.id === 'modal-file-preview') closeFsPreview()
-    else if (modal.id === 'modal-question') closeQuestionModal()
-    else if (modal.id === 'modal-archive') closeArchiveConfirm()
-    return
-  }
-  if (event.key !== 'Tab') return
-  const targets = modalFocusableElements(modal)
+function trapTabInContainer(event, container) {
+  const targets = modalFocusableElements(container)
   if (!targets.length) { event.preventDefault(); return }
   const active = document.activeElement
-  const inside = active && typeof modal.contains === 'function' ? modal.contains(active) : targets.includes(active)
+  const inside = active && typeof container.contains === 'function' ? container.contains(active) : targets.includes(active)
   const first = targets[0]
   const last = targets[targets.length - 1]
   if (event.shiftKey && (!inside || active === first)) { event.preventDefault(); last.focus({ preventScroll: true }) }
   else if (!event.shiftKey && (!inside || active === last)) { event.preventDefault(); first.focus({ preventScroll: true }) }
+}
+
+function keepTrappedModalFocus(event) {
+  /* The custom-select sheet sits above the trapped modal (or the drawer):
+   * Tab cycles inside the sheet only. Escape stays with the sheet's own
+   * handler, which closes the sheet without touching the modal underneath. */
+  if (customSelectCurrent) {
+    if (event.key === 'Tab') trapTabInContainer(event, $('custom-select-sheet'))
+    return
+  }
+  const modal = trappedModal()
+  if (!modal) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    MODAL_ESCAPE_CLOSERS[modal.id]?.()
+    return
+  }
+  if (event.key !== 'Tab') return
+  trapTabInContainer(event, modal)
+}
+
+function syncModalTrap(modal) {
+  if (!modal || !modal.id || typeof modal.classList?.contains !== 'function') return
+  const visible = !modal.classList.contains('hidden')
+  if (visible) {
+    if (modalTrapActiveId === modal.id) return
+    /* The group drawer can host the new-session card outside the modal
+     * element; the drawer trap owns focus in that mounting. */
+    if (modal.id === 'modal-new-session') {
+      const card = typeof $ === 'function' ? $('new-session-card') : null
+      if (card && typeof modal.contains === 'function' && !modal.contains(card)) return
+    }
+    trapModalFocus(modal)
+    return
+  }
+  if (modalTrapActiveId !== modal.id) return
+  const returnFocus = modalTrapReturnFocus
+  releaseModalFocus({ restoreFocus: false })
+  const behind = trappedModal()
+  if (behind && behind !== modal) trapModalFocus(behind, returnFocus)
+  else if (returnFocus && typeof returnFocus.focus === 'function') { try { returnFocus.focus({ preventScroll: true }) } catch {} }
+}
+
+function initModalTrapObserver() {
+  if (modalTrapObserverStarted || typeof MutationObserver !== 'function' || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return
+  modalTrapObserverStarted = true
+  const observer = new MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === 'attributes' && record.attributeName === 'class') syncModalTrap(record.target)
+    }
+  })
+  const modals = [...document.querySelectorAll('.modal')]
+  for (const modal of modals) observer.observe(modal, { attributes: true, attributeFilter: ['class'] })
+  for (const modal of modals) syncModalTrap(modal)
 }
 
 function renderServers() {
@@ -5406,6 +5520,10 @@ function updateComposerPills() {
     cap.dataset.flowEn = name || 'Model'
     cap.textContent = name || (I18N.lang === 'en' ? 'Model' : '模型')
     pill.title = name
+    /* SR must hear the actual model, not a generic label (C2-07). */
+    pill.setAttribute?.('aria-label', name
+      ? (I18N.lang === 'en' ? `Model: ${name}` : `模型：${name}`)
+      : (I18N.lang === 'en' ? 'Model and reasoning' : '模型与思考深度'))
   }
   const perm = $('workflow-permission'), pcap = perm?.querySelector('span')
   if (perm && pcap) {
@@ -10456,6 +10574,7 @@ function bindUi() {
   })
   document.addEventListener('keydown', keepGroupDrawerFocus)
   document.addEventListener('keydown', keepTrappedModalFocus)
+  initModalTrapObserver()
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#group-select')) closeGroupMenu()
   })

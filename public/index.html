@@ -511,6 +511,22 @@
           </div>
           <div id="preset-list" class="server-list"></div>
         </div>
+        <div class="settings-group">
+          <div class="setting-row">
+            <div><div class="setting-name" data-i18n="settings.dictationTitle">语音听写</div><div class="setting-desc expanded" data-i18n="settings.dictationDesc">在输入框使用麦克风听写文字；关闭后隐藏麦克风按钮</div></div>
+            <label class="switch"><input type="checkbox" id="opt-dictation"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-name" data-i18n="settings.dictationCleanupTitle">AI 整理听写文本</div><div class="setting-desc expanded" data-i18n="settings.dictationCleanupDesc">听写完成后用你自己的接口整理成结构化提示词；默认关闭，密钥仅保存在本机浏览器</div></div>
+            <label class="switch"><input type="checkbox" id="opt-dictation-cleanup"><span class="slider"></span></label>
+          </div>
+          <div id="dictation-cleanup-fields" class="hidden">
+            <div class="server-add"><div class="model-field" style="flex:1;min-width:0"><label for="dictation-cleanup-base" data-i18n="settings.modelBaseUrl">API 地址</label><input id="dictation-cleanup-base" class="model-input" type="url" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.dictationCleanupApiBasePlaceholder" placeholder="https://api.example.com/v1"></div></div>
+            <div class="server-add"><div class="model-field" style="flex:1;min-width:0"><label for="dictation-cleanup-model" data-i18n="settings.modelId">模型 ID</label><input id="dictation-cleanup-model" class="model-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.dictationCleanupModelPlaceholder" placeholder="模型名，例如 deepseek-chat"></div></div>
+            <div class="server-add"><div class="model-field" style="flex:1;min-width:0"><label for="dictation-cleanup-key" data-i18n="settings.modelApiKey">API 密钥</label><input id="dictation-cleanup-key" class="model-input" type="password" autocomplete="off" spellcheck="false" placeholder="输入 API 密钥（留空保持不变）"><div id="dictation-cleanup-key-status" class="setting-desc expanded" role="status"></div></div></div>
+            <div class="server-add"><span style="flex:1"></span><button id="btn-dictation-cleanup-save" type="button" class="mini-btn primary" data-i18n="settings.modelSave">保存</button></div>
+          </div>
+        </div>
       </div>
 
       <div id="settings-page-model" class="settings-subpage hidden" data-motion-panel>
@@ -603,7 +619,7 @@
         </div>
         <div class="settings-group">
           <div class="setting-row">
-            <div><div class="setting-name" data-i18n="settings.notifyTitle">通知</div><div class="setting-desc" data-i18n="settings.notifyDesc">收到审批/提问时推送</div></div>
+            <div><div class="setting-name" data-i18n="settings.notifyTitle">通知</div><div class="setting-desc expanded" data-i18n="settings.notifyDesc">收到审批/提问时推送；通知内可直接处理</div></div>
             <label class="switch"><input type="checkbox" id="opt-notify"><span class="slider"></span></label>
           </div>
           <div class="setting-row">
@@ -635,6 +651,15 @@
           <div class="setting-row">
             <div><div class="setting-name" data-i18n="settings.announcementHistoryTitle">历史公告</div><div class="setting-desc" data-i18n="settings.announcementHistoryDesc">查看以前收到的公告</div></div>
             <button id="btn-announcement-history" class="mini-btn" data-i18n="settings.announcementHistory">查看记录</button>
+          </div>
+          <!-- App lock enable toggle is provided by T4 (NativeLock); this picker only syncs {enabled, timeoutMs} -->
+          <div class="setting-row">
+            <div><div class="setting-name" data-i18n="settings.appLockTimeoutTitle">应用锁超时</div><div class="setting-desc expanded" data-i18n="settings.appLockTimeoutDesc">在后台停留多久后重新要求指纹或设备凭据；冷启动始终锁定（启用应用锁时）</div></div>
+            <select id="app-lock-timeout" class="setting-select" data-i18n-aria="settings.appLockTimeoutTitle">
+              <option value="0" data-i18n="settings.appLockTimeoutImmediate">立即</option>
+              <option value="60000" data-i18n="settings.bgInterval1m">1 分钟</option>
+              <option value="300000" data-i18n="settings.bgInterval5m">5 分钟</option>
+            </select>
           </div>
         </div>
       </div>
@@ -1315,7 +1340,7 @@
         'settings.servers': '服务器地址（可多个）', 'settings.speedTest': '测速', 'settings.add': '添加',
         'settings.currentAddress': '当前连接地址', 'settings.manualAddress': '手动输入地址',
         'settings.scanTitle': '扫码连接', 'settings.scanDesc': '使用电脑上的 DSH Remote 配对码。', 'settings.scan': '扫码',
-        'settings.notifyTitle': '通知', 'settings.notifyDesc': '收到审批/提问时推送', 'settings.announcementHistoryTitle': '历史公告', 'settings.announcementHistoryDesc': '查看以前收到的公告', 'settings.announcementHistory': '查看记录',
+        'settings.notifyTitle': '通知', 'settings.notifyDesc': '收到审批/提问时推送；通知内可直接处理', 'settings.announcementHistoryTitle': '历史公告', 'settings.announcementHistoryDesc': '查看以前收到的公告', 'settings.announcementHistory': '查看记录',
         'settings.testApproval': '审批提醒', 'settings.testTurn': '本轮结束', 'settings.testError': '执行失败', 'settings.testNotifyTitle': '测试通知', 'settings.testNotifyDesc': 'Android 使用所选类型的实际通知渠道测试，不执行真实任务', 'settings.testNotify': '发送测试通知',
         'settings.testNotifySent': '测试通知已排定，3 秒后到达', 'settings.testNotifyFailed': '发送测试通知失败：{msg}', 'settings.testNotifyUnavailable': '测试通知仅在 App 内可用',
         'settings.peakRemindTitle': '峰谷计费提醒 · dsh-cost-meter', 'settings.peakRemindDesc': '按费用插件的峰谷窗口、节假日、提前量与提醒类型发送 Android 通知。无需保持 DSH 页面打开；请允许通知并将系统省电设为无限制。',
@@ -1330,6 +1355,12 @@
         'settings.bgOn': '后台轮询已开启', 'settings.bgOff': '后台轮询已关闭',
         'settings.bgNativeOnly': '后台轮询仅 Android App 内可用', 'settings.bgNeedToken': '请先设置访问令牌',
         'settings.bgAuthFailed': '登录失效：连续 3 次 401，后台轮询已停止',
+        'settings.dictationTitle': '语音听写', 'settings.dictationDesc': '在输入框使用麦克风听写文字；关闭后隐藏麦克风按钮',
+        'settings.dictationCleanupTitle': 'AI 整理听写文本', 'settings.dictationCleanupDesc': '听写完成后用你自己的接口整理成结构化提示词；默认关闭，密钥仅保存在本机浏览器',
+        'settings.dictationCleanupApiBasePlaceholder': 'https://api.example.com/v1', 'settings.dictationCleanupModelPlaceholder': '模型名，例如 deepseek-chat',
+        'settings.dictationCleanupKeySaved': '已保存的密钥：{key}（留空保持不变）', 'settings.dictationCleanupKeyNotSet': '尚未设置密钥',
+        'settings.dictationCleanupSaved': '听写整理设置已保存', 'settings.dictationCleanupSaveFailed': '保存听写整理设置失败，请重试',
+        'settings.appLockTimeoutTitle': '应用锁超时', 'settings.appLockTimeoutDesc': '在后台停留多久后重新要求指纹或设备凭据；冷启动始终锁定（启用应用锁时）', 'settings.appLockTimeoutImmediate': '立即',
         'settings.lanDiscover': '搜索电脑', 'settings.taskDoneTitle': '任务结束通知', 'settings.taskDoneDesc': '分别提醒本轮结束、目标完成与执行失败，点击进入对应会话',
         'bg.eventTitle': 'dsh-remote：{n} 条新事件', 'bg.eventText': '点击查看',
         'presets.title': '预设提示词', 'presets.desc': '常用提示词，对话界面一键插入（最多 20 条）',
@@ -1613,7 +1644,7 @@
         'settings.servers': 'Servers (one or more)', 'settings.speedTest': 'Test', 'settings.add': 'Add',
         'settings.currentAddress': 'Current address', 'settings.manualAddress': 'Enter an address manually',
         'settings.scanTitle': 'Scan to pair', 'settings.scanDesc': 'Use the DSH Remote pairing code on your computer.', 'settings.scan': 'Scan',
-        'settings.notifyTitle': 'Notifications', 'settings.notifyDesc': 'Push on approvals / questions', 'settings.announcementHistoryTitle': 'Announcement history', 'settings.announcementHistoryDesc': 'Review announcements you received before', 'settings.announcementHistory': 'View history',
+        'settings.notifyTitle': 'Notifications', 'settings.notifyDesc': 'Push on approvals / questions; act on them right from the notification', 'settings.announcementHistoryTitle': 'Announcement history', 'settings.announcementHistoryDesc': 'Review announcements you received before', 'settings.announcementHistory': 'View history',
         'settings.testNotifyTitle': 'Test notification', 'settings.testNotifyDesc': 'Test the selected Android notification channel without running a task', 'settings.testNotify': 'Send test notification',
         'settings.testNotifySent': 'Test notification scheduled, arriving in 3s', 'settings.testNotifyFailed': 'Failed to send test notification: {msg}', 'settings.testNotifyUnavailable': 'Test notification is only available in the app',
         'settings.peakRemindTitle': 'Peak/off-peak reminders · dsh-cost-meter', 'settings.peakRemindDesc': 'Android notifications follow the plugin’s windows, holidays, lead time and reminder type. The DSH page can be closed. Allow notifications and unrestricted battery use.',
@@ -1628,6 +1659,12 @@
         'settings.bgOn': 'Background polling enabled', 'settings.bgOff': 'Background polling disabled',
         'settings.bgNativeOnly': 'Background polling is only available in the Android app', 'settings.bgNeedToken': 'Set an access token first',
         'settings.bgAuthFailed': 'Login expired: 3 consecutive 401s, background polling stopped',
+        'settings.dictationTitle': 'Voice dictation', 'settings.dictationDesc': 'Dictate into the composer with the microphone; turning this off hides the mic button',
+        'settings.dictationCleanupTitle': 'AI cleanup for dictation', 'settings.dictationCleanupDesc': 'Reformat the transcript into a structured prompt through your own endpoint; off by default, the key stays in this browser only',
+        'settings.dictationCleanupApiBasePlaceholder': 'https://api.example.com/v1', 'settings.dictationCleanupModelPlaceholder': 'Model name, e.g. deepseek-chat',
+        'settings.dictationCleanupKeySaved': 'Saved key: {key} (leave blank to keep it)', 'settings.dictationCleanupKeyNotSet': 'No key set yet',
+        'settings.dictationCleanupSaved': 'Dictation cleanup settings saved', 'settings.dictationCleanupSaveFailed': 'Could not save dictation cleanup settings; try again',
+        'settings.appLockTimeoutTitle': 'App lock timeout', 'settings.appLockTimeoutDesc': 'How long the app may stay in the background before biometrics or the device credential are required again; cold start always locks when app lock is on', 'settings.appLockTimeoutImmediate': 'Immediately',
         'settings.lanDiscover': 'Find computer', 'settings.testApproval': 'Approval', 'settings.testTurn': 'Turn finished', 'settings.testError': 'Execution failed', 'settings.taskDoneTitle': 'Task result notifications', 'settings.taskDoneDesc': 'Separate turn, goal and failure alerts; tap to open the session',
         'bg.eventTitle': 'dsh-remote: {n} new events', 'bg.eventText': 'Tap to view',
         'presets.title': 'Prompt presets', 'presets.desc': 'Common prompts, insert into the composer in one tap (max 20)',

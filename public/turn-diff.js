@@ -24,6 +24,7 @@
  *   dom.root -> Element
  *   layout -> 'mobile' | 'desktop' | (() => 'mobile' | 'desktop')
  *   enabled? -> boolean                 // optional persisted switch seed; default false
+ *   onView(view) -> void                // optional; fired after every render with the built view
  *   onOpenFile({ sessionId, turn, path, description }) -> void   // optional
  *   notify(message, kind) -> void       // optional
  */
@@ -168,6 +169,32 @@
       added: typeof summary.added === 'number' && summary.added >= 0 ? summary.added : files.reduce((sum, file) => sum + file.added, 0),
       deleted: typeof summary.deleted === 'number' && summary.deleted >= 0 ? summary.deleted : files.reduce((sum, file) => sum + file.deleted, 0),
     }
+  }
+
+  /**
+   * Session-wide line totals derived only from summaries the Host already
+   * served and this client already holds (`status: 'ready'`). Turns whose
+   * summary is absent, still loading, missing or errored contribute nothing
+   * — their counts are never invented. Returns null when no ready turn
+   * recorded any added/deleted line, so callers can hide the diffstat chip.
+   * `turn` is the latest turn that recorded line changes (the tap target);
+   * a later binary-only turn (0/0 lines) does not steal it.
+   */
+  function sessionDiffstat(turns) {
+    let added = 0, deleted = 0, latestTurn = null
+    for (const turn of safeArray(turns)) {
+      if (!turn || typeof turn !== 'object') continue
+      const model = turn.summary?.status === 'ready' ? turn.summary.model : null
+      if (!model || typeof model !== 'object') continue
+      const turnAdded = Number.isFinite(model.added) && model.added >= 0 ? model.added : 0
+      const turnDeleted = Number.isFinite(model.deleted) && model.deleted >= 0 ? model.deleted : 0
+      if (!turnAdded && !turnDeleted) continue
+      added += turnAdded
+      deleted += turnDeleted
+      if (Number.isSafeInteger(turn.turn)) latestTurn = latestTurn === null ? turn.turn : Math.max(latestTurn, turn.turn)
+    }
+    if (latestTurn === null || (!added && !deleted)) return null
+    return { added, deleted, turn: latestTurn }
   }
 
   /* -------------------------------------------------------------- diff model */
@@ -483,6 +510,10 @@
       // this module inside their own transcript slots get those slots updated once
       // the answer lands, without a second host render pass.
       repaintSlots()
+      // Hosts that keep derived state outside the transcript (e.g. the
+      // composer diffstat chip) learn about the new view here instead of
+      // polling. The callback must never break rendering itself.
+      if (typeof api.onView === 'function') { try { api.onView(view) } catch {} }
       return view
     }
     function repaintSlots() {
@@ -769,7 +800,7 @@
 
   const api = {
     SUMMARY_PATH, DIFF_PATH, MAX_RENDER_LINES,
-    normalizeEnabled, turnsFromEntries, presentedFiles, summaryModel,
+    normalizeEnabled, turnsFromEntries, presentedFiles, summaryModel, sessionDiffstat,
     fileKind, splitHunks, sideBySideRows, onlyAddsOrRemoves, diffHtml, viewHtml,
     create, init: create, bind, esc, basename, kindLabel,
   }

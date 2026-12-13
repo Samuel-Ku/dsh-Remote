@@ -452,8 +452,16 @@ body.workflow-v8.in-session .history { padding-bottom:calc(var(--composer-height
 .workflow-v8 .workflow-subpage :is(.srv-group-name,.ds-srv-name)::before { content:''; position:absolute; inset-block:-6px; inset-inline:0; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) { position:relative; min-width:34px; min-height:20px; width:34px; height:20px; }
 /* C4-04: switch hit area 34x20 -> 44x44 (34+2*5, 20+2*12) via ::before;
- * the slider visual above stays unchanged. */
-.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch)::before { content:''; position:absolute; inset-block:-12px; inset-inline:-5px; }
+ * the slider visual above stays unchanged.
+ * C5-01: z-index:1 lifts the switch ::before above the later delete
+ * ::before (both z-auto before: delete's -6px left strip stole the
+ * switch's right 5px; the switch label is already position:relative
+ * (C4-04), so the pseudo stacks within the head over its 44px box only).
+ * The head gap grows 6px -> 11px (= switch 5 + neighbour 6) so the
+ * strips no longer overlap at all: with z-index alone the switch would
+ * win the strip but speed/delete would each drop to 39px exclusive. */
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) { gap:11px; }
+.workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch)::before { content:''; position:absolute; inset-block:-12px; inset-inline:-5px; z-index:1; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) :is(.slider,.ds-slider) { top:0; bottom:0; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) :is(.slider,.ds-slider)::before { width:14px; height:14px; left:2px; top:2px; }
 .workflow-v8 .workflow-subpage :is(.srv-group-head,.ds-srv-head) :is(.switch.small,.ds-switch) input:checked + :is(.slider,.ds-slider)::before { transform:translateX(14px); }

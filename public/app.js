@@ -1499,6 +1499,13 @@ const MODAL_ESCAPE_CLOSERS = {
   'modal-announcement': () => { if (!state.announcementItems.some(item => item.force)) closeAnnouncement(false) },
   'modal-announcement-history': () => closeAnnouncementHistory(),
   'modal-approval': () => { $('modal-approval').classList.add('hidden') },
+  /* C5-02: LAN discovery exposes no public close API (only mount(); its
+   * close() is private to the mount closure), so Escape delegates through
+   * the existing [data-lan-close] button seam - its click runs the full
+   * LAN cleanup (bridge cancel, identity trap release, node removal,
+   * focus back to the trigger). Needed when focus sits outside the modal
+   * (e.g. after a backdrop click), where LAN's own keydown never fires. */
+  'modal-lan-discovery': () => $('modal-lan-discovery')?.querySelector?.('[data-lan-close]')?.click?.(),
 }
 
 function modalFocusableElements(container) {

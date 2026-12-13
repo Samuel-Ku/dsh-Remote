@@ -4172,8 +4172,10 @@ function setComposerSendFeedback(context, key, phase, message = '') {
  * only the composer hook: #btn-mic visibility/disabled sync, error toasts,
  * draft stash after insert. Dictated text is never auto-sent. */
 function dictationLangTag() {
-  try { return navigator.languages?.[0] || navigator.language || document.documentElement.lang || 'zh-CN' }
-  catch { return 'zh-CN' }
+  // App language (I18N) or browser language; empty means the recognizer
+  // uses its own default — never a hardcoded fallback locale.
+  try { return navigator.languages?.[0] || navigator.language || window.I18N?.lang || document.documentElement.lang || '' }
+  catch { return '' }
 }
 function dictationSupportedNow() {
   try {
@@ -7678,14 +7680,18 @@ function syncBgConfig() {
 /* Native contract (window.NativeLock): getLockConfig() -> {enabled, timeoutMs,
    available, hasDeviceCredential}; saveLockConfig(JSON {enabled, timeoutMs});
    lockNow(); isLocked(). LS is the staging source of truth at init
-   (appLockEnabled '1'/'0', appLockTimeoutMs '0'|'60000'|'300000', absent = '0')
+   (appLockEnabled '1'/'0', appLockTimeoutMs from the shared
+   APP_LOCK_TIMEOUT_VALUES_MS whitelist, absent = '0')
    and takes priority over the native config; the timeout picker UI itself
    belongs to the settings-ui ticket — this code only syncs its value. */
 let appLockTimeoutMs = 0
+// The single timeout whitelist (immediate / 1 min / 5 min, ms): normalize,
+// the native-config sync and the settings picker all consume this array.
+const APP_LOCK_TIMEOUT_VALUES_MS = [0, 60000, 300000]
 function lockBridge() { return window.NativeLock }
 function normalizeAppLockTimeoutMs(value) {
   const n = Number(value)
-  return n === 60000 || n === 300000 ? n : 0
+  return APP_LOCK_TIMEOUT_VALUES_MS.includes(n) ? n : 0
 }
 function readLockConfig() {
   const b = lockBridge()
@@ -9878,10 +9884,11 @@ function bindUi() {
   const maskDictationCleanupKey = (key) => {
     const value = String(key || '')
     if (!value) return ''
-    const core = window.TranscribeCore
-    if (typeof core?.maskApiKey === 'function') {
-      try { return core.maskApiKey(value) } catch {}
-    }
+    // Single masking implementation lives in DshDictation; the inline
+    // shape below is only the fallback when that module failed to load.
+    try {
+      if (typeof window.DshDictation?.maskApiKey === 'function') return window.DshDictation.maskApiKey(value)
+    } catch {}
     return value.length <= 8 ? '****' + value.slice(-4) : value.slice(0, 4) + '****' + value.slice(-4)
   }
   const renderDictationCleanupKeyStatus = () => {
@@ -9895,7 +9902,7 @@ function bindUi() {
       if (input) input.placeholder = masked
     } else {
       status.textContent = t('settings.dictationCleanupKeyNotSet')
-      if (input) input.placeholder = t('settings.modelApiKeyPlaceholder')
+      if (input) input.placeholder = t('settings.dictationCleanupKeyPlaceholder')
     }
   }
   const syncDictationCleanupFields = () => {
@@ -9933,10 +9940,10 @@ function bindUi() {
   // 应用锁超时 (Spec #1 T5): 启用开关由 T4 提供 (NativeLock, exploration §C), 这里不重复;
   // picker 只把 {enabled, timeoutMs} 同步给 NativeLock。无 bridge 时先写 LS
   // (appLockEnabled 取现值, appLockTimeoutMs), T4 init 时再同步到原生。
-  const APP_LOCK_TIMEOUT_VALUES = ['0', '60000', '300000']
+  const APP_LOCK_TIMEOUT_VALUES = APP_LOCK_TIMEOUT_VALUES_MS.map(String)
   const syncAppLockConfig = () => {
     const enabled = LS.get('appLockEnabled', '0') === '1'
-    const timeoutMs = Number($('app-lock-timeout')?.value || LS.get('appLockTimeoutMs', '0')) || 0
+    const timeoutMs = normalizeAppLockTimeoutMs($('app-lock-timeout')?.value || LS.get('appLockTimeoutMs', '0'))
     try {
       window.NativeLock?.saveLockConfig?.(JSON.stringify({ enabled, timeoutMs }))
     } catch {}

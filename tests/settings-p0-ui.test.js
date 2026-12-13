@@ -4,6 +4,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
+const vm = require('node:vm')
 
 const ROOT = path.join(__dirname, '..')
 const app = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8')
@@ -21,6 +22,7 @@ const NEW_I18N_KEYS = [
   'settings.dictationCleanupTitle', 'settings.dictationCleanupDesc',
   'settings.dictationCleanupApiBasePlaceholder', 'settings.dictationCleanupModelPlaceholder',
   'settings.dictationCleanupKeySaved', 'settings.dictationCleanupKeyNotSet',
+  'settings.dictationCleanupKeyPlaceholder',
   'settings.dictationCleanupSaved', 'settings.dictationCleanupSaveFailed',
   'settings.appLockTimeoutTitle', 'settings.appLockTimeoutDesc',
   'settings.appLockTimeoutImmediate',
@@ -59,6 +61,70 @@ test('通知设置提供应用锁超时选择，并以 {enabled, timeoutMs} 同�
   assert.match(app, /LS\.get\('appLockTimeoutMs', '0'\)/)
   assert.match(app, /NativeLock\?\.saveLockConfig\?\.\(/)
   assert.match(app, /timeoutMs/)
+})
+
+test('dictationLangTag uses app/navigator language and never hardcodes zh-CN', () => {
+  const start = app.indexOf('function dictationLangTag()')
+  const slice = app.slice(start, app.indexOf('\nfunction ', start))
+  assert.ok(start >= 0 && slice.length > 0)
+  assert.doesNotMatch(slice, /zh-CN/)
+  const run = (navigator, i18nLang, docLang) => {
+    const c = vm.createContext({
+      navigator, window: { I18N: { lang: i18nLang } },
+      document: { documentElement: { lang: docLang } }
+    })
+    vm.runInContext(slice, c)
+    return c.dictationLangTag()
+  }
+  assert.equal(run({ languages: ['uk-UA'], language: 'uk' }, 'en', 'en'), 'uk-UA')
+  assert.equal(run({ languages: [], language: 'en-GB' }, 'zh', 'zh-CN'), 'en-GB')
+  assert.equal(run({ languages: [], language: '' }, 'en', 'en'), 'en')
+  assert.equal(run({ languages: [], language: '' }, '', ''), '')
+})
+
+test('cleanup key mask delegates to DshDictation.maskApiKey (fallback only when module unavailable)', () => {
+  const start = app.indexOf('const maskDictationCleanupKey')
+  const slice = app.slice(start, app.indexOf('const renderDictationCleanupKeyStatus', start))
+  assert.ok(start >= 0 && slice.length > 0)
+  assert.match(slice, /DshDictation\.maskApiKey\(/)
+  assert.doesNotMatch(slice, /TranscribeCore/)
+  const run = window => {
+    const c = vm.createContext({ window })
+    vm.runInContext(slice + '\n;globalThis.__maskDictationCleanupKey = maskDictationCleanupKey', c)
+    return c.__maskDictationCleanupKey('secret1234')
+  }
+  // Module present: its maskApiKey wins even over a TranscribeCore stub.
+  assert.equal(run({ DshDictation: { maskApiKey: k => 'mod:' + k }, TranscribeCore: { maskApiKey: () => 'core' } }), 'mod:secret1234')
+  // Module unavailable: inline fallback keeps the established masking shape.
+  assert.equal(run({}), 'secr****1234')
+  assert.equal(run({ TranscribeCore: { maskApiKey: () => 'core' } }), 'secr****1234')
+})
+
+test('app-lock timeout whitelist is one shared constant consumed by normalize and picker-sync', () => {
+  assert.equal(app.split(/const APP_LOCK_TIMEOUT_VALUES_MS = \[0, 60000, 300000\]/).length - 1, 1, 'exactly one canonical whitelist definition')
+  const normalizeStart = app.indexOf('function normalizeAppLockTimeoutMs(value)')
+  const normalizeSlice = app.slice(normalizeStart, app.indexOf('\nfunction ', normalizeStart))
+  assert.match(normalizeSlice, /APP_LOCK_TIMEOUT_VALUES_MS\.includes/)
+  assert.doesNotMatch(normalizeSlice, /60000|300000/, 'normalize must not hardcode the values')
+  assert.doesNotMatch(app, /'300000'|"300000"/, 'no string-literal copy of the whitelist remains in app.js')
+  const syncStart = app.indexOf('const syncAppLockConfig')
+  const syncSlice = app.slice(syncStart, app.indexOf("if ($('app-lock-timeout'))", syncStart))
+  assert.match(syncSlice, /normalizeAppLockTimeoutMs\(/)
+  // Behavioral: whitelist members pass, everything else normalizes to immediate.
+  const c = vm.createContext({})
+  vm.runInContext(app.slice(app.indexOf('const APP_LOCK_TIMEOUT_VALUES_MS'), app.indexOf('\nfunction readLockConfig', normalizeStart)), c)
+  assert.equal(c.normalizeAppLockTimeoutMs('60000'), 60000)
+  assert.equal(c.normalizeAppLockTimeoutMs('300000'), 300000)
+  assert.equal(c.normalizeAppLockTimeoutMs('0'), 0)
+  assert.equal(c.normalizeAppLockTimeoutMs('12345'), 0)
+  assert.equal(c.normalizeAppLockTimeoutMs('abc'), 0)
+})
+
+test('cleanup key input carries data-i18n-placeholder like its neighbours', () => {
+  const general = html.split('id="settings-page-general"')[1].split('id="settings-page-model"')[0]
+  const inputLine = general.split('\n').find(line => line.includes('id="dictation-cleanup-key"'))
+  assert.ok(inputLine)
+  assert.match(inputLine, /data-i18n-placeholder="settings\.dictationCleanupKeyPlaceholder"/)
 })
 
 test('通知动作不新增独立开关，仅在既有通知文案中提示', () => {

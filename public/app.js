@@ -2923,6 +2923,7 @@ function restoreComposerDraft(sessionId) {
 }
 
 async function openSession(id) {
+  globalThis.DshVoiceInput?.cancelAll?.()
   globalThis.DshDiagnostics?.record('session.open',{phase:'start',sessionId:id,server:state.server})
   if (state.current && state.current !== id) {
     if (typeof stashComposerDraft === 'function') stashComposerDraft(state.current)
@@ -4378,6 +4379,7 @@ async function encodeComposerImagesFor(images) {
 }
 
 async function sendMessage(requestedMode) {
+  globalThis.DshVoiceInput?.cancelAll?.()
   if (state.composerFiles?.isPreparing?.() || state.composerImagePreparing) {
     toast(t('composer.compressingImage'), 'err')
     return
@@ -9482,6 +9484,11 @@ function bindUi() {
   $('btn-model-refresh').addEventListener('click', loadSessionModels)
   const input = $('composer-input')
   input.addEventListener('input', () => { autosize(input); stashComposerDraft() })
+  window.DshVoiceInput?.create({
+    button: $('btn-voice'), input,
+    lang: () => I18N.lang === 'zh' ? 'zh-CN' : 'en-US',
+    notify: message => toast(message, 'err'),
+  })?.mount()
   window.DshSlashSuggestions?.mount({
     input, t,
     panel: $('composer-command-list'), chipClass: 'menu-chip', chipAttribute: 'data-cmd',

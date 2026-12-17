@@ -96,6 +96,7 @@ public class MainActivity extends BridgeActivity {
   private volatile String overlapInsets = "{\"top\":0,\"bottom\":0,\"mode\":\"overlap\"}";
   private volatile String pendingNavigation = "";
   private LanDiscovery lanDiscovery;
+  private SpeechBridge speechBridge;
   private static final int DIAGNOSTIC_EXPORT_REQUEST = 0x4453;
   private volatile String pendingDiagnosticExport = "";
   private volatile String diagnosticExportStatus = "idle";
@@ -144,6 +145,12 @@ public class MainActivity extends BridgeActivity {
     rememberPendingNavigation(intent);
   }
 
+  @Override
+  public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+    if (speechBridge != null && speechBridge.onRequestPermissionsResult(requestCode, grantResults)) return;
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+  }
+
   private void updateOverlapInsets() {
     try {
       android.view.View decor = getWindow().getDecorView(), web = bridge.getWebView();
@@ -190,6 +197,8 @@ public class MainActivity extends BridgeActivity {
       bridge.getWebView().addJavascriptInterface(updateBridge, "NativeFile");
       BackgroundBridge backgroundBridge = new BackgroundBridge();
       bridge.getWebView().addJavascriptInterface(backgroundBridge, "NativeBackground");
+      speechBridge = new SpeechBridge(this, bridge.getWebView());
+      bridge.getWebView().addJavascriptInterface(speechBridge, "NativeSpeech");
       lanDiscovery = new LanDiscovery(this);
       bridge.getWebView().addJavascriptInterface(lanDiscovery, "NativeLan");
       bridge.getWebView().addJavascriptInterface(E2eeBridge.get(this), "NativeE2ee");
@@ -220,6 +229,7 @@ public class MainActivity extends BridgeActivity {
 
   @Override
   public void onPause() {
+    if (speechBridge != null) speechBridge.onPause();
     cloudRelayForeground = false;
     main.removeCallbacks(pollCloudRelay);
     cloudRelayRegistration.dispose();
@@ -230,6 +240,7 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override public void onDestroy() {
+    if (speechBridge != null) speechBridge.destroy();
     main.removeCallbacks(pollCloudRelay);
     cloudRelayRegistration.dispose();
     if (lanDiscovery != null) lanDiscovery.destroy();
